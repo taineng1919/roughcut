@@ -6,6 +6,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, TypeAlias
 
 from roughcut.domain.bindings import SourceTranscriptBinding
@@ -262,7 +263,7 @@ def validate_continuous_refs(refs: tuple[ContentDraftRef, ...]) -> None:
         or a.segment_id == b.segment_id
         or a.start_ticks >= b.start_ticks
         or a.end_ticks > b.end_ticks
-        for a, b in zip(refs, refs[1:])
+        for a, b in pairwise(refs)
     ):
         raise ProjectError("continuous source refs must be ordered within one original")
 

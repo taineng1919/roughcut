@@ -133,7 +133,7 @@ def _transcript(source_id: str, transcript_id: str, texts: tuple[str, ...]) -> T
     )
 
 
-def _fixture(tmp_path: Path) -> dict[str, object]:
+def _fixture(tmp_path: Path, *, playable_audio: bool = False) -> dict[str, object]:
     root = tmp_path / "content-draft-project"
     project = create_project(root, "Content Draft")
     media_dir = tmp_path / "fixture-media"
@@ -147,7 +147,18 @@ def _fixture(tmp_path: Path) -> dict[str, object]:
     for source_id, transcript in transcripts.items():
         media_path = media_dir / f"{source_id}.wav"
         _write_wav(media_path)
-        sources.append(_source(source_id, media_path))
+        source = _source(source_id, media_path)
+        if playable_audio:
+            from roughcut.application.sources import fingerprint_file
+
+            with wave.open(str(media_path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(16_000)
+                tone = b"\x20\x20" * 20 + b"\xe0\xdf" * 20
+                output.writeframes(tone * 400 + bytes(1_280) + tone * 1_584)
+            source = replace(source, fingerprint=fingerprint_file(media_path))
+        sources.append(source)
         write_new_json(
             root / "transcripts" / source_id / f"{transcript.transcript_version_id}.json",
             transcript.to_dict(),
@@ -157,6 +168,7 @@ def _fixture(tmp_path: Path) -> dict[str, object]:
     prepared = replace(
         project,
         revision=1,
+        settings={**project.settings, "width": 160, "height": 90} if playable_audio else project.settings,
         sources=tuple(sources),
         active_transcript_versions={
             source_id: transcript.transcript_version_id
@@ -3006,7 +3018,12 @@ def test_duration_acceptance_public_readback_rederives_for_ref_changes_and_is_de
 
 
 def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
-    root = _fixture(tmp_path)["root"]
+    from roughcut.application import draft_editor
+    from roughcut.application.content_drafts import prepare_confirmed_content_draft
+    from roughcut.application.preview import load_review_snapshot
+    from roughcut.application.renders import prepare_render_plan, render_roughcut
+
+    root = _fixture(tmp_path, playable_audio=True)["root"]
     transcript_path = root / "transcripts/src_a/tr_a.json"
     transcript = json.loads(transcript_path.read_text())
     transcript["segments"][1]["start_ticks"] += 4_800
@@ -3029,6 +3046,28 @@ def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
         blocks=[block],
         expected_revision=1,
     ).content_draft
+    snapshot = load_draft_editor_snapshot(
+        root, source_bindings=_bindings("src_a"), content_draft_id=draft.content_draft_id,
+    )
+    assert snapshot.to_dict()["duration_acceptance"]["actual_duration_ticks"] == 240_000
+    atoms = draft_editor._working_atoms(snapshot)
+    for operation, modified in (
+        ("delete", atoms[1:]),
+        ("move", tuple(reversed(atoms))),
+        ("split_section", (atoms[0], replace(atoms[1], paragraph_key=("source", "a" * 24)))),
+    ):
+        altered = draft_editor._prepare_candidate(
+            snapshot, modified, operation=operation, child_id=f"draft_test_{operation}",
+        ).child
+        assert all(not block.continuous_ranges for block in altered.blocks if isinstance(block, SourceExcerptBlock))
+        assert duration_acceptance_summary(altered)["actual_duration_ticks"] < 240_000
+    too_long = replace(draft, brief_snapshot=replace(draft.brief_snapshot, target_duration_ticks=215_000))
+    assert duration_acceptance_summary(too_long)["accepted_upper_bound_ticks"] == 236_500
+    with pytest.raises(ProjectError, match="Brief duration limit"):
+        prepare_confirmed_content_draft(
+            root, ProjectStore(root).load(), too_long,
+            child_id="draft_rejected", updated_at="fixture",
+        )
     confirmed = confirm_content_draft(
         root, draft.content_draft_id, expected_revision=1
     ).content_draft
@@ -3041,6 +3080,27 @@ def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
     assert (clip.source_in_ticks, clip.source_out_ticks) == (0, 240_000)
     assert [ref.to_dict() for ref in clip.source_refs] == [first, second]
     decision = confirm_edit_proposal(root, proposal.proposal_id, expected_revision=2).decision
+    assert load_review_snapshot(root, edit_version_id=decision.edit_version_id).timeline.total_duration_ticks == 240_000
+    plan = prepare_render_plan(root, edit_version_id=decision.edit_version_id, expected_revision=3)
+    assert [(item.source_in_ticks, item.source_out_ticks) for item in plan.clips] == [(0, 240_000)]
+    rendered = render_roughcut(root, edit_version_id=decision.edit_version_id, expected_revision=3)
+    assert all(rendered.acceptance.values())
+    import xml.etree.ElementTree as ET
+
+    from roughcut.adapters.fcp7_xml import write_fcp7_xml
+    from roughcut.adapters.fcpxml import write_fcpxml
+    from roughcut.application.nle_handoff import project_handoff_timeline
+
+    timeline = project_handoff_timeline(
+        ProjectStore(root).load(), decision,
+        {"src_a": tmp_path / "fixture-media/src_a.wav"}, None,
+    )
+    fcp7 = ET.fromstring(write_fcp7_xml(timeline)).findall(".//clipitem")
+    fcpxml = ET.fromstring(write_fcpxml(timeline)).findall(".//asset-clip")
+    assert len(fcp7) == len(fcpxml) == 1
+    assert fcp7[0].findtext("duration") == "50"
+    assert fcpxml[0].attrib["duration"] == "2s"
+
     changed = change_edit(
         root,
         base_edit_version_id=decision.edit_version_id,

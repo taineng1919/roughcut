@@ -3610,7 +3610,7 @@ def _prepare_candidate(
             )
             if atom.placement_marker:
                 placement_block_ids.append(block_id)
-            group = (atom,)
+            group: tuple[_WorkingAtom, ...] = (atom,)
             decision = decisions.get(atom.origin_item_index)
             if decision is not None:
                 candidates = atoms[index:index + decision.ref_count]

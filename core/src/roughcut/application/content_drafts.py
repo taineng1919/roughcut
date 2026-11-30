@@ -1293,9 +1293,11 @@ def _content_draft_duration(
 
 
 def _validate_continuous_draft_duration(draft: ContentDraft, frame_rate: RationalRate) -> None:
-    if any(isinstance(block, SourceExcerptBlock) and block.continuous_ranges for block in draft.blocks):
-        if duration_acceptance_summary(draft, frame_rate)["status"] == "over_target":
-            raise ProjectError("content draft exceeds the Brief duration limit")
+    if (
+        any(isinstance(block, SourceExcerptBlock) and block.continuous_ranges for block in draft.blocks)
+        and duration_acceptance_summary(draft, frame_rate)["status"] == "over_target"
+    ):
+        raise ProjectError("content draft exceeds the Brief duration limit")
 
 
 def duration_acceptance_summary(

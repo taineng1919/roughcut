@@ -3117,8 +3117,10 @@ export class WorkflowReviewController {
     } else {
       player.addEventListener(LOADED_METADATA_EVENT, seekAndMaybePlay, { once: true });
     }
+    const includedGap = segment.includedGapTicks ?? 0;
+    const pause = includedGap > 0 ? ` · 含停顿 ${includedGap / 120} 毫秒` : "";
     element<HTMLElement>(DRAFT_PLAYER_CAPTION_ID).textContent =
-      `${this.playback.currentIndex + 1}/${this.playback.all.length} · ${source.display_name} · ${formatDuration(segment.startTicks)}–${formatDuration(segment.endTicks)}`;
+      `${this.playback.currentIndex + 1}/${this.playback.all.length} · ${source.display_name} · ${formatReviewTime(segment.startTicks)}–${formatReviewTime(segment.endTicks)}${pause}`;
     element<HTMLElement>("draft-media-error").hidden = true;
   }
 
