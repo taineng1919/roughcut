@@ -3003,3 +3003,40 @@ def test_duration_acceptance_public_readback_rederives_for_ref_changes_and_is_de
     ).to_dict()
     assert stale_payload["status"] == "stale"
     assert stale_payload["duration_acceptance"] == initial_payload["duration_acceptance"]
+
+
+def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)["root"]
+    transcript_path = root / "transcripts/src_a/tr_a.json"
+    transcript = json.loads(transcript_path.read_text())
+    transcript["segments"][1]["start_ticks"] += 4_800
+    transcript_path.write_text(json.dumps(transcript))
+    first = _ref("src_a", "tr_a")
+    second = {**_ref("src_a", "tr_a", 2), "start_ticks": 124_800}
+    block = {
+        **_source_block(text="甲素材第一句。\n甲素材第二句。"),
+        "refs": [first, second],
+        "continuous_ranges": [
+            {"version": 1, "first_ref": 0, "ref_count": 2, "start_ticks": 0, "end_ticks": 240_000}
+        ],
+    }
+    draft = create_content_draft(
+        root,
+        parent_draft_id=None,
+        source_bindings=_bindings("src_a"),
+        brief_id="brief_content",
+        context_hash=_context_hash(root, 1, "src_a"),
+        blocks=[block],
+        expected_revision=1,
+    ).content_draft
+    confirmed = confirm_content_draft(
+        root, draft.content_draft_id, expected_revision=1
+    ).content_draft
+    proposal = propose_content_draft(
+        root, confirmed.content_draft_id, expected_revision=2
+    ).proposal
+    assert proposal.total_duration_ticks == 240_000
+    assert len(proposal.clips) == 1
+    clip = proposal.clips[0]
+    assert (clip.source_in_ticks, clip.source_out_ticks) == (0, 240_000)
+    assert [ref.to_dict() for ref in clip.source_refs] == [first, second]

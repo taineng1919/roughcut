@@ -17,7 +17,7 @@ from roughcut.adapters.fcp7_xml import write_fcp7_xml
 from roughcut.adapters.fcpxml import write_fcpxml
 from roughcut.adapters.nle_time import fcpxml_time, project_fcpxml_timing
 from roughcut.domain.nle_handoff import NleHandoffClip, NleHandoffError
-from roughcut.domain.time import TICKS_PER_SECOND
+from roughcut.domain.time import TICKS_PER_SECOND, RationalRate
 
 ORIGIN = 5_513_332_800  # 12:45:44:22 at 50fps, expressed on the Core tick clock.
 
@@ -112,3 +112,38 @@ def test_repeated_source_origin_must_be_consistent(tmp_path: Path) -> None:
                 ),
             ),
         )
+
+
+def test_50p_dual_export_reads_back_the_same_cut_with_25fps_tmcd(tmp_path: Path) -> None:
+    from test_quicktime_timecode import timecode_movie
+
+    from roughcut.adapters.source_timecode import inspect_source_timecode
+
+    rate = RationalRate(50, 1)
+    source = tmp_path / "50p-with-25fps-timecode.mov"
+    source.write_bytes(timecode_movie(counter=25_001, rate=25))
+    origin = inspect_source_timecode(source, rate).require_origin()
+    assert origin == 120_004_800
+
+    timeline = build_timeline(tmp_path, multicam=False, rate=rate)
+    clip = replace(
+        timeline.main_track.clips[0],
+        source_locator=source,
+        source_in_ticks=1_200,
+        source_out_ticks=61_200,
+        timeline_out_ticks=60_000,
+        source_timecode_origin_ticks=origin,
+    )
+    timeline = replace(
+        timeline, duration_ticks=60_000, tracks=(replace(timeline.main_track, items=(clip,)),)
+    )
+    fcp7 = ET.fromstring(write_fcp7_xml(timeline))
+    fcpxml = ET.fromstring(write_fcpxml(timeline))
+    item = fcp7.find("./sequence/media/video/track/clipitem")
+    modern = fcpxml.find("./library/event/project/sequence/spine/asset-clip")
+    assert item is not None and modern is not None
+    assert item.findtext("file/timecode/frame") == "50002"
+    start = (Fraction(modern.attrib["start"][:-1]) - Fraction(origin, TICKS_PER_SECOND)) * 50
+    duration = Fraction(modern.attrib["duration"][:-1]) * 50
+    assert (int(item.findtext("in")), int(item.findtext("out"))) == (start, start + duration)
+    assert (start, start + duration) == (1, 26)
