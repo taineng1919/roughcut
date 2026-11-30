@@ -1,7 +1,7 @@
 # 多机位对轨生产契约
 
 
-当前实现使用固定 Audalign CorrelationRecognizer 写入对轨结果。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
+当前实现按精确源配对定位重叠，再用固定 Audalign CorrelationRecognizer 验证对轨结果。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
 
 ## 0. 平台拆分发布冻结
 
@@ -38,7 +38,7 @@ retry、polling 或第二套 runtime manager。
   `runtime.json`；
 - `approve_export` 的 core-owned export ref、用户独立批准、受控 staging、export claim、
   TransactionMarker、exact-before rollback 和原子发布；
-- 当前生产 tool schema 32、九个 workflow action/input 和五份 byte-identical canonical
+- 当前生产 tool schema 33、九个 workflow action/input 和六份 byte-identical canonical
   Skill tool-contract mirror；schema 31 是历史 Outline-widening contract state，schema 30 是历史 NLE/tool-surface contract state，schema 29 是历史 additive contract state，schema 26 是历史 M2.7
   public introduction，均只作兼容/readback 记录。
 
@@ -58,7 +58,7 @@ BBC selection、缺失 selection、provider/version/upstream mismatch 和不完�
 均在 worker/子进程/临时 workspace 创建前 fail closed；已有 exact operation ID 的历史
 readback 在安全加载当前 Project identity/scope 后、任何 Source/runtime/budget validation 之前返回。
 
-当前 CorrelationConfig 完整身份只由 `AUDALIGN_CORRELATION_WRITER_PROFILE` 产生，并以
+当前 CorrelationConfig 继承冻结的 `AUDALIGN_CORRELATION_WRITER_PROFILE` 默认参数，并以
 `canonical_sha256_v1` 形成 writer identity。其值直接对应 pinned 1.3.1 wheel 的实际默认值：
 `sample_rate=8000`、`fft_window_size=4096`、`filter_matches=0.0`、`freq_threshold=200`、
 `normalize=True`、`locality=None`、`max_lags=None`、`match_len_filter=None`、
@@ -69,6 +69,29 @@ readback 在安全加载当前 Project identity/scope 后、任何 Source/runtim
 `SCALING_16_BIT=65536`、`multiprocessing=True`、`num_processors=None` 和 `plot=False`。
 调用不接受 finder/config override；worker 从 parent 接收该 canonical typed config，构造
 pinned recognizer 后逐字段比对，config 漂移直接返回非零。
+
+新写入使用 `roughcut_audalign_correlation_fixed_offset` v2，algorithm
+`audalign_correlation` / `1.3.1+roughcut.2`，evidence family
+`roughcut_audalign_correlation_evidence_v2`。每个 caller-declared source pair 独立定位，
+同一长副机位可分别覆盖多个主分卷。FFmpeg 流式读取第一音轨，使用 10 ms RMS mono
+包络，粗定位至少需要 3.5 秒有效重叠，无短侧 50% 门槛。低信号、接近并列的候选、
+精配窗口不足或不一致均保留 `uncertain`。有足够信号但无匹配候选，以及已验证区间之外
+的覆盖空档，记作 `missing`。
+
+头、中、尾三个独立的一秒窗口在已定位重叠内串行精配。每条证据记录主窗起点、
+副窗范围、原始偏移十进制秒和导出的整数 ticks，使用
+`B = main_window_start - auxiliary_window_start + seconds_to_ticks(delta)`。
+三个窗口均须提供分离的主峰，且验证结果相对第一窗的最大残差不超过 2,400 ticks
+（50p 的一个源帧）。允许的聚类跨度同为 2,400 ticks。持续单向变化超过 1,200 ticks
+判为漂移。证据记录最大残差及首尾偏移变化。通过后按 `fixed_offset_equal_speed`
+投影每对原片的可用重叠。源配对范围内无副画面的时间保持空档。
+
+新请求哈希及 continuation ID 绑定 `AUDALIGN_OVERLAP_WRITER_PROFILE`；输入哈希另绑定
+媒体指纹、FFmpeg/FFprobe 和受管 Audalign。Correlation v1 与 BBC v1 保留各自的身份及
+验证规则。已落盘的旧终态可通过原请求、产物与 workflow status 验证，历史
+BBC continuation 与 Correlation v1 operation 的精确配对仍可读。
+
+### 2.0.1 历史 Correlation v1
 
 输入只按 caller-declared exact `source_pairs` 执行。每个 unique main Source 只 decode 一次
 为 44.1 kHz、mono、PCM16 LE full WAV；每个 pair 的 auxiliary 只保留一个 15 秒 bounded
@@ -84,7 +107,7 @@ full-full、preprocess/noisereduce/torch、waveform/BBC/fingerprint fallback 或
 fail closed 为对应 `uncertain`，worker failure 的 pair 不得因另外两个 probe 一致而 mapped。
 representative 是 winning cluster 中按 20→50→80 的第一个 probe；跨 pair owner 的一致关系
 按 deterministic source ID 选择，差异超过 `12000 ticks` 生成 Correlation conflict。
-当前写入 identity 是 `roughcut_audalign_correlation_fixed_offset` v1、algorithm
+历史写入 identity 是 `roughcut_audalign_correlation_fixed_offset` v1、algorithm
 `audalign_correlation`/`1.3.1`、evidence family `roughcut_audalign_correlation_evidence_v1`；
 完整 writer profile、selection、source basis 和 integer workspace estimate 进入 input hash。
 

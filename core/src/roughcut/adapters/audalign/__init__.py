@@ -310,6 +310,7 @@ def _decimal_text(value: float) -> str:
 class AudalignCorrelationCandidate:
     offset_seconds: str
     offset_ticks: int
+    peak_height: float | None = None
 
 
 @dataclass(frozen=True)
@@ -328,6 +329,7 @@ def run_audalign_correlation(
     budget: ChildBudget | None = None,
     max_output_bytes: int = AUDALIGN_WORKER_MAX_OUTPUT_BYTES,
     max_raw_candidates: int = AUDALIGN_CORRELATION_MAX_RAW_CANDIDATES_PER_PROBE,
+    include_peak_heights: bool = False,
 ) -> AudalignCorrelationResult:
     """Run one CorrelationRecognizer recognize and parse its minimal payload.
 
@@ -380,6 +382,8 @@ def run_audalign_correlation(
         ),
     ]
     command.extend(["--max-raw-candidates", str(max_raw_candidates)])
+    if include_peak_heights:
+        command.append("--include-peak-heights")
     try:
         try:
             if budget is not None:
@@ -443,10 +447,10 @@ def run_audalign_correlation(
         match_info = payload["match_info"]
         if match_info is None:
             return AudalignCorrelationResult(())
-        if not isinstance(match_info, dict) or set(match_info) != {
-            "offset_seconds",
-            "sample_rate",
-        }:
+        expected_fields = {"offset_seconds", "sample_rate"}
+        if include_peak_heights:
+            expected_fields.add("peak_heights")
+        if not isinstance(match_info, dict) or set(match_info) != expected_fields:
             raise AudalignAdapterError("audalign worker returned invalid match info")
         sample_rate = match_info["sample_rate"]
         if (
@@ -463,7 +467,16 @@ def run_audalign_correlation(
         if len(offsets) > max_raw_candidates:
             raise AudalignCandidateLimitError("audalign worker candidate limit exceeded")
         candidates: list[AudalignCorrelationCandidate] = []
-        for offset in offsets:
+        peak_heights = match_info.get("peak_heights")
+        if include_peak_heights and (
+            not isinstance(peak_heights, list) or len(peak_heights) != len(offsets)
+            or any(
+                type(value) not in {float, int} or not math.isfinite(value) or not 0 <= value <= 1
+                for value in peak_heights
+            )
+        ):
+            raise AudalignAdapterError("audalign worker returned invalid peak heights")
+        for index, offset in enumerate(offsets):
             if isinstance(offset, bool) or not isinstance(offset, (int, float)):
                 raise AudalignAdapterError(
                     "audalign worker returned a non-numeric offset"
@@ -479,6 +492,7 @@ def run_audalign_correlation(
                 AudalignCorrelationCandidate(
                     offset_seconds=text,
                     offset_ticks=offset_ticks,
+                    peak_height=peak_heights[index] if isinstance(peak_heights, list) else None,
                 )
             )
         return AudalignCorrelationResult(tuple(candidates))

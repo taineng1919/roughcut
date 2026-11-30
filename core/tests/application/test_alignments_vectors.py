@@ -329,6 +329,15 @@ def _write_audio_fixture(
         output.writeframes(b"\0" * (44_100 * channels * 2 * seconds))
 
 
+@pytest.fixture(autouse=True)
+def frozen_correlation_v1_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the historical exact 15-second writer vectors reproducible."""
+    monkeypatch.setattr(
+        alignments_module, "CURRENT_ALIGNMENT_WRITER_PROFILE",
+        alignments_module.AUDALIGN_CORRELATION_WRITER_PROFILE,
+    )
+
+
 def _stub_correlation_runtime(
     monkeypatch: pytest.MonkeyPatch, ffmpeg: str, ffprobe: str
 ) -> None:
