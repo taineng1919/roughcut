@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from nle_synthetic_media import make_50p_movie
-from nle_test_fixtures import build_partial_connected_child_timeline
+from nle_test_fixtures import build_mixed_rate_timeline, build_partial_connected_child_timeline
 
 from roughcut.adapters.fcp7_xml import write_fcp7_xml
 from roughcut.adapters.fcpxml import write_fcpxml
@@ -170,9 +170,6 @@ def test_50p_audio_tail_does_not_extend_playable_video(tmp_path: Path, writer) -
 def test_25_50_mixed_rate_integral_single_camera_readback(
     tmp_path: Path, project_fps: int, source_fps: int
 ) -> None:
-    from nle_synthetic_media import make_50p_movie
-from nle_test_fixtures import build_mixed_rate_timeline
-
     timeline = build_mixed_rate_timeline(
         tmp_path, project_rate=RationalRate(project_fps, 1),
         source_rate=RationalRate(source_fps, 1),
