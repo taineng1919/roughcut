@@ -40,6 +40,7 @@ from roughcut.application.workflow_review import (
 from roughcut.domain.content_draft import (
     ContentDraft,
     ContentDraftRef,
+    ContinuousSourceRange,
     NarrationBlock,
     SectionTitleBlock,
     SourceExcerptBlock,
@@ -1602,7 +1603,16 @@ def _draft_items(
                 ref.transcript_version_id,
                 segment,
             )
-            if persisted_paragraph is not None:
+            continuity = next((
+                decision for decision in block.continuous_ranges
+                if decision.first_ref <= ref_index < decision.first_ref + decision.ref_count
+            ), None)
+            if continuity is not None:
+                paragraph_key = persisted_paragraph or _source_paragraph_key(
+                    f"{block.block_id}:{continuity.first_ref}"
+                )
+                ordinary_run_active = False
+            elif persisted_paragraph is not None:
                 paragraph_key = persisted_paragraph
             elif (
                 ordinary_run_active
@@ -3548,7 +3558,20 @@ def _prepare_candidate(
     emitted_sections: set[str] = set()
     emitted_paragraphs: set[tuple[str, ...]] = set()
     previous_paragraph: tuple[str, ...] | None = None
+    origin_indices: dict[str, list[int]] = {}
+    for index, item in enumerate(snapshot._items):
+        if isinstance(item, _SourceItem):
+            origin_indices.setdefault(item.block_id, []).append(index)
+    decisions = {
+        origin_indices[block.block_id][decision.first_ref]: decision
+        for block in snapshot.candidate.blocks if isinstance(block, SourceExcerptBlock)
+        for decision in block.continuous_ranges
+    }
+    remaining_group_refs = 0
     for index, atom in enumerate(atoms):
+        if remaining_group_refs:
+            remaining_group_refs -= 1
+            continue
         if (
             atom.section_origin is not None
             and atom.section_origin not in emitted_sections
@@ -3587,20 +3610,42 @@ def _prepare_candidate(
             )
             if atom.placement_marker:
                 placement_block_ids.append(block_id)
+            group = (atom,)
+            decision = decisions.get(atom.origin_item_index)
+            if decision is not None:
+                candidates = atoms[index:index + decision.ref_count]
+                if len(candidates) == decision.ref_count and all(
+                    candidate.origin_item_index == origin
+                    and isinstance(snapshot._items[origin], _SourceItem)
+                    and candidate.ref == _working_atom(snapshot._items[origin], origin).ref
+                    and candidate.paragraph_key == atom.paragraph_key
+                    and candidate.section_origin == atom.section_origin
+                    and candidate.placement_marker == atom.placement_marker
+                    for origin, candidate in enumerate(candidates, atom.origin_item_index)
+                ):
+                    group = candidates
+                    remaining_group_refs = len(group) - 1
+            refs = tuple(item.ref for item in group if item.ref is not None)
             blocks.append(
                 SourceExcerptBlock(
                     block_id=block_id,
-                    refs=(
+                    refs=tuple(
                         ContentDraftRef(
-                            atom.ref.source_id,
-                            atom.ref.transcript_version_id,
-                            atom.ref.segment_id,
-                            atom.ref.start_ticks,
-                            atom.ref.end_ticks,
-                        ),
+                            ref.source_id, ref.transcript_version_id, ref.segment_id,
+                            ref.start_ticks, ref.end_ticks,
+                        )
+                        for ref in refs
                     ),
-                    canonical_text=atom.ref.canonical_text,
-                    display_text=atom.display_text,
+                    canonical_text="\n".join(ref.canonical_text for ref in refs),
+                    display_text="\n".join(
+                        item.display_text or ref.canonical_text
+                        for item, ref in zip(group, refs, strict=True)
+                    ),
+                    continuous_ranges=(
+                        (replace(decision, first_ref=0),)
+                        if isinstance(decision, ContinuousSourceRange) and len(group) > 1
+                        else ()
+                    ),
                 )
             )
         elif atom.narration is not None:

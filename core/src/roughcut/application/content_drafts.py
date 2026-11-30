@@ -612,6 +612,7 @@ def prepare_confirmed_content_draft(
     """Prepare the exact confirmed child and Project image without publishing."""
 
     _validate_id(child_id, "content_draft_id")
+    _validate_continuous_draft_duration(draft, _project_frame_rate(project))
     updated_project = replace(
         project,
         revision=project.revision + 1,
@@ -664,6 +665,7 @@ def prepare_content_draft_proposal(
     ):
         raise ProjectError("content draft narration must be approved or recorded")
     frame_rate = _project_frame_rate(project)
+    _validate_continuous_draft_duration(draft, frame_rate)
     output_settings = _project_output_settings(project)
     narration_placeholders: list[tuple[NarrationBlock, int]] = [
         (block, narration_effective_duration_ticks(block, frame_rate))
@@ -738,7 +740,14 @@ def prepare_content_draft_proposal(
             if isinstance(block, SourceExcerptBlock)
             else tuple(canonical_parts)
         )
-        for ref_index, ref in enumerate(refs):
+        groups = (
+            block.playback_groups()
+            if isinstance(block, SourceExcerptBlock)
+            else tuple((ref,) for ref in refs)
+        )
+        ref_index = 0
+        for group in groups:
+            ref = group[0]
             identity = (ref.source_id, ref.transcript_version_id, ref.segment_id)
             occurrence = occurrences.get(identity, 0) + 1
             occurrences[identity] = occurrence
@@ -749,11 +758,13 @@ def prepare_content_draft_proposal(
                     transcript_version_id=ref.transcript_version_id,
                     segment_id=ref.segment_id,
                     source_in_ticks=ref.start_ticks,
-                    source_out_ticks=ref.end_ticks,
+                    source_out_ticks=group[-1].end_ticks,
                     reason=reason,
-                    display_text=display_parts[ref_index],
+                    display_text="\n".join(display_parts[ref_index:ref_index + len(group)]),
+                    source_refs=group if len(group) > 1 else (),
                 )
             )
+            ref_index += len(group)
     if not clips:
         raise ProjectError("content draft has no media refs")
     total_duration_ticks = sum(clip.duration_ticks for clip in clips)
@@ -870,6 +881,8 @@ def _parse_blocks(
                     raise ProjectError("schema 2 source block fields are invalid")
                 if allow_display_text and "display_text" in item:
                     expected_fields.add("display_text")
+                if "continuous_ranges" in item:
+                    expected_fields.add("continuous_ranges")
                 if set(item) != expected_fields:
                     raise ProjectError("schema 2 source block fields are invalid")
             elif "display_text" in item:
@@ -1024,6 +1037,7 @@ def _normalize_editor_child_blocks(
                 block_id=item.block_id,
                 refs=item.refs,
                 canonical_text=item.canonical_text,
+                continuous_ranges=item.continuous_ranges,
                 display_text=(
                     _inherited_source_display(parent, item)
                     if inherit_source_display
@@ -1274,8 +1288,14 @@ def _content_draft_duration(
             else:
                 total += narration_effective_duration_ticks(block, frame_rate)
         else:
-            total += sum(ref.end_ticks - ref.start_ticks for ref in block.refs)
+            total += sum(group[-1].end_ticks - group[0].start_ticks for group in block.playback_groups())
     return total
+
+
+def _validate_continuous_draft_duration(draft: ContentDraft, frame_rate: RationalRate) -> None:
+    if any(isinstance(block, SourceExcerptBlock) and block.continuous_ranges for block in draft.blocks):
+        if duration_acceptance_summary(draft, frame_rate)["status"] == "over_target":
+            raise ProjectError("content draft exceeds the Brief duration limit")
 
 
 def duration_acceptance_summary(

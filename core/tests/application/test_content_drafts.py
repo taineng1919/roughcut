@@ -3040,3 +3040,27 @@ def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
     clip = proposal.clips[0]
     assert (clip.source_in_ticks, clip.source_out_ticks) == (0, 240_000)
     assert [ref.to_dict() for ref in clip.source_refs] == [first, second]
+    decision = confirm_edit_proposal(root, proposal.proposal_id, expected_revision=2).decision
+    changed = change_edit(
+        root,
+        base_edit_version_id=decision.edit_version_id,
+        expected_revision=3,
+        operation={
+            "type": "trim", "clip_id": clip.clip_id,
+            "source_in_ticks": 12_000, "source_out_ticks": 228_000,
+        },
+    )
+    assert changed.decision.proposal_snapshot.total_duration_ticks == 216_000
+    assert [ref.segment_id for ref in changed.decision.proposal_snapshot.clips[0].played_refs()] == [
+        "seg_src_a_1", "seg_src_a_2",
+    ]
+    with pytest.raises(ProjectError, match="approved continuous source range"):
+        change_edit(
+            root,
+            base_edit_version_id=changed.decision.edit_version_id,
+            expected_revision=4,
+            operation={
+                "type": "trim", "clip_id": clip.clip_id,
+                "source_in_ticks": 12_000, "source_out_ticks": 240_001,
+            },
+        )

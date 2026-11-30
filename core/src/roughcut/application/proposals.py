@@ -369,7 +369,7 @@ def _clip_display_identity(clip: EditClipLike) -> tuple[object, ...]:
             clip.narration_block_id,
             clip.display_text,
         )
-    return (clip.source_id, clip.transcript_version_id, clip.segment_id, clip.display_text)
+    return (clip.source_id, clip.transcript_version_id, clip.segment_id, clip.display_text, clip.source_refs)
 
 
 def _compile_active_content_draft_proposal(
@@ -841,10 +841,12 @@ def _validate_revision_scope(
             clip.source_id,
             clip.transcript_version_id,
             clip.segment_id,
+            clip.source_refs,
         ) != (
             base_clip.source_id,
             base_clip.transcript_version_id,
             base_clip.segment_id,
+            base_clip.source_refs,
         ):
             raise ProjectError("revision proposal reused clip ID with a different identity")
     return decision
@@ -1052,6 +1054,13 @@ def _validate_multi_source_clips(
         segment = transcript_segments.get(clip.segment_id)
         if segment is None:
             raise ProjectError("proposal clip references an unknown segment")
+        if clip.source_refs:
+            _validate_continuous_clip(
+                clip, transcript_segments, segment_positions[transcript_key],
+                source.probe.duration_ticks, allow_editorial_display,
+            )
+            order.append((source_positions[clip.source_id], segment_positions[transcript_key][clip.segment_id], clip.source_in_ticks))
+            continue
         _validate_clip_range(clip, segment, source.probe.duration_ticks)
         if require_canonical_text:
             canonical_text = canonical_text_for_range(
@@ -1113,6 +1122,12 @@ def _validate_clips(
         segment = segments.get(clip.segment_id)
         if segment is None:
             raise ProjectError("proposal clip references an unknown segment")
+        if clip.source_refs:
+            _validate_continuous_clip(
+                clip, segments, segment_positions, source_duration_ticks, allow_editorial_display
+            )
+            order.append((segment_positions[clip.segment_id], clip.source_in_ticks))
+            continue
         _validate_clip_range(clip, segment, source_duration_ticks)
         if require_canonical_text:
             canonical_text = canonical_text_for_range(
@@ -1136,6 +1151,25 @@ def _validate_clips(
         order.append((segment_positions[clip.segment_id], clip.source_in_ticks))
     if not brief.allow_reorder and order != sorted(order):
         raise ProjectError("brief does not allow clip reorder")
+
+
+def _validate_continuous_clip(
+    clip: EditClip,
+    segments: dict[str, TranscriptSegment],
+    positions: dict[str, int],
+    source_duration_ticks: int,
+    trusted: bool,
+) -> None:
+    if not trusted:
+        raise ProjectError("continuous clip requires an approved Content Draft or edit lineage")
+    if clip.source_refs[-1].end_ticks > source_duration_ticks:
+        raise ProjectError("continuous clip is outside source bounds")
+    first_position = positions[clip.segment_id]
+    for index, ref in enumerate(clip.source_refs, first_position):
+        segment = segments.get(ref.segment_id)
+        if segment is None or positions[ref.segment_id] != index:
+            raise ProjectError("continuous clip refs must follow transcript order")
+        canonical_text_for_range(segment, ref.start_ticks, ref.end_ticks)
 
 
 def _validate_clip_range(

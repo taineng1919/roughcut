@@ -1,3 +1,4 @@
+import { formatReviewTime } from "./roughcut-model";
 import { ticksToSeconds } from "./player";
 import { copyDraftAgentHandoff } from "./agent-handoff";
 import {
@@ -493,6 +494,12 @@ export class WorkflowReviewController {
         this.degradedPromptOperation = null;
         this.renderInteractionState();
       }
+    });
+    document.getElementById("draft-player-sequence")?.addEventListener("click", () => {
+      this.playback.replaceDraft(this.requireSnapshot().blocks ?? []);
+      this.playerExpanded = true;
+      this.renderPlayer();
+      this.activateCurrentPlayback(true);
     });
     element<HTMLButtonElement>("draft-player-toggle").addEventListener(
       "click",
@@ -3077,10 +3084,14 @@ export class WorkflowReviewController {
     toggle.setAttribute("aria-expanded", String(this.playerExpanded));
     toggle.textContent = this.playerExpanded ? "收起播放器" : "展开播放器";
     const segments = this.playback.all;
+    const sequence = document.getElementById("draft-player-sequence");
+    if (sequence !== null) sequence.hidden = !this.hasContinuousSpeech();
+    const includedGapTicks = segments.reduce((total, segment) => total + (segment.includedGapTicks ?? 0), 0);
+    const pause = includedGapTicks > 0 ? ` · 含停顿 ${includedGapTicks / 120} 毫秒` : "";
     const sourceCount = new Set(segments.map((segment) => segment.sourceId)).size;
     element<HTMLElement>(DRAFT_PLAYER_CAPTION_ID).textContent = segments.length === 0
       ? "选择有时码的文字后可播放"
-      : `${segments.length} 段 · ${sourceCount} 个素材 · 按初稿顺序试听`;
+      : `${segments.length} 段 · ${sourceCount} 个素材 · 按初稿顺序试听${pause}`;
   }
 
   private activateCurrentPlayback(autoplay: boolean): void {
@@ -3398,12 +3409,19 @@ export class WorkflowReviewController {
     }
   }
 
+  private hasContinuousSpeech(): boolean {
+    return (this.requireSnapshot().blocks ?? []).some(
+      (block) => block.kind === "source_excerpt" && (block.continuous_ranges?.length ?? 0) > 0,
+    );
+  }
+
   private renderConfirm(): void {
     const snapshot = this.requireSnapshot();
     const button = element<HTMLButtonElement>("draft-confirm");
     const confirmed = snapshot.candidate.confirmed_by_user;
     const unrecorded = snapshot.candidate.has_unrecorded_narration;
-    button.disabled = this.view.locked || this.busy;
+    const duration = this.hasContinuousSpeech() ? snapshot.duration_acceptance : undefined;
+    button.disabled = this.view.locked || this.busy || duration?.status === "over_target";
     button.textContent = this.proposalRetryRequired
       ? "重新生成粗剪预览"
       : confirmed
@@ -3417,6 +3435,9 @@ export class WorkflowReviewController {
       : confirmed
         ? "将从这版已确认初稿生成待审阅粗剪；不会自动采用或渲染。"
         : "确认后生成待审阅粗剪；不会自动采用、正式渲染或导出。";
+    if (duration !== undefined) {
+      copy.textContent += ` 初稿总时长 ${formatReviewTime(duration.actual_duration_ticks)}，上限 ${formatReviewTime(duration.accepted_upper_bound_ticks)}。`;
+    }
     const stale = element<HTMLElement>("draft-stale");
     stale.hidden = !this.view.locked;
     if (this.lockReason !== null) {

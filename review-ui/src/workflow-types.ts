@@ -28,6 +28,13 @@ export interface SourceExcerptBlock {
   refs: ContentDraftRef[];
   canonical_text: string;
   display_text?: string;
+  continuous_ranges?: Array<{
+    version: 1;
+    first_ref: number;
+    ref_count: number;
+    start_ticks: number;
+    end_ticks: number;
+  }>;
 }
 
 export interface SectionTitleBlock {
@@ -248,6 +255,11 @@ export interface DraftEditorSnapshot {
   };
   paragraphs: DraftEditorParagraph[];
   blocks?: ContentDraftBlock[];
+  duration_acceptance?: {
+    actual_duration_ticks: number;
+    accepted_upper_bound_ticks: number;
+    status: "under_target" | "within_target" | "over_target";
+  };
   sections?: { heading_block_id: string; title: string }[];
   sources: ReviewSource[];
   history: {

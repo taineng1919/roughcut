@@ -227,6 +227,47 @@ class ContentDraftRef:
 
 
 @dataclass(frozen=True)
+class ContinuousSourceRange:
+    """An explicit decision to play a consecutive group of refs including its gaps."""
+
+    first_ref: int
+    ref_count: int
+    start_ticks: int
+    end_ticks: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ContinuousSourceRange:
+        if not isinstance(data, dict) or set(data) != {
+            "version", "first_ref", "ref_count", "start_ticks", "end_ticks",
+        } or _integer(data, "version") != 1:
+            raise ProjectError("invalid continuous source range version or fields")
+        return cls(*(_integer(data, key) for key in (
+            "first_ref", "ref_count", "start_ticks", "end_ticks"
+        )))
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "version": 1,
+            "first_ref": self.first_ref,
+            "ref_count": self.ref_count,
+            "start_ticks": self.start_ticks,
+            "end_ticks": self.end_ticks,
+        }
+
+
+def validate_continuous_refs(refs: tuple[ContentDraftRef, ...]) -> None:
+    if len(refs) < 2 or any(
+        a.source_id != b.source_id
+        or a.transcript_version_id != b.transcript_version_id
+        or a.segment_id == b.segment_id
+        or a.start_ticks >= b.start_ticks
+        or a.end_ticks > b.end_ticks
+        for a, b in zip(refs, refs[1:])
+    ):
+        raise ProjectError("continuous source refs must be ordered within one original")
+
+
+@dataclass(frozen=True)
 class SourceExcerptBlock:
     block_id: str
     refs: tuple[ContentDraftRef, ...]
@@ -234,6 +275,7 @@ class SourceExcerptBlock:
     section_title: str | None = None
     kind: str = "source_excerpt"
     display_text: str | None = None
+    continuous_ranges: tuple[ContinuousSourceRange, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_id(self.block_id, "block_id")
@@ -254,6 +296,29 @@ class SourceExcerptBlock:
             _normalized_optional_title(self.section_title, "section title"),
         )
 
+        previous_end = 0
+        for decision in self.continuous_ranges:
+            end = decision.first_ref + decision.ref_count
+            if decision.first_ref < previous_end or end > len(self.refs):
+                raise ProjectError("continuous source ranges must be ordered and disjoint")
+            refs = self.refs[decision.first_ref:end]
+            validate_continuous_refs(refs)
+            if (decision.start_ticks, decision.end_ticks) != (
+                refs[0].start_ticks, refs[-1].end_ticks
+            ):
+                raise ProjectError("continuous source bounds must match the selected outer refs")
+            previous_end = end
+
+    def playback_groups(self) -> tuple[tuple[ContentDraftRef, ...], ...]:
+        groups: list[tuple[ContentDraftRef, ...]] = []
+        cursor = 0
+        for decision in self.continuous_ranges:
+            groups.extend((ref,) for ref in self.refs[cursor:decision.first_ref])
+            cursor = decision.first_ref + decision.ref_count
+            groups.append(self.refs[decision.first_ref:cursor])
+        groups.extend((ref,) for ref in self.refs[cursor:])
+        return tuple(groups)
+
     def to_dict(self, *, schema_version: int = 1) -> dict[str, object]:
         payload: dict[str, object] = {
             "block_id": self.block_id,
@@ -269,6 +334,10 @@ class SourceExcerptBlock:
             payload["display_text"] = self.display_text
         elif schema_version != 2:
             raise ProjectError("unsupported source block schema version")
+        if self.continuous_ranges:
+            if schema_version != 2:
+                raise ProjectError("continuous source ranges require Content Draft schema 2")
+            payload["continuous_ranges"] = [decision.to_dict() for decision in self.continuous_ranges]
         return payload
 
     @classmethod
@@ -281,7 +350,11 @@ class SourceExcerptBlock:
             data["display_text"], str
         ):
             raise ProjectError("content draft source display text is invalid")
+        ranges = data.get("continuous_ranges", [])
+        if not isinstance(ranges, list) or (schema_version != 2 and "continuous_ranges" in data):
+            raise ProjectError("continuous source ranges require a schema 2 list")
         return cls(
+            continuous_ranges=tuple(ContinuousSourceRange.from_dict(item) for item in ranges),
             block_id=_string(data, "block_id"),
             kind=_string(data, "kind"),
             refs=_refs(data.get("refs"), "source block refs"),
@@ -673,6 +746,8 @@ class ContentDraft:
                         "refs",
                         "canonical_text",
                     }
+                if schema_version == 2 and "continuous_ranges" in block:
+                    expected_fields.add("continuous_ranges")
                 if set(block) != expected_fields:
                     raise ProjectError("content draft source block fields are invalid")
                 if schema_version == 2 and "display_text" in block and not isinstance(

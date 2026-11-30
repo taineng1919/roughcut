@@ -66,3 +66,25 @@ describe("ordered draft playback", () => {
     expect(queue.finished).toBe(true);
   });
 });
+
+it("auditions the approved 40 ms pause and leaves other refs as separate cuts", () => {
+  const queue = new DraftPlaybackQueue();
+  queue.replaceDraft([{
+    block_id: "sentence",
+    kind: "source_excerpt",
+    canonical_text: "第一句\n嗯\n第二句",
+    refs: [
+      ref("main", "first", 0, 120_000),
+      ref("main", "pause", 124_800, 240_000),
+      ref("main", "second", 360_000, 480_000),
+    ],
+    continuous_ranges: [{
+      version: 1, first_ref: 0, ref_count: 2, start_ticks: 0, end_ticks: 240_000,
+    }],
+  }]);
+  expect(queue.current).toEqual({
+    sourceId: "main", startTicks: 0, endTicks: 240_000, refCount: 2, includedGapTicks: 4_800,
+  });
+  expect(queue.advance()?.startTicks).toBe(360_000);
+  expect(queue.advance()).toBeNull();
+});
