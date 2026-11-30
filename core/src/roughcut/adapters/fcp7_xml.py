@@ -9,8 +9,9 @@ from typing import cast
 
 from roughcut.adapters.nle_clip_organization import coalesce_nle_clips
 from roughcut.adapters.nle_time import (
-    fcp7_frame_range,
+    Fcp7FrameRange,
     fcp7_rate,
+    project_fcp7_timing,
     ticks_to_exact_frame,
     ticks_to_frame_boundary,
 )
@@ -57,45 +58,47 @@ def write_fcp7_xml(timeline: NleHandoffTimeline) -> bytes:
 
     source_definitions: set[str] = set()
     group_indexes = _group_indexes(timeline)
-    track_indexes = {
-        "video": {track.track_id: index for index, track in enumerate(video_tracks, start=1)},
-        "audio": {track.track_id: index for index, track in enumerate(audio_tracks, start=1)},
-    }
-    clip_indexes = _clip_indexes(timeline)
-    if video is not None:
-        for track in video_tracks:
-            video_track = ET.SubElement(video, "track")
+    video_layout = [(track, "video", 1) for track in video_tracks]
+    audio_layout = [
+        (track, "audio", channel)
+        for track in audio_tracks
+        for channel in range(1, max(
+            (clip.source_audio_channels or 1 for clip in track.clips if "audio" in clip.media_types),
+            default=1,
+        ) + 1)
+    ]
+    clip_links: dict[str, list[tuple[str, int, int, int]]] = {}
+    for layout in (video_layout, audio_layout):
+        for index, (track, media_type, channel) in enumerate(layout, start=1):
+            for clip_index, clip in enumerate(_channel_clips(track, media_type, channel), start=1):
+                clip_links.setdefault(clip.logical_clip_id, []).append(
+                    (media_type, channel, index, clip_index)
+                )
+    timings = project_fcp7_timing(timeline)
+    output_channels = max((channel for _, _, channel in audio_layout), default=0)
+    if audio is not None and output_channels >= 2:
+        _text(audio, "numOutputChannels", output_channels)
+        outputs = ET.SubElement(audio, "outputs")
+        for index in range(1, output_channels + 1):
+            group = ET.SubElement(outputs, "group")
+            _text(group, "index", index)
+            _text(group, "numchannels", 1)
+            _text(group, "downmix", 0)
+            _text(ET.SubElement(group, "channel"), "index", index)
+    for parent, layout in ((video, video_layout), (audio, audio_layout)):
+        if parent is None:
+            continue
+        for track, media_type, channel in layout:
+            output_track = ET.SubElement(parent, "track")
             _add_track_items(
-                video_track,
-                track,
-                media_type="video",
-                rate_timebase=rate.timebase,
-                rate_ntsc=rate.ntsc,
-                timeline=timeline,
-                sources=sources,
-                source_definitions=source_definitions,
-                group_indexes=group_indexes,
-                track_indexes=track_indexes,
-                clip_indexes=clip_indexes,
-                clip_members=clip_members,
+                output_track, track, media_type=media_type, channel=channel,
+                rate_timebase=rate.timebase, rate_ntsc=rate.ntsc,
+                timeline=timeline, sources=sources, source_definitions=source_definitions,
+                group_indexes=group_indexes, clip_links=clip_links, clip_members=clip_members,
+                timings=timings,
             )
-    if audio is not None:
-        for track in audio_tracks:
-            audio_track = ET.SubElement(audio, "track")
-            _add_track_items(
-                audio_track,
-                track,
-                media_type="audio",
-                rate_timebase=rate.timebase,
-                rate_ntsc=rate.ntsc,
-                timeline=timeline,
-                sources=sources,
-                source_definitions=source_definitions,
-                group_indexes=group_indexes,
-                track_indexes=track_indexes,
-                clip_indexes=clip_indexes,
-                clip_members=clip_members,
-            )
+            if media_type == "audio":
+                _text(output_track, "outputchannelindex", channel)
 
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="utf-8", short_empty_elements=True)
@@ -107,34 +110,25 @@ def _add_track_items(
     track: NleHandoffTrack,
     *,
     media_type: str,
+    channel: int,
     rate_timebase: int,
     rate_ntsc: bool,
     timeline: NleHandoffTimeline,
     sources: dict[str, NleHandoffClip],
     source_definitions: set[str],
     group_indexes: dict[str, int],
-    track_indexes: dict[str, dict[str, int]],
-    clip_indexes: dict[tuple[str, str, str], int],
+    clip_links: dict[str, list[tuple[str, int, int, int]]],
     clip_members: dict[str, tuple[str, ...]],
+    timings: dict[str, Fcp7FrameRange],
 ) -> None:
-    for clip in track.clips:
-        if media_type not in clip.media_types:
-            continue
-        frame_range = fcp7_frame_range(
-            source_in_ticks=clip.source_in_ticks,
-            source_out_ticks=clip.source_out_ticks,
-            timeline_in_ticks=clip.timeline_in_ticks,
-            timeline_out_ticks=clip.timeline_out_ticks,
-            source_duration_ticks=clip.source_duration_ticks,
-            sequence_rate=timeline.frame_rate,
-            source_rate=_source_rate(clip, timeline),
-        )
-        item_id = _item_id(media_type, clip.logical_clip_id)
+    for clip in _channel_clips(track, media_type, channel):
+        frame_range = timings[clip.logical_clip_id]
+        item_id = _item_id(media_type, clip.logical_clip_id, channel)
         item = ET.SubElement(parent, "clipitem", {"id": item_id})
         _text(item, "name", clip.source_display_name)
         _text(item, "duration", frame_range.timeline_out - frame_range.timeline_in)
         _add_rate(item, rate_timebase, rate_ntsc)
-        _text(item, "enabled", "TRUE")
+        _text(item, "enabled", "FALSE" if media_type == "audio" and track.role == "auxiliary" else "TRUE")
         _text(item, "in", frame_range.source_in)
         _text(item, "out", frame_range.source_out)
         _text(item, "start", frame_range.timeline_in)
@@ -157,13 +151,12 @@ def _add_track_items(
             ET.SubElement(item, "file", {"id": f"file-{clip.source_id}"})
         sourcetrack = ET.SubElement(item, "sourcetrack")
         _text(sourcetrack, "mediatype", media_type)
-        _text(sourcetrack, "trackindex", 1)
+        _text(sourcetrack, "trackindex", channel)
         _add_links(
             item,
             clip,
             group_index=group_indexes[clip.logical_clip_id],
-            track_indexes=track_indexes,
-            clip_indexes=clip_indexes,
+            links=clip_links[clip.logical_clip_id],
         )
 
 
@@ -172,19 +165,14 @@ def _add_links(
     clip: NleHandoffClip,
     *,
     group_index: int,
-    track_indexes: dict[str, dict[str, int]],
-    clip_indexes: dict[tuple[str, str, str], int],
+    links: list[tuple[str, int, int, int]],
 ) -> None:
-    linked_types = [item for item in ("video", "audio") if item in clip.media_types]
-    for linked_type in linked_types:
-        track_index = track_indexes[linked_type].get(clip.track_id)
-        if track_index is None:
-            raise ValueError("A/V link refers to a missing logical media track")
+    for media_type, channel, track_index, clip_index in links:
         link = ET.SubElement(parent, "link")
-        _text(link, "linkclipref", _item_id(linked_type, clip.logical_clip_id))
-        _text(link, "mediatype", linked_type)
+        _text(link, "linkclipref", _item_id(media_type, clip.logical_clip_id, channel))
+        _text(link, "mediatype", media_type)
         _text(link, "trackindex", track_index)
-        _text(link, "clipindex", clip_indexes[(clip.track_id, linked_type, clip.logical_clip_id)])
+        _text(link, "clipindex", clip_index)
         _text(link, "groupindex", group_index)
 
 
@@ -202,12 +190,24 @@ def _add_file_definition(
         file_element,
         "duration",
         ticks_to_exact_frame(
-            clip.source_duration_ticks,
+            clip.playable_source_duration_ticks,
             source_rate,
             field="source duration",
         ),
     )
     _text(file_element, "pathurl", clip.source_locator.as_uri())
+    if clip.source_timecode_origin_ticks and not source_fcp7_rate.ntsc:
+        frame = ticks_to_exact_frame(
+            clip.source_timecode_origin_ticks, source_rate, field="source timecode origin"
+        )
+        seconds, ff = divmod(frame, source_fcp7_rate.timebase)
+        minutes, ss = divmod(seconds, 60)
+        hh, mm = divmod(minutes, 60)
+        timecode = ET.SubElement(file_element, "timecode")
+        _add_rate(timecode, source_fcp7_rate.timebase, source_fcp7_rate.ntsc)
+        _text(timecode, "string", f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}")
+        _text(timecode, "frame", frame)
+        _text(timecode, "displayformat", "NDF")
     media = ET.SubElement(file_element, "media")
     if "video" in clip.media_types:
         video = ET.SubElement(media, "video")
@@ -224,6 +224,8 @@ def _add_file_definition(
         characteristics = ET.SubElement(audio, "samplecharacteristics")
         if clip.source_audio_sample_rate is not None:
             _text(characteristics, "samplerate", clip.source_audio_sample_rate)
+        if clip.source_audio_channels is not None:
+            _text(audio, "channelcount", clip.source_audio_channels)
 
 
 def _add_video_format(
@@ -285,22 +287,20 @@ def _group_indexes(timeline: NleHandoffTimeline) -> dict[str, int]:
     return indexes
 
 
-def _clip_indexes(timeline: NleHandoffTimeline) -> dict[tuple[str, str, str], int]:
-    indexes: dict[tuple[str, str, str], int] = {}
-    for track in timeline.tracks:
-        for media_type in ("video", "audio"):
-            index = 0
-            for clip in track.clips:
-                if media_type not in clip.media_types:
-                    continue
-                index += 1
-                indexes[(track.track_id, media_type, clip.logical_clip_id)] = index
-    return indexes
+def _channel_clips(
+    track: NleHandoffTrack, media_type: str, channel: int
+) -> Iterable[NleHandoffClip]:
+    return (
+        clip for clip in track.clips
+        if media_type in clip.media_types
+        and (media_type == "video" or channel <= (clip.source_audio_channels or 1))
+    )
 
 
-def _item_id(media_type: str, logical_clip_id: str) -> str:
-    value = f"{media_type}-{logical_clip_id}"
+def _item_id(media_type: str, logical_clip_id: str, channel: int) -> str:
+    prefix = media_type if channel == 1 else f"{media_type}-ch{channel}"
+    value = f"{prefix}-{logical_clip_id}"
     if len(value) <= 128:
         return value
     digest = hashlib.sha256(logical_clip_id.encode("utf-8")).hexdigest()[:32]
-    return f"{media_type}-{digest}"
+    return f"{prefix}-{digest}"

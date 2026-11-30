@@ -31,12 +31,11 @@ from roughcut.application.sources import fingerprint_file
 from roughcut.application.workflows import workflow_action
 from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_ALGORITHM_NAME,
-    AUDALIGN_CORRELATION_ALGORITHM_VERSION,
     AUDALIGN_CORRELATION_PROFILE_NAME,
-    AUDALIGN_CORRELATION_PROFILE_VERSION,
-    AUDALIGN_CORRELATION_RECOGNIZER,
     AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
-    AUDALIGN_VERSION,
+    AUDALIGN_OVERLAP_ALGORITHM_VERSION,
+    AUDALIGN_OVERLAP_PROBE_TICKS,
+    AUDALIGN_OVERLAP_PROFILE_VERSION,
     AlignmentAlgorithm,
     AlignmentCamera,
     AlignmentCameraGroup,
@@ -303,6 +302,8 @@ def _prepare_single_export(
     is_vfr: bool = False,
     media_payload: bytes = b"source bytes for nle export",
     audio_only: bool = False,
+    source_probe: MediaProbe | None = None,
+    frame_rate: int = 25,
 ) -> tuple[Path, str, int]:
     root = _workflow_project(tmp_path)
     media = tmp_path / "export source.mp4"
@@ -313,7 +314,7 @@ def _prepare_single_export(
         kind="video",
         locator={"absolute_path": str(media)},
         fingerprint=fingerprint_file(media),
-        probe=MediaProbe(
+        probe=source_probe or MediaProbe(
             duration_ticks=600_000,
             container_start_ticks=0,
             first_content_ticks=0,
@@ -336,7 +337,10 @@ def _prepare_single_export(
             ),
         )
     ProjectStore(root).save(
-        replace(project, revision=project.revision + 1, sources=(source,)),
+        replace(
+            project, revision=project.revision + 1, sources=(source,),
+            settings={**project.settings, "frame_rate": {"numerator": frame_rate, "denominator": 1}},
+        ),
         expected_revision=project.revision,
     )
     adopted = _advance_to_export_review(root)
@@ -497,6 +501,7 @@ def _prepare_multicam_export(
             request_hash=continuation.request_hash,
             input_hash="e" * 64,
             partial=False,
+            overlap_profile=True,
         )
         sources = {source.source_id: source for source in current_project.sources}
         basis = tuple(
@@ -634,11 +639,11 @@ def _build_multicam_alignment_artifact(
     duration = 14_400_000
     profile = AlignmentVerificationProfile(
         AUDALIGN_CORRELATION_PROFILE_NAME,
-        AUDALIGN_CORRELATION_PROFILE_VERSION,
+        AUDALIGN_OVERLAP_PROFILE_VERSION,
     )
     algorithm = AlignmentAlgorithm(
         name=AUDALIGN_CORRELATION_ALGORITHM_NAME,
-        version=AUDALIGN_CORRELATION_ALGORITHM_VERSION,
+        version=AUDALIGN_OVERLAP_ALGORITHM_VERSION,
         upstream_commit=AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         accuracy=None,
         num_processors=None,
@@ -646,43 +651,22 @@ def _build_multicam_alignment_artifact(
         ticks_per_second=120_000,
         verification_profile=profile,
     )
-    mapped_evidence: dict[str, object] = {
-        "code": "fixed_offset_verified",
-        "provider": "audalign",
-        "provider_version": AUDALIGN_VERSION,
-        "recognizer": AUDALIGN_CORRELATION_RECOGNIZER,
-        "probe_records": [
+    from roughcut.application.alignments import _overlap_evidence
+
+    mapped_evidence = _overlap_evidence(
+        "fixed_offset_verified",
+        records=[
             {
-                "percentage": percentage,
+                "percentage": percentage, "main_start_ticks": start - 30_000,
                 "auxiliary_start_ticks": start,
-                "auxiliary_end_ticks": start + 1_800_000,
-                "native_offset_seconds": native,
-                "derived_b_ticks": 0,
+                "auxiliary_end_ticks": start + AUDALIGN_OVERLAP_PROBE_TICKS,
+                "native_offset_seconds": "0.25", "derived_b_ticks": 0,
             }
-            for percentage, start, native in (
-                (20, 2_880_000, "24.0"),
-                (50, 7_200_000, "60.0"),
-                (80, 11_520_000, "96.0"),
-            )
+            for percentage, start in ((20, 2_880_000), (50, 7_200_000), (80, 11_520_000))
         ],
-        "support_probe_count": 3,
-        "cluster_spread_ticks": 0,
-        "representative_b_ticks": 0,
-        "conflicting_b_ticks": [],
-        "verification_profile": profile.to_dict(),
-    }
-    empty_evidence: dict[str, object] = {
-        "code": "no_candidate",
-        "provider": "audalign",
-        "provider_version": AUDALIGN_VERSION,
-        "recognizer": AUDALIGN_CORRELATION_RECOGNIZER,
-        "probe_records": [],
-        "support_probe_count": 0,
-        "cluster_spread_ticks": None,
-        "representative_b_ticks": None,
-        "conflicting_b_ticks": [],
-        "verification_profile": profile.to_dict(),
-    }
+        offsets=[0, 0, 0],
+    )
+    empty_evidence = _overlap_evidence("no_candidate")
     intervals: list[AlignmentInterval] = []
     mapped_ticks = 0
     uncertain_ticks = 0
@@ -1406,8 +1390,9 @@ def test_approved_nle_export_is_atomic_and_idempotent(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("route", ["fcpxml", "fcp7_xml"])
-def test_clip_organization_policy_prevents_reusing_a_legacy_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+@pytest.mark.parametrize("organization", [None, "contiguous_source_mapping_v1"])
+def test_new_policy_validates_legacy_receipt_without_rewriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, organization: str | None
 ) -> None:
     from roughcut.adapters.nle_clip_organization import NLE_CLIP_ORGANIZATION_POLICY
     from roughcut.adapters.nle_export_store import NleExportStore
@@ -1415,15 +1400,19 @@ def test_clip_organization_policy_prevents_reusing_a_legacy_receipt(
 
     root, edit_version_id, revision = _prepare_single_export(tmp_path)
     destination = tmp_path / ("legacy.fcpxml" if route == "fcpxml" else "legacy.xml")
-    kwargs = dict(
-        run_id="wfr_test", action_id="legacy_policy", edit_version_id=edit_version_id,
-        expected_revision=revision, route=route, destination=destination,
-        alignment_artifact_id=None,
-    )
+    kwargs = {
+        "run_id": "wfr_test", "action_id": "legacy_policy", "edit_version_id": edit_version_id,
+        "expected_revision": revision, "route": route, "destination": destination,
+        "alignment_artifact_id": None,
+    }
     prepared = nle_handoff.prepare_nle_export(root, **kwargs)
     assert prepared.request["clip_organization_policy"] == NLE_CLIP_ORGANIZATION_POLICY
     legacy_request = dict(prepared.request)
-    legacy_request.pop("clip_organization_policy")
+    legacy_request.pop("export_timing_policy")
+    if organization is None:
+        legacy_request.pop("clip_organization_policy")
+    else:
+        legacy_request["clip_organization_policy"] = organization
     assert nle_export_request_hash(legacy_request) != prepared.request_hash
     with monkeypatch.context() as patch:
         patch.setattr(nle_handoff, "_request_projection", lambda **_kwargs: legacy_request)
@@ -1432,8 +1421,15 @@ def test_clip_organization_policy_prevents_reusing_a_legacy_receipt(
     receipt_path = root / "exports/handoffs/receipts/legacy_policy.json"
     receipt_before = receipt_path.read_bytes()
     assert NleExportStore(root).read("legacy_policy") == legacy
+    def no_rewrite(*args, **kwargs):
+        pytest.fail("receipt verification must not call a new writer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nle_handoff, "write_nle_export", no_rewrite)
+        readback = approve_nle_export(root, **kwargs)
+    assert readback.readback and readback.receipt == legacy
     with pytest.raises(NleHandoffError) as caught:
-        approve_nle_export(root, **kwargs)
+        approve_nle_export(root, **{**kwargs, "destination": tmp_path / destination.with_stem("other").name})
     assert caught.value.code == "nle_export_action_conflict"
     assert destination.read_bytes() == output_before
     assert receipt_path.read_bytes() == receipt_before
@@ -1834,9 +1830,7 @@ def test_new_approval_reads_timecode_once_after_fingerprint_validation_and_prese
     }
     baseline = nle_handoff.prepare_nle_export(root, **kwargs)
     first = approve_nle_export(root, **kwargs)
-    assert calls == (
-        [baseline.timeline.main_track.clips[0].source_locator] if route == "fcpxml" else []
-    )
+    assert calls == [baseline.timeline.main_track.clips[0].source_locator]
     assert first.receipt.request_hash == baseline.request_hash
     payload = destination.read_bytes()
     if route == "fcpxml":
@@ -1846,6 +1840,9 @@ def test_new_approval_reads_timecode_once_after_fingerprint_validation_and_prese
         assert len(serialized) == len(baseline.timeline.main_track.clips)
         for item, clip in zip(serialized, baseline.timeline.main_track.clips, strict=True):
             assert item.attrib["start"] == fcpxml_time(clip.source_in_ticks + 120_000)
+    else:
+        xml = ET.fromstring(payload)
+        assert xml.findtext(".//file/timecode/frame") == "25"
 
     def reject_read(*args: object) -> int:
         raise AssertionError("receipt readback must not run new source timecode parsing")
@@ -2001,3 +1998,106 @@ def test_real_confirmed_absence_exports_zero_and_keeps_receipt_readback(
 
     monkeypatch.setattr(nle_handoff, "inspect_source_timecode", reject_read)
     assert approve_nle_export(root, **kwargs).receipt == first.receipt
+
+
+def test_historical_correlation_v1_supports_workflow_status_and_nle_prepare(tmp_path, monkeypatch):
+    from roughcut.application.workflows import workflow_status
+    from roughcut.domain.alignment import (
+        AUDALIGN_CORRELATION_PROFILE_VERSION,
+        AUDALIGN_CORRELATION_WRITER_PROFILE,
+        AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+    )
+    from roughcut.domain.workflow import canonical_sha256_v1
+
+    root, edit_version_id, revision, current_operation, current_alignment = _prepare_multicam_export(
+        tmp_path, monkeypatch
+    )
+    workflows = WorkflowStore(root)
+    run = workflows.read_run("wfr_test")
+    current = run.multicam_alignment_continuation
+    setup = run.multicam_setup
+    decision = run.artifact_refs["decision"]
+    assert current and setup and decision and current.setup_hash
+    profile_identity = {
+        "writer_profile_name": AUDALIGN_CORRELATION_PROFILE_NAME,
+        "writer_profile_version": AUDALIGN_CORRELATION_PROFILE_VERSION,
+        "writer_profile_hash": AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+    }
+    operation, alignment = continuation_module._continuation_ids(
+        run, decision, setup, current.setup_hash, **profile_identity,
+    )
+    legacy = replace(current, operation_id=operation, alignment_id=alignment, **profile_identity)
+    _, request_hash = continuation_module._request_facts(
+        root, run, legacy, setup, AUDALIGN_CORRELATION_WRITER_PROFILE,
+    )
+    legacy = replace(legacy, request_hash=request_hash)
+    store = MediaOperationStore(root, run.project_id)
+    original_record = store.read(current_operation)
+    original_artifact = AlignmentStore(root).read(current_alignment)
+    assert original_record and original_artifact and original_record.input_hash
+    artifact = _fixture_alignment_artifact(
+        root, operation_id=operation, alignment_id=alignment, request_hash=request_hash,
+        input_hash=original_record.input_hash, partial=False,
+    )
+    artifact = replace(artifact, source_basis=original_artifact.source_basis)
+    AlignmentStore(root).publish(alignment, artifact)
+    with store.writer(operation, create=True) as acquired:
+        assert acquired
+        store.write_locked(replace(
+            original_record, operation_id=operation, request_hash=request_hash,
+            result_ref=AlignmentOperationResult(alignment, 1, artifact.content_hash),
+        ))
+    workflows.write_run(
+        replace(run, multicam_alignment_continuation=legacy),
+        expected_run_hash=canonical_sha256_v1(run.to_dict()),
+    )
+    status = workflow_status(root, run.run_id)
+    assert status["multicam_alignment"]["status"] == "succeeded"
+    prepared = nle_handoff.prepare_nle_export(
+        root, run_id=run.run_id, action_id="nle_old_alignment", edit_version_id=edit_version_id,
+        expected_revision=revision, route="fcpxml", destination=tmp_path / "legacy-align.fcpxml",
+        alignment_artifact_id=alignment,
+    )
+    assert prepared.alignment == artifact
+    assert prepared.timeline.auxiliary_tracks[0].clips
+
+
+def test_approved_50p_exports_probe_historical_media_record_and_retain_stereo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nle_synthetic_media import make_50p_movie
+
+    from roughcut.adapters.ffprobe import probe_media
+    from roughcut.adapters.source_timecode import inspect_source_timecode
+
+    monkeypatch.setattr(nle_handoff, "inspect_source_timecode", inspect_source_timecode)
+
+    source = tmp_path / "synthetic-original.mov"
+    make_50p_movie(source)
+    probe = probe_media(source)
+    root, decision, revision = _prepare_single_export(
+        tmp_path, media_payload=source.read_bytes(), frame_rate=50,
+        source_probe=replace(probe, video_duration_ticks=None, audio_channels=None),
+    )
+    historical_source = ProjectStore(root).load().sources[0].to_dict()
+    for route, suffix in (("fcp7_xml", "xml"), ("fcpxml", "fcpxml")):
+        destination = tmp_path / f"public-50p.{suffix}"
+        kwargs = {
+            "run_id": "wfr_test", "action_id": f"new_50p_{route}", "edit_version_id": decision,
+            "expected_revision": revision, "route": route, "destination": destination,
+            "alignment_artifact_id": None,
+        }
+        outcome = approve_nle_export(root, **kwargs)
+        value = ET.fromstring(destination.read_bytes())
+        if route == "fcp7_xml":
+            assert value.findtext(".//file/timecode/frame") == "180002"
+            assert value.findtext(".//file/duration") == "250"
+            assert value.findtext("./sequence/media/audio/numOutputChannels") == "2"
+        else:
+            asset = value.find("./resources/asset")
+            assert asset.attrib["start"] == fcpxml_time(432_004_800)
+            assert asset.attrib["duration"] == "5s"
+            assert asset.attrib["audioChannels"] == "2"
+        readback = approve_nle_export(root, **kwargs)
+        assert readback.readback and readback.receipt == outcome.receipt
+    assert ProjectStore(root).load().sources[0].to_dict() == historical_source

@@ -307,6 +307,7 @@ def test_contiguous_audio_only_and_ntsc_exports_preserve_playback(
         clips = tuple(replace(
             clip, source_nominal_frame_rate=source_rate,
             source_duration_ticks=4000 * source_rate.ticks_per_frame,
+            source_timecode_origin_ticks=600 * source_rate.ticks_per_frame,
             source_in_ticks=(index + 2) * duration, source_out_ticks=(index + 3) * duration,
             timeline_in_ticks=index * duration, timeline_out_ticks=(index + 1) * duration,
         ) for index, clip in enumerate(base.main_track.clips))
@@ -316,3 +317,19 @@ def test_contiguous_audio_only_and_ntsc_exports_preserve_playback(
     after = fcpxml.write_fcpxml(base) if route == "fcpxml" else fcp7_xml.write_fcp7_xml(base)
     _assert_same_playback(raw, after, route)
     assert len(coalesce_nle_clips(base, route=route)[0].main_track.clips) == 1
+
+
+@pytest.mark.parametrize("route", ["fcpxml", "fcp7_xml"])
+def test_50p_keeps_a_serialized_overlap_even_when_source_refs_touch(tmp_path: Path, route: str) -> None:
+    base = build_timeline(tmp_path, multicam=False, rate=RationalRate(50, 1))
+    clips = tuple(
+        replace(
+            clip, source_in_ticks=1_200 + index * 3_600, source_out_ticks=1_200 + (index + 1) * 3_600,
+            timeline_in_ticks=index * 3_600, timeline_out_ticks=(index + 1) * 3_600,
+        )
+        for index, clip in enumerate(base.main_track.clips[:2])
+    )
+    timeline = replace(base, duration_ticks=7_200, tracks=(replace(base.main_track, items=clips),))
+    organized, members = coalesce_nle_clips(timeline, route=route)
+    assert organized == timeline
+    assert len(members) == 2

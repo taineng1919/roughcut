@@ -57,9 +57,11 @@ class MediaProbe:
     audio_codec: str | None
     audio_sample_rate: int | None
     rotation_degrees: int
+    video_duration_ticks: int | None = None
+    audio_channels: int | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "duration_ticks": self.duration_ticks,
             "container_start_ticks": self.container_start_ticks,
             "first_content_ticks": self.first_content_ticks,
@@ -72,6 +74,12 @@ class MediaProbe:
             "audio_sample_rate": self.audio_sample_rate,
             "rotation_degrees": self.rotation_degrees,
         }
+
+        if self.video_duration_ticks is not None:
+            payload["video_duration_ticks"] = self.video_duration_ticks
+        if self.audio_channels is not None:
+            payload["audio_channels"] = self.audio_channels
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MediaProbe:
@@ -94,6 +102,8 @@ class MediaProbe:
             audio_codec=_optional_string(data.get("audio_codec")),
             audio_sample_rate=_optional_integer(data.get("audio_sample_rate")),
             rotation_degrees=_integer(data, "rotation_degrees"),
+            video_duration_ticks=_optional_integer(data.get("video_duration_ticks")),
+            audio_channels=_optional_integer(data.get("audio_channels")),
         )
 
 

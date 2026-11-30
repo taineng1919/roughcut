@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from dataclasses import fields, replace
 
-from roughcut.adapters.nle_time import fcp7_frame_range, project_fcpxml_timing
+from roughcut.adapters.nle_time import project_fcp7_timing, project_fcpxml_timing
 from roughcut.domain.nle_handoff import (
     NleHandoffClip,
     NleHandoffError,
     NleHandoffTimeline,
 )
 
-NLE_CLIP_ORGANIZATION_POLICY = "contiguous_source_mapping_v1"
+LEGACY_NLE_CLIP_ORGANIZATION_POLICY = "contiguous_source_mapping_v1"
+NLE_CLIP_ORGANIZATION_POLICY = "contiguous_serialized_source_mapping_v2"
 
 # Actual serialized output in/out and file-local source start, all in ticks.
 PlaybackRange = tuple[int, int, int]
@@ -147,25 +148,15 @@ def _playback_ranges(timeline: NleHandoffTimeline, route: str) -> dict[str, Play
         return result
     if route != "fcp7_xml":
         raise ValueError(f"unknown NLE organization route: {route}")
+    frames_by_id = project_fcp7_timing(timeline)
+    project_step = timeline.frame_rate.ticks_per_frame
     for track in timeline.tracks:
         for clip in track.clips:
-            if "video" in clip.media_types and clip.source_is_vfr:
-                raise NleHandoffError(
-                    "nle_export_rate_unsupported",
-                    "Roughcut FCP7 XML variable-frame-rate video Source is unsupported",
-                )
-            frames = fcp7_frame_range(
-                source_in_ticks=clip.source_in_ticks,
-                source_out_ticks=clip.source_out_ticks,
-                timeline_in_ticks=clip.timeline_in_ticks,
-                timeline_out_ticks=clip.timeline_out_ticks,
-                source_duration_ticks=clip.source_duration_ticks,
-                sequence_rate=timeline.frame_rate,
-                source_rate=clip.source_nominal_frame_rate or timeline.frame_rate,
-            )
+            frames = frames_by_id[clip.logical_clip_id]
+            source_step = (clip.source_nominal_frame_rate or timeline.frame_rate).ticks_per_frame
             result[clip.logical_clip_id] = (
-                frames.timeline_in * timeline.frame_rate.ticks_per_frame,
-                frames.timeline_out * timeline.frame_rate.ticks_per_frame,
-                clip.source_in_ticks,
+                frames.timeline_in * project_step,
+                frames.timeline_out * project_step,
+                frames.source_in * project_step + (frames.mixed_rates_offset or 0) * source_step,
             )
     return result

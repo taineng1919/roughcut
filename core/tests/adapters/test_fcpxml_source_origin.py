@@ -85,8 +85,13 @@ def test_source_origins_only_translate_source_and_parent_coordinates(
     # After removing only origins, the complete document matches: all cut ranges,
     # duration, formats, paths, names, IDs, lane placement and ordering are intact.
     assert ET.tostring(root) == ET.tostring(ET.fromstring(write_fcpxml(base)))
-    if case == "repeated":
-        assert write_fcp7_xml(timeline) == write_fcp7_xml(base)
+    if case == "repeated" and child_origin % base.frame_rate.ticks_per_frame == 0:
+        legacy = ET.fromstring(write_fcp7_xml(timeline))
+        for file in legacy.findall(".//file"):
+            timecode = file.find("timecode")
+            if timecode is not None:
+                file.remove(timecode)
+        assert ET.tostring(legacy) == ET.tostring(ET.fromstring(write_fcp7_xml(base)))
 
 
 @pytest.mark.parametrize("origin", [-1, True, 1.5, "100"])

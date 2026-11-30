@@ -325,7 +325,11 @@ def _sample_origin(
     if reserved or flags & ~0x7 or not scale or not duration or not frames:
         raise _invalid("unsupported timecode format flags or rate")
     rate = Fraction(scale, duration)
-    if rate != Fraction(source_rate.numerator, source_rate.denominator):
+    video_rate = Fraction(source_rate.numerator, source_rate.denominator)
+    if flags & 1 and video_rate == 50:
+        raise _invalid("drop-frame timecode is unsupported on 50p video")
+    half_rate_50p = video_rate == 50 and rate == 25
+    if rate != video_rate and not half_rate_50p:
         raise _invalid("timecode rate differs from source rate")
     if frames != (rate.numerator + rate.denominator - 1) // rate.denominator:
         raise _invalid("inconsistent timecode frame count")

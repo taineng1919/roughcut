@@ -28,9 +28,12 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 class NleHandoffError(ValueError):
     """A closed NLE handoff or export boundary error."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self, code: str, message: str, *, details: dict[str, object] | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.details = details or {}
 
 
 def _error(code: str, message: str) -> NleHandoffError:
@@ -51,6 +54,8 @@ def _validate_repeated_source_metadata(tracks: tuple[NleHandoffTrack, ...]) -> N
                 clip.source_is_vfr,
                 clip.source_audio_sample_rate,
                 clip.source_timecode_origin_ticks,
+                clip.source_video_duration_ticks,
+                clip.source_audio_channels,
                 clip.media_types,
             )
             previous = catalog.get(clip.source_id)
@@ -142,6 +147,13 @@ class NleHandoffClip:
     media_types: tuple[str, ...]
     av_link_id: str
     source_timecode_origin_ticks: int = 0
+    source_video_duration_ticks: int | None = None
+    source_audio_channels: int | None = None
+    alignment_residual_ticks: int = 0
+
+    @property
+    def playable_source_duration_ticks(self) -> int:
+        return self.source_video_duration_ticks or self.source_duration_ticks
 
     def __post_init__(self) -> None:
         _safe_id(self.logical_clip_id, field="clip logical identity")
@@ -157,10 +169,13 @@ class NleHandoffClip:
             minimum=1,
         )
         _integer(self.source_timecode_origin_ticks, field="clip source_timecode_origin_ticks")
+        _integer(self.alignment_residual_ticks, field="clip alignment_residual_ticks")
         _string(self.source_display_name, field="clip source_display_name")
         for name, value in (
             ("clip source_width", self.source_width),
             ("clip source_height", self.source_height),
+            ("clip source_video_duration_ticks", self.source_video_duration_ticks),
+            ("clip source_audio_channels", self.source_audio_channels),
         ):
             if value is not None:
                 _integer(value, field=name, minimum=1)
