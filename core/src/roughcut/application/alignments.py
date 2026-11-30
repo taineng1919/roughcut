@@ -120,7 +120,6 @@ from roughcut.domain.alignment import (
     AUDALIGN_OVERLAP_PROBE_TICKS,
     AUDALIGN_OVERLAP_PROFILE_VERSION,
     AUDALIGN_OVERLAP_WRITER_PROFILE,
-    correlation_offset_drifts,
     AUDALIGN_VERSION,
     BBC_ALGORITHM_NAME,
     BBC_ALGORITHM_UPSTREAM,
@@ -142,6 +141,7 @@ from roughcut.domain.alignment import (
     AlignmentSummary,
     MulticamAlignmentArtifact,
     alignment_request_projection,
+    correlation_offset_drifts,
     hash_alignment_request,
     parse_alignment_request_groups,
     seconds_to_ticks,
@@ -1997,9 +1997,12 @@ def _process_correlation_camera(
                             unverifiable_segments.append((0, main_duration, "uncertain", empty_evidence(coarse_code)))
                         continue
 
-                    def check_sources() -> None:
-                        _assert_source_matches_frozen(main_path, main_source, frozen_identity, main_source_id)
-                        _assert_source_matches_frozen(aux_path, aux_source, frozen_identity, aux_source_id)
+                    def check_sources(
+                        main_basis: tuple[Path, SourceAsset, str] = (main_path, main_source, main_source_id),
+                        aux_basis: tuple[Path, SourceAsset, str] = (aux_path, aux_source, aux_source_id),
+                    ) -> None:
+                        for path, source, source_id in (main_basis, aux_basis):
+                            _assert_source_matches_frozen(path, source, frozen_identity, source_id)
 
                     representative, evidence = _verify_correlation_overlap(
                         main_path=main_path, auxiliary_path=aux_path, main_duration=main_duration,

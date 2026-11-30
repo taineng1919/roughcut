@@ -46,7 +46,7 @@ def test_overlap_admission_rejects_weak_drift_and_one_frame_overrun(tmp_path, mo
     ):
         decisions = iter(native_offsets)
 
-        def recognize(*args, **kwargs):
+        def recognize(*args, decisions=decisions, **kwargs):
             offset = next(decisions)
             candidates = []
             if offset == "ambiguous":
@@ -113,10 +113,10 @@ def test_split_rolls_with_ffmpeg_and_managed_audalign(tmp_path, monkeypatch):
     # Shared independently varying 10 ms energy cells with non-periodic PCM.
     waveform = [
         rng.randrange(-level, level)
-        for level in (rng.randrange(2000, 30_000) for _ in range(3_000))
+        for level in (rng.randrange(2000, 30_000) for _ in range(3_700))
         for _ in range(80)
     ]
-    slices = [(0, 11), (19, 30), (3, 27)]
+    slices = [(0, 15), (22, 37), (10, 26)]
     root = tmp_path / "project"
     project = create_project(root, "Split rolls", frame_rate=50)
     for number, (start, end) in enumerate(slices):
@@ -147,10 +147,10 @@ def test_split_rolls_with_ffmpeg_and_managed_audalign(tmp_path, monkeypatch):
     assert artifact.algorithm.verification_profile.version == 2
     mapped = {interval.main["source_id"]: interval for interval in artifact.intervals if interval.classification == "mapped"}
     assert set(mapped) == {first, second}
-    assert mapped[first].evidence["representative_b_ticks"] == 3 * TICKS_PER_SECOND
-    assert mapped[second].evidence["representative_b_ticks"] == -16 * TICKS_PER_SECOND
+    assert mapped[first].evidence["representative_b_ticks"] == 10 * TICKS_PER_SECOND
+    assert mapped[second].evidence["representative_b_ticks"] == -12 * TICKS_PER_SECOND
     for interval in mapped.values():
         assert interval.evidence["support_probe_count"] == 3
         assert interval.evidence["max_local_offset_error_ticks"] <= 2_400
-    assert artifact.summary.missing_ticks == 6 * TICKS_PER_SECOND
+    assert artifact.summary.missing_ticks == 21 * TICKS_PER_SECOND
     assert alignments.run_align_multicam(root, **kwargs).readback

@@ -108,7 +108,12 @@ def _make_marked_source(path: Path, colors: tuple[str, ...]) -> None:
             ["-f", "lavfi", "-i", f"color=c={color}:s=320x180:r=25:d={SEGMENT_SECONDS}"]
         )
         command.extend(
-            ["-f", "lavfi", "-i", f"sine=f={frequency}:sample_rate=48000:d={SEGMENT_SECONDS}"]
+            [
+                "-f", "lavfi", "-i",
+                rf"aevalsrc=if(eq(n\,0)\,0*st(0\,{frequency})\,0)"
+                f"+0.025*sin(2*PI*{frequency}*t)+0.18*(2*random(0)-1)"
+                f":sample_rate=48000:d={SEGMENT_SECONDS}",
+            ]
         )
     inputs = "".join(f"[{index * 2}:v][{index * 2 + 1}:a]" for index in range(len(colors)))
     command.extend(

@@ -7,7 +7,7 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from itertools import combinations
+from itertools import combinations, pairwise
 from typing import Any, Literal, cast
 
 from roughcut.domain.errors import WorkflowError
@@ -1428,7 +1428,7 @@ def correlation_offset_drifts(offsets: list[int]) -> bool:
     return (
         len(offsets) == 3
         and abs(offsets[-1] - offsets[0]) > AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS // 2
-        and (offsets[0] < offsets[1] < offsets[2] or offsets[0] > offsets[1] > offsets[2])
+        and (offsets[0] <= offsets[1] <= offsets[2] or offsets[0] >= offsets[1] >= offsets[2])
     )
 
 
@@ -1466,9 +1466,9 @@ def _validate_audalign_correlation_evidence(
     if percentages != sorted_pcts:
         raise _error("alignment_integrity_error", "rejected out-of-order correlation probe records")
     # Start positions must be unique for different percentages
-    starts = [item["auxiliary_start_ticks"] for item in probe_records]
+    starts = [cast(int, item["auxiliary_start_ticks"]) for item in probe_records]
     if overlap_profile and any(
-        b - a < AUDALIGN_OVERLAP_PROBE_TICKS for a, b in zip(starts, starts[1:])
+        b - a < AUDALIGN_OVERLAP_PROBE_TICKS for a, b in pairwise(starts)
     ):
         raise _error("alignment_integrity_error", "overlap verification windows must be ordered and disjoint")
     if len(starts) != len(set(starts)):

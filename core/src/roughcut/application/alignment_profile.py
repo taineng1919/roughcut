@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import math
 import operator
-from collections.abc import Callable, Sequence
-
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import combinations
@@ -25,10 +23,10 @@ from roughcut.domain.alignment import (
     ALIGNMENT_VERIFICATION_WINDOW_TICKS,
     AUDALIGN_CORRELATION_PROBE_PERCENTS,
     AUDALIGN_CORRELATION_PROBE_TICKS,
-    AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS,
     AUDALIGN_CORRELATION_PROFILE_NAME,
     AUDALIGN_CORRELATION_PROFILE_VERSION,
     AUDALIGN_CORRELATION_WRITER_PROFILE,
+    AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS,
     AlignmentError,
     seconds_to_ticks,
 )
@@ -269,7 +267,7 @@ def correlation_overlap(
         vr = n * sum(map(operator.mul, right, right)) - sr * sr
         if vl <= 0 or vr <= 0:
             return 0.0
-        return (n * sum(map(operator.mul, left, right)) - sl * sr) / math.sqrt(vl * vr)
+        return float(n * sum(map(operator.mul, left, right)) - sl * sr) / math.sqrt(vl * vr)
 
     scores: list[tuple[float, int]] = []
     for index, lag in enumerate(range(minimum_bins - len(auxiliary), len(main) - minimum_bins + 1)):

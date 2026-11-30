@@ -625,7 +625,7 @@ def multicam_alignment_status(
         and continuation.writer_profile_version == BBC_PROFILE_VERSION
         and continuation.writer_profile_hash == BBC_WRITER_PROFILE_SHA256
     )
-    correlation_profiles = {
+    correlation_profiles: dict[tuple[int | None, str | None], dict[str, object]] = {
         (AUDALIGN_OVERLAP_PROFILE_VERSION, AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256):
             AUDALIGN_OVERLAP_WRITER_PROFILE,
         (AUDALIGN_CORRELATION_PROFILE_VERSION, AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256):
