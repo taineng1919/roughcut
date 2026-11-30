@@ -57,7 +57,7 @@ def _mcp_call(name: str, arguments: dict[str, object]) -> dict[str, object]:
 
 
 def test_transcript_version_tools_remain_listed_at_schema_version_eleven() -> None:
-    assert TOOL_SCHEMA_VERSION == 32
+    assert TOOL_SCHEMA_VERSION == 33
     assert {tool["name"] for tool in roughcut.mcp.TOOLS} >= {
         "transcript_correct",
         "transcript_version_activate",
@@ -209,7 +209,7 @@ def test_cli_and_mcp_failures_are_versioned_and_quiet(
     assert streams.err == ""
     assert len(streams.out.splitlines()) == 1
     payload = json.loads(streams.out)
-    assert payload["tool_schema_version"] == 32
+    assert payload["tool_schema_version"] == 33
     assert payload["error"] == {"code": "transcript_version_operation_failed"}
 
     monkeypatch.setattr(roughcut.mcp, "correct_transcript", fail)

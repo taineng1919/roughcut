@@ -131,7 +131,7 @@ def _stdio(name: str, arguments: dict[str, object]) -> dict[str, object]:
 
 
 def test_w2_tools_remain_available_in_current_tool_schema() -> None:
-    assert TOOL_SCHEMA_VERSION == 32
+    assert TOOL_SCHEMA_VERSION == 33
     assert {tool["name"] for tool in roughcut.mcp.TOOLS} >= {
         "readable_transcript_read",
         "transcript_selection_resolve",

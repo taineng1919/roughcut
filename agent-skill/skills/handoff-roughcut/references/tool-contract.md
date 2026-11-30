@@ -1,7 +1,7 @@
 # Agent tool contract
 
 Schema version: 1
-Tool schema version: 32
+Tool schema version: 33
 
 `roughcut` and the local `roughcut-mcp` server expose the same application
 services. Their successful payloads include `schema_version`,
@@ -9,11 +9,46 @@ services. Their successful payloads include `schema_version`,
 `source_commit` is the exact 40-character committed HEAD SHA injected by the
 release builder in staging (shared by wheel and source bundle); dev checkouts
 report `null`. It is an additive build-identity field and does not bump
-tool schema (still 32); bootstrap requires full identity equality
+the tool schema; bootstrap requires full identity equality
 (`schema_version` + `core_version` + `tool_schema_version` + `source_commit`)
 for REUSE, any difference → UPDATE.
 
-Tool schema 32 is the current production contract. It retains every schema-31
+Tool schema 33 adds optional `frame_rate` (`25` or `50`) to MCP
+`project_create` and `--frame-rate 25|50` to CLI `project-create`. Omission
+keeps 25 fps. Project settings are the export frame-rate basis.
+
+A schema-2 `source_excerpt` can carry `continuous_ranges` in
+`content_draft_create`, `content_draft_revise_scoped` and
+`workflow_action(submit_draft)`. Each range has exactly `version: 1`,
+zero-based `first_ref`, `ref_count` (at least two), `start_ticks` and
+`end_ticks`. Ranges are ordered, disjoint and bind an ordered slice of
+refs on one original. The first and last selected ref supply the half-open
+playback bounds. A range includes the pauses between refs. Add it only for
+a deliberate continuity decision and use initial-draft audition to approve
+the exact interval and its duration. Draft approval and Proposal compilation
+use the same displayed Brief upper bound for drafts with a continuity decision.
+Without the field, refs keep their separate playback ranges. When editing
+a range, explicitly replace or clear the affected decision before approval.
+
+A continuous source clip adds `source_refs: {"version": 1, "refs": [...]}`
+to the Proposal and Decision. It uses the first ref as its legacy
+`segment_id` and carries every ordered ref as evidence. Only the compiled
+approved Draft or trusted edit lineage can authorize those multi-ref bounds.
+`edit_change(trim)` may adjust the actual source range within the approved
+bounds and available media. Legacy serialized clips and Drafts keep their
+original hashes.
+
+NLE errors can include `source_id`, `clip_id`, `field`, `actual` and
+`expected` alongside the stable `code`. A video extent or channel layout
+that cannot be verified for same-rate 50p uses
+`nle_export_source_frame_extent_unknown` or
+`nle_export_source_audio_channels_unknown`. The file formats and request
+arguments remain the same. The request hash binds the new timing and
+organization policies, and exact historic approvals remain readable
+against their original output. New serialization uses a new action and
+destination.
+
+Tool schema 32 historically retained every schema-31
 entry byte-for-byte and adds exactly three closed Qwen credential tool entries:
 `qwen_credential_configure`, `qwen_credential_readiness`, and
 `qwen_credential_clear`. These are the minimal configuration/readiness public
@@ -48,7 +83,7 @@ may carry the durable workflow-scoped Multicam Setup described below, and
 Integrity/read failures from that surface use `decision_read_integrity`; no
 workflow action is added.
 
-## Multicam exact source pairs (introduced in tool schema 30; retained by 32)
+## Multicam exact source pairs (introduced in tool schema 30; retained by 33)
 
 Each `align_multicam` auxiliary camera object keeps its required
 `camera_id/ordered_source_ids` shape and may additionally carry exactly one
@@ -348,7 +383,7 @@ surface using its current exact bindings and artifact ref. Unsupported stages,
 completed/canceled runs, stale refs, and missing or corrupt artifacts fail closed;
 the legacy Proposal/Decision Review flags keep their existing behavior.
 
-## Current contract: approved NLE export (introduced in tool schema 30; retained by 32)
+## Current contract: approved NLE export (introduced in tool schema 30; retained by 33)
 
 `approve_nle_export` is the only public entry for writing an editable NLE
 handoff. It is independent from `workflow_action(approve_export)`, which remains
@@ -535,7 +570,7 @@ the Agent must not sleep, poll the invalid Host task, or invent progress.
 `operation_not_found` and the closed `operation_*` integrity/write errors are
 returned unchanged in the standard versioned error payload.
 
-## Current contract: tracked public media starts (schema-30 surface retained by 32)
+## Current contract: tracked public media starts (schema-30 surface retained by 33)
 
 This section is normative for the current implementation. It closes the public
 start path after the schema-24 pure-status phase; it retains the schema-28 media
@@ -647,7 +682,7 @@ The next WorkBuddy proof must be written to a new report file and separate:
 Neither proof may use user media, download FunASR, invoke real FFmpeg, or perform
 a formal Render.
 
-## Multicam surface (schema-30 feature retained by 32; Correlation production route)
+## Multicam surface (schema-30 feature retained by 33; Correlation production route)
 
 Tool schema 29 entries above remain unchanged; schema 30 adds the closed
 `source_pairs` input described at the top of this contract. The multicamera public surface is supported on the verified macOS scope. Windows M2.7 entries and automatic continuation fail closed, and natural real multi-file behavior is unverified. This section
@@ -666,13 +701,11 @@ roughcut multicam-parallel-render-prepare --project <path> --edit-version-id <id
 roughcut multicam-parallel-render-start --project <path> --operation-id <id> --prepare-ref-json <closed-ref> --json
 ```
 
-`align_multicam` 的公开请求形状不变。新写入只使用持久 runtime binding 中验证通过的
-`audalign==1.3.1` selection，并按 Audalign Correlation 的 44.1 kHz mono PCM16、15 秒
-20/50/80 bounded serial probes（`target=aux excerpt`、`against=full main`、至少 2/3 个
-non-chaining B cluster 且 diameter <=12000）执行；B 为
-`0 - auxiliary_probe_start + seconds_to_ticks(delta)`。不传入 finder overrides，不做
-L/R second pass、score/confidence admission、full-full Fingerprint、waveform 或 BBC fallback。
-旧 Audalign Fingerprint/profile2、waveform 和 BBC operation/artifact 仍按原 ID/hash 只读回读。
+`align_multicam` 保留公开请求形状。新版 writer 先按来源配对定位声音重叠，
+再由锁定的 `audalign==1.3.1` CorrelationRecognizer 验证重叠内三个短窗。
+合格的固定偏移以整数 ticks 输出，50p 验证残差最多 2,400 ticks。
+低信号、漂移和歧义保留覆盖空档。旧 Correlation v1、BBC、Waveform
+及 Fingerprint operation/artifact 可按原 ID 和 hash 只读校验。
 
 - CLI `align-multicam` / MCP `align_multicam`: tracked long start with exactly
   `project_path`, Host-held `operation_id`, `alignment_id`,

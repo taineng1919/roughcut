@@ -895,7 +895,7 @@ def test_confirmed_revision_proposal_becomes_next_revision_context_base(
 def test_actual_cli_and_stdio_mcp_revision_context_and_diff_are_equivalent(
     tmp_path: Path,
 ) -> None:
-    assert TOOL_SCHEMA_VERSION == 32
+    assert TOOL_SCHEMA_VERSION == 33
     state = _setup_project(tmp_path, schema=2)
     root = Path(state["project_path"])
     cli_context = subprocess.run(
@@ -996,7 +996,7 @@ def test_new_cli_and_mcp_missing_arguments_share_versioned_error(
     cli_payload = json.loads(cli.stdout)
     mcp_payload = _stdio_mcp(tool_name, {})
     assert cli_payload["error"] == mcp_payload["error"] == {"code": "invalid_arguments"}
-    assert cli_payload["tool_schema_version"] == mcp_payload["tool_schema_version"] == 32
+    assert cli_payload["tool_schema_version"] == mcp_payload["tool_schema_version"] == 33
 
 
 def test_actual_cli_and_mcp_domain_rejection_codes_match(tmp_path: Path) -> None:

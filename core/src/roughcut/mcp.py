@@ -163,6 +163,42 @@ def _call_with_exception_boundary(
         raise _UnexpectedOperationError from error
 
 
+CONTENT_DRAFT_REF_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "source_id": {"type": "string", "minLength": 1},
+        "transcript_version_id": {"type": "string", "minLength": 1},
+        "segment_id": {"type": "string", "minLength": 1},
+        "start_ticks": {"type": "integer", "minimum": 0},
+        "end_ticks": {"type": "integer", "minimum": 1},
+    },
+    "required": [
+        "source_id",
+        "transcript_version_id",
+        "segment_id",
+        "start_ticks",
+        "end_ticks",
+    ],
+    "additionalProperties": False,
+}
+
+CONTINUOUS_SOURCE_RANGES_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "version": {"const": 1},
+            "first_ref": {"type": "integer", "minimum": 0},
+            "ref_count": {"type": "integer", "minimum": 2},
+            "start_ticks": {"type": "integer", "minimum": 0},
+            "end_ticks": {"type": "integer", "minimum": 1},
+        },
+        "required": ["version", "first_ref", "ref_count", "start_ticks", "end_ticks"],
+        "additionalProperties": False,
+    },
+}
+
+
 CLIP_SCHEMA = {
     "type": "object",
     "properties": {
@@ -174,6 +210,15 @@ CLIP_SCHEMA = {
         "source_out_ticks": {"type": "integer", "minimum": 1},
         "reason": {"type": "string", "minLength": 1},
         "display_text": {"type": "string", "minLength": 1},
+        "source_refs": {
+            "type": "object",
+            "properties": {
+                "version": {"const": 1},
+                "refs": {"type": "array", "minItems": 2, "items": CONTENT_DRAFT_REF_SCHEMA},
+            },
+            "required": ["version", "refs"],
+            "additionalProperties": False,
+        },
     },
     "required": [
         "clip_id",
@@ -221,25 +266,6 @@ TRANSCRIPT_SELECTION_SCHEMA = {
     "additionalProperties": False,
 }
 
-CONTENT_DRAFT_REF_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "source_id": {"type": "string", "minLength": 1},
-        "transcript_version_id": {"type": "string", "minLength": 1},
-        "segment_id": {"type": "string", "minLength": 1},
-        "start_ticks": {"type": "integer", "minimum": 0},
-        "end_ticks": {"type": "integer", "minimum": 1},
-    },
-    "required": [
-        "source_id",
-        "transcript_version_id",
-        "segment_id",
-        "start_ticks",
-        "end_ticks",
-    ],
-    "additionalProperties": False,
-}
-
 CONTENT_DRAFT_BLOCK_SCHEMA = {
     "oneOf": [
         {
@@ -253,6 +279,7 @@ CONTENT_DRAFT_BLOCK_SCHEMA = {
                     "items": CONTENT_DRAFT_REF_SCHEMA,
                 },
                 "canonical_text": {"type": "string", "minLength": 1},
+                "continuous_ranges": CONTINUOUS_SOURCE_RANGES_SCHEMA,
             },
             "required": ["block_id", "kind", "refs"],
             "additionalProperties": False,
@@ -716,6 +743,7 @@ _WORKFLOW_ACTION_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
                                     "minItems": 1,
                                     "items": _WORKFLOW_RANGE_REF_SCHEMA,
                                 },
+                                "continuous_ranges": CONTINUOUS_SOURCE_RANGES_SCHEMA,
                                 "canonical_text": {
                                     "type": "string",
                                     "minLength": 1,
@@ -1142,6 +1170,7 @@ TOOLS = (
             "properties": {
                 "project_path": {"type": "string", "minLength": 1},
                 "name": {"type": "string", "minLength": 1},
+                "frame_rate": {"type": "integer", "enum": [25, 50], "default": 25},
                 "output_preset": {
                     "type": "string",
                     "enum": ["landscape_1080p", "portrait_1080p"],
@@ -2096,7 +2125,9 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
             payload.update(outcome.to_dict())
             return _response(request_id, _tool_result(payload))
         except NleHandoffError as error:
-            return _response(request_id, _tool_result(_versioned_error(error.code), is_error=True))
+            return _response(
+                request_id, _tool_result(_versioned_error(error.code, details=error.details), is_error=True)
+            )
         except (OSError, ProjectError):
             return _response(
                 request_id,
@@ -3121,6 +3152,7 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
                 "project_path",
                 "name",
                 "output_preset",
+                "frame_rate",
             )
             project_path = _string_argument(arguments, "project_path")
             name = _string_argument(arguments, "name")
@@ -3132,6 +3164,7 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
                             Path(project_path),
                             name,
                             output_preset=_optional_string_argument(arguments, "output_preset"),
+                            frame_rate=_integer_argument(arguments, "frame_rate") if "frame_rate" in arguments else 25,
                         )
                     )
                 ),
@@ -3472,10 +3505,10 @@ def _parallel_operation_payload(outcome: Any) -> dict[str, object]:
     return payload
 
 
-def _versioned_error(code: str) -> dict[str, object]:
+def _versioned_error(code: str, *, details: dict[str, object] | None = None) -> dict[str, object]:
     payload = health()
     payload["ok"] = False
-    payload["error"] = {"code": code}
+    payload["error"] = {"code": code, **(details or {})}
     return payload
 
 

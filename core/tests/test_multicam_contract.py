@@ -43,7 +43,7 @@ def test_phase3_vectors_have_the_frozen_37_22_15_owner_surface() -> None:
 
 
 def test_schema26_adds_only_the_three_multicam_tools_and_reuses_status() -> None:
-    assert TOOL_SCHEMA_VERSION == 32
+    assert TOOL_SCHEMA_VERSION == 33
     names = [tool["name"] for tool in TOOLS]
     added = [
         "align_multicam",

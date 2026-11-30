@@ -113,7 +113,7 @@ def test_installed_health_reuse_and_update_on_source_commit(
     expected = {
         "schema_version": 1,
         "core_version": "0.2.8",
-        "tool_schema_version": 32,
+        "tool_schema_version": 33,
         "source_commit": "a" * 40,
     }
     launcher = tmp_path / "roughcut"
@@ -196,7 +196,7 @@ def test_bootstrap_wheel_validation_enforces_source_commit(tmp_path: Path) -> No
     expected = {
         "schema_version": 1,
         "core_version": "0.2.8",
-        "tool_schema_version": 32,
+        "tool_schema_version": 33,
         "source_commit": "a" * 40,
     }
     wheel_dir = tmp_path / "wheels"

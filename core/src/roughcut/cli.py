@@ -173,10 +173,10 @@ def _write_json(payload: dict[str, object]) -> None:
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
 
 
-def _json_error(error: str) -> NoReturn:
+def _json_error(error: str, *, details: dict[str, object] | None = None) -> NoReturn:
     payload = health()
     payload["ok"] = False
-    payload["error"] = {"code": error}
+    payload["error"] = {"code": error, **(details or {})}
     _write_json(payload)
     raise SystemExit(2)
 
@@ -418,6 +418,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--project")
     parser.add_argument("--name")
     parser.add_argument("--output-preset", choices=["landscape_1080p", "portrait_1080p"])
+    parser.add_argument("--frame-rate", type=int, choices=[25, 50], default=25)
     parser.add_argument("--source")
     parser.add_argument("--import-mode", choices=[mode.value for mode in ImportMode])
     parser.add_argument("--expected-revision", type=int)
@@ -603,7 +604,7 @@ def main(argv: list[str] | None = None) -> None:
             _write_json(payload)
             return
         except NleHandoffError as error:
-            _json_error(error.code)
+            _json_error(error.code, details=error.details)
         except (OSError, ProjectError, ValueError):
             _json_error("nle_export_integrity_error")
     if args.command == "media-operation-status":
@@ -1520,6 +1521,7 @@ def main(argv: list[str] | None = None) -> None:
                         Path(args.project),
                         args.name,
                         output_preset=args.output_preset,
+                        frame_rate=args.frame_rate,
                     )
                 )
             )

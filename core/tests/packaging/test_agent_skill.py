@@ -253,7 +253,7 @@ def test_all_canonical_skill_contracts_are_byte_identical() -> None:
     expected = CANONICAL_CONTRACT.read_bytes()
     contract = expected.decode("utf-8")
 
-    assert "Tool schema version: 32" in contract
+    assert "Tool schema version: 33" in contract
     assert "`minItems: 1` with no `maxItems`" in contract
     for path in CANONICAL_SKILLS.values():
         assert (path.parent / "references" / "tool-contract.md").read_bytes() == expected

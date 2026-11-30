@@ -182,7 +182,7 @@ def test_codex_host_boundary_runs_schema32_three_section_workflow(tmp_path: Path
     )
     mcp.stdin.flush()
     listed = rpc("tools/list", {})["result"]
-    assert listed["toolSchemaVersion"] == 32
+    assert listed["toolSchemaVersion"] == 33
     workflow_tool = next(item for item in listed["tools"] if item["name"] == "workflow_action")
     submit_branch = next(
         branch
@@ -195,7 +195,7 @@ def test_codex_host_boundary_runs_schema32_three_section_workflow(tmp_path: Path
     assert "maxItems" not in sections_schema
 
     health_payload = tool("health", {})
-    assert health_payload["tool_schema_version"] == 32
+    assert health_payload["tool_schema_version"] == 33
     started = tool(
         "workflow_start",
         {
@@ -357,7 +357,7 @@ def test_codex_host_boundary_runs_schema32_three_section_workflow(tmp_path: Path
     health_payload = json.loads(health.stdout)
     assert health_payload["schema_version"] == 1
     assert health_payload["core_version"] == __version__
-    assert health_payload["tool_schema_version"] == 32
+    assert health_payload["tool_schema_version"] == 33
     assert health_payload["ok"] is True
 
 

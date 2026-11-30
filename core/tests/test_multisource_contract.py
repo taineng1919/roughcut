@@ -73,7 +73,7 @@ def _mcp_payload(name: str, arguments: dict[str, object]) -> dict[str, object]:
 
 
 def test_multi_source_tools_remain_listed_at_schema_version_twelve() -> None:
-    assert TOOL_SCHEMA_VERSION == 32
+    assert TOOL_SCHEMA_VERSION == 33
     assert {tool["name"] for tool in roughcut.mcp.TOOLS} >= {
         "multi_source_context",
         "multi_source_proposal_create",

@@ -22,12 +22,15 @@ def create_project(
     name: str,
     *,
     output_preset: str | None = None,
+    frame_rate: int = 25,
 ) -> Project:
     if not name.strip():
         raise ProjectError("project name is required")
     preset = "landscape_1080p" if output_preset is None else output_preset
     if preset not in OUTPUT_PRESETS:
         raise ProjectError("output preset is unsupported")
+    if type(frame_rate) is not int or frame_rate not in {25, 50}:
+        raise ProjectError("project frame rate must be 25 or 50")
     width, height = OUTPUT_PRESETS[preset]
     resolved = project_path.resolve()
     resolved.mkdir(parents=True, exist_ok=False)
@@ -42,7 +45,7 @@ def create_project(
         updated_at=now,
         settings={
             "timebase": TICKS_PER_SECOND,
-            "frame_rate": {"numerator": 25, "denominator": 1},
+            "frame_rate": {"numerator": frame_rate, "denominator": 1},
             "width": width,
             "height": height,
             "audio_sample_rate": 48_000,

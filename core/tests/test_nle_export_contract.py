@@ -54,7 +54,7 @@ def test_nle_tool_schema_is_closed_and_fixed() -> None:
         "alignment_artifact_id",
     ]
     assert schema["additionalProperties"] is False
-    assert roughcut.mcp.TOOL_SCHEMA_VERSION == 32
+    assert roughcut.mcp.TOOL_SCHEMA_VERSION == 33
 
 
 def test_cli_and_mcp_route_the_same_explicit_nle_action(

@@ -665,7 +665,7 @@ def test_fwv_015_cli_and_mcp_direct_render_without_skill_or_run_is_zero_write(
     assert isinstance(mcp_result, dict)
     mcp_payload = mcp_result["structuredContent"]
     assert cli_payload == mcp_payload
-    assert cli_payload["tool_schema_version"] == 32
+    assert cli_payload["tool_schema_version"] == 33
     assert cli_payload["error"] == {"code": "workflow_required"}
     assert render_calls == 0
     assert {
