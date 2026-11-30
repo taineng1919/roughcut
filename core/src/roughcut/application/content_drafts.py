@@ -922,6 +922,11 @@ def _parse_blocks(
                 )
             elif source_block.canonical_text != canonical:
                 raise ProjectError("content draft source canonical text does not match refs")
+            if source_block.continuous_ranges:
+                probe = _find_source(project, refs[0].source_id).probe
+                media_end = probe.video_duration_ticks or probe.duration_ticks
+                if any(decision.end_ticks > media_end for decision in source_block.continuous_ranges):
+                    raise ProjectError("continuous source range exceeds playable media bounds")
             parsed.append(replace(source_block, canonical_text=canonical))
         elif kind == "narration":
             if schema_version == 2 and set(item) not in (

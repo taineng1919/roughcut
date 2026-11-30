@@ -1409,6 +1409,7 @@ def test_new_policy_validates_legacy_receipt_without_rewriting(
     assert prepared.request["clip_organization_policy"] == NLE_CLIP_ORGANIZATION_POLICY
     legacy_request = dict(prepared.request)
     legacy_request.pop("export_timing_policy")
+    legacy_request.pop("project_frame_rate")
     if organization is None:
         legacy_request.pop("clip_organization_policy")
     else:
@@ -2087,6 +2088,8 @@ def test_approved_50p_exports_probe_historical_media_record_and_retain_stereo(
             "expected_revision": revision, "route": route, "destination": destination,
             "alignment_artifact_id": None,
         }
+        prepared = nle_handoff.prepare_nle_export(root, **kwargs)
+        assert prepared.request["project_frame_rate"] == {"numerator": 50, "denominator": 1}
         outcome = approve_nle_export(root, **kwargs)
         value = ET.fromstring(destination.read_bytes())
         if route == "fcp7_xml":

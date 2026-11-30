@@ -385,6 +385,7 @@ def prepare_nle_export(
         snapshots=snapshots,
         alignment=alignment,
         placeholder_bindings=bindings,
+        frame_rate=timeline.frame_rate,
     )
     return NlePreparedExport(
         project=project,
@@ -558,6 +559,7 @@ def _approve_nle_export_locked(
         )
         legacy_request = dict(prepared.request)
         legacy_request.pop("export_timing_policy")
+        legacy_request.pop("project_frame_rate")
         legacy_request["clip_organization_policy"] = LEGACY_NLE_CLIP_ORGANIZATION_POLICY
         legacy_hash = nle_export_request_hash(legacy_request)
         legacy_request.pop("clip_organization_policy")
@@ -1038,6 +1040,7 @@ def _request_projection(
     snapshots: tuple[NleSourceSnapshot, ...],
     alignment: MulticamAlignmentArtifact | None,
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...],
+    frame_rate: RationalRate,
 ) -> dict[str, object]:
     request: dict[str, object] = {
         "schema_version": NLE_EXPORT_SCHEMA_VERSION,
@@ -1055,6 +1058,7 @@ def _request_projection(
         "exporter_profile": NLE_EXPORT_PROFILES[route],
         "clip_organization_policy": NLE_CLIP_ORGANIZATION_POLICY,
         "export_timing_policy": NLE_EXPORT_TIMING_POLICY,
+        "project_frame_rate": {"numerator": frame_rate.numerator, "denominator": frame_rate.denominator},
         "destination": str(destination),
         "source_snapshots": [snapshot.to_dict() for snapshot in snapshots],
         "alignment": (

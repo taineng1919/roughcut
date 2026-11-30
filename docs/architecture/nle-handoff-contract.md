@@ -62,8 +62,8 @@ auxiliary track 在切点两侧必须各有一个完整覆盖对应主片的兼�
 切点保留。副轨重挂接不改变 source origin 或同步。合并块保留首个原片 ID 和 A/V link
 identity，全部原片 ID 按顺序以逗号分隔写入 note/lognote 的首字段。
 
-批准 request hash 同时绑定 `clip_organization_policy` 和
-`export_timing_policy=frame_projection_and_audio_v2`。历史组织策略 v1 及此前未写策略字段的
+批准 request hash 绑定 `clip_organization_policy`、
+`export_timing_policy=frame_projection_and_audio_v2` 和 Project 帧率快照。历史组织策略 v1 及此前未写策略字段的
 回执按各自的 hash 前像和既有输出校验。相同 action 的幂等读回校验源快照、已采用决定、
 对轨和字节哈希，跳过 writer。重新序列化用新的 action 和目标文件。Receipt schema
 和公开 exporter profile 名称保持原版本。
