@@ -3110,6 +3110,20 @@ def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
             "source_in_ticks": 12_000, "source_out_ticks": 228_000,
         },
     )
+    project_before = ProjectStore(root).load()
+    decisions_before = sorted((root / "edits").rglob("*.json"))
+    with pytest.raises(ProjectError, match="retain at least one transcript reference"):
+        change_edit(
+            root,
+            base_edit_version_id=changed.decision.edit_version_id,
+            expected_revision=4,
+            operation={
+                "type": "trim", "clip_id": clip.clip_id,
+                "source_in_ticks": 121_000, "source_out_ticks": 123_000,
+            },
+        )
+    assert ProjectStore(root).load() == project_before
+    assert sorted((root / "edits").rglob("*.json")) == decisions_before
     assert changed.decision.proposal_snapshot.total_duration_ticks == 216_000
     assert [ref.segment_id for ref in changed.decision.proposal_snapshot.clips[0].played_refs()] == [
         "seg_src_a_1", "seg_src_a_2",

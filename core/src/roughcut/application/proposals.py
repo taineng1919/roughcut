@@ -943,6 +943,7 @@ def _validate_snapshot(
         context.brief,
         clips,
         allow_editorial_display=allow_editorial_display,
+        video_duration_ticks=source.probe.video_duration_ticks,
     )
     if (
         isinstance(total_duration_ticks, bool)
@@ -1057,7 +1058,7 @@ def _validate_multi_source_clips(
         if clip.source_refs:
             _validate_continuous_clip(
                 clip, transcript_segments, segment_positions[transcript_key],
-                source.probe.duration_ticks, allow_editorial_display,
+                source.probe.video_duration_ticks or source.probe.duration_ticks, allow_editorial_display,
             )
             order.append((source_positions[clip.source_id], segment_positions[transcript_key][clip.segment_id], clip.source_in_ticks))
             continue
@@ -1100,6 +1101,7 @@ def _validate_clips(
     *,
     require_canonical_text: bool = True,
     allow_editorial_display: bool = False,
+    video_duration_ticks: int | None = None,
 ) -> None:
     if not clips:
         raise ProjectError("proposal must contain at least one clip")
@@ -1124,7 +1126,8 @@ def _validate_clips(
             raise ProjectError("proposal clip references an unknown segment")
         if clip.source_refs:
             _validate_continuous_clip(
-                clip, segments, segment_positions, source_duration_ticks, allow_editorial_display
+                clip, segments, segment_positions, video_duration_ticks or source_duration_ticks,
+                allow_editorial_display
             )
             order.append((segment_positions[clip.segment_id], clip.source_in_ticks))
             continue
@@ -1162,6 +1165,8 @@ def _validate_continuous_clip(
 ) -> None:
     if not trusted:
         raise ProjectError("continuous clip requires an approved Content Draft or edit lineage")
+    if not clip.played_refs():
+        raise ProjectError("continuous clip must retain at least one transcript reference")
     if clip.source_refs[-1].end_ticks > source_duration_ticks:
         raise ProjectError("continuous clip is outside source bounds")
     first_position = positions[clip.segment_id]

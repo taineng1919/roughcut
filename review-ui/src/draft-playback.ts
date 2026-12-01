@@ -1,4 +1,11 @@
-import type { ContentDraftBlock, ResolvedSelectionRef } from "./workflow-types";
+import type {
+  ContentDraftBlock, ResolvedSelectionRef,
+} from "./workflow-types";
+
+interface DraftPlaybackSelection {
+  blockIds: readonly (string | undefined)[];
+  blocks: readonly ContentDraftBlock[];
+}
 
 export interface DraftPlaybackSegment {
   sourceId: string;
@@ -10,17 +17,34 @@ export interface DraftPlaybackSegment {
 
 export function buildPlaybackSegments(
   refs: readonly ResolvedSelectionRef[],
+  draft?: DraftPlaybackSelection,
 ): DraftPlaybackSegment[] {
   const segments: DraftPlaybackSegment[] = [];
-  for (const ref of refs) {
+  // The server returns one ref per selected display run, in display order.
+  const blockIds = draft?.blockIds.length === refs.length ? draft.blockIds : [];
+  for (const [index, ref] of refs.entries()) {
     const previous = segments.at(-1);
+    const gap = ref.start_ticks - (previous?.endTicks ?? ref.start_ticks);
+    const blockId = blockIds[index];
+    const block = gap > 0 && blockId !== undefined && blockId === blockIds[index - 1]
+      ? draft?.blocks.find((item) => item.block_id === blockId)
+      : undefined;
+    let approvedPause = false;
+    if (block?.kind === "source_excerpt" && block.continuous_ranges) {
+      const left = block.refs.findIndex((original) => original.end_ticks === previous?.endTicks);
+      approvedPause = block.refs[left + 1]?.start_ticks === ref.start_ticks
+        && block.continuous_ranges.some(({ first_ref, ref_count }) =>
+          first_ref <= left && left + 1 < first_ref + ref_count,
+        );
+    }
     if (
       previous !== undefined
       && previous.sourceId === ref.source_id
-      && ref.start_ticks <= previous.endTicks
+      && (gap <= 0 || approvedPause)
     ) {
       previous.endTicks = Math.max(previous.endTicks, ref.end_ticks);
       previous.refCount += 1;
+      if (approvedPause) previous.includedGapTicks = (previous.includedGapTicks ?? 0) + gap;
     } else {
       segments.push({
         sourceId: ref.source_id,
@@ -31,6 +55,10 @@ export function buildPlaybackSegments(
     }
   }
   return segments;
+}
+
+export function formatPlaybackPause(ticks: number): string {
+  return ticks > 0 ? ` · 含停顿 ${Number((ticks / 120).toFixed(2))} 毫秒` : "";
 }
 
 export function buildDraftPlaybackSegments(
@@ -81,8 +109,8 @@ export class DraftPlaybackQueue {
     return this.segments.length > 0 && this.index >= this.segments.length;
   }
 
-  replace(refs: readonly ResolvedSelectionRef[]): void {
-    this.segments = buildPlaybackSegments(refs);
+  replace(refs: readonly ResolvedSelectionRef[], draft?: DraftPlaybackSelection): void {
+    this.segments = buildPlaybackSegments(refs, draft);
     this.index = 0;
   }
 
