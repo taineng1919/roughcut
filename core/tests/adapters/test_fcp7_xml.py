@@ -291,7 +291,10 @@ def test_fcp7_mixed_mono_and_stereo_route_each_source_channel(tmp_path: Path) ->
     assert root.findtext(".//file[@id='file-source_mono']/media/audio/channelcount") == "1"
 
 
-def test_fcp7_50p_fractional_audio_tail_matches_fcpxml_clip_frames(tmp_path: Path) -> None:
+@pytest.mark.parametrize("include_25p_video", [False, True])
+def test_fcp7_50p_fractional_audio_tail_matches_fcpxml_clip_frames(
+    tmp_path: Path, include_25p_video: bool,
+) -> None:
     from roughcut.adapters.fcpxml import write_fcpxml
 
     timeline = build_timeline(tmp_path, multicam=False, rate=RationalRate(50, 1))
@@ -308,12 +311,26 @@ def test_fcp7_50p_fractional_audio_tail_matches_fcpxml_clip_frames(tmp_path: Pat
         source_height=None,
         media_types=("audio",),
     )
+    items = (audio,)
+    media_types = ("audio",)
+    if include_25p_video:
+        video = main.clips[1]
+        video_duration = video.timeline_out_ticks - video.timeline_in_ticks
+        video = replace(
+            video,
+            source_id="source_video",
+            source_nominal_frame_rate=RationalRate(25, 1),
+            timeline_in_ticks=audio.timeline_out_ticks,
+            timeline_out_ticks=audio.timeline_out_ticks + video_duration,
+        )
+        items = (audio, video)
+        media_types = ("video", "audio")
     timeline = replace(
         timeline,
-        duration_ticks=audio.timeline_out_ticks,
-        tracks=(replace(main, items=(audio,), media_types=("audio",)),),
+        duration_ticks=items[-1].timeline_out_ticks,
+        tracks=(replace(main, items=items, media_types=media_types),),
     )
-    fcp7 = ET.fromstring(write_fcp7_xml(timeline)).find(".//clipitem")
+    fcp7 = ET.fromstring(write_fcp7_xml(timeline)).find(".//audio/track/clipitem")
     fcpxml = ET.fromstring(write_fcpxml(timeline)).find(".//spine/asset-clip")
     assert fcp7 is not None and fcpxml is not None
     assert fcp7.findtext("file/duration") == "100"

@@ -11,6 +11,7 @@ from roughcut.adapters.nle_clip_organization import coalesce_nle_clips
 from roughcut.adapters.nle_time import (
     Fcp7FrameRange,
     fcp7_rate,
+    fcp7_source_duration_ticks,
     project_fcp7_timing,
     ticks_to_exact_frame,
     ticks_to_frame_boundary,
@@ -186,13 +187,9 @@ def _add_file_definition(
     source_rate = _source_rate(clip, timeline)
     source_fcp7_rate = fcp7_rate(source_rate)
     _add_rate(file_element, source_fcp7_rate.timebase, source_fcp7_rate.ntsc)
-    if "video" not in clip.media_types and source_rate == RationalRate(50, 1):
-        # Audio EOF can fall inside a frame. Only advertise complete frames.
-        duration_frames = clip.playable_source_duration_ticks // source_rate.ticks_per_frame
-    else:
-        duration_frames = ticks_to_exact_frame(
-            clip.playable_source_duration_ticks, source_rate, field="source duration",
-        )
+    duration_frames = ticks_to_exact_frame(
+        fcp7_source_duration_ticks(clip, source_rate), source_rate, field="source duration",
+    )
     _text(file_element, "duration", duration_frames)
     _text(file_element, "pathurl", clip.source_locator.as_uri())
     if clip.source_timecode_origin_ticks and not source_fcp7_rate.ntsc:

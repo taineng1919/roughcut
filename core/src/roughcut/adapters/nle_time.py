@@ -465,6 +465,14 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
     )
 
 
+def fcp7_source_duration_ticks(clip: NleHandoffClip, rate: RationalRate) -> int:
+    """Use only complete frames when expressing a 50p audio-only file extent."""
+    duration = clip.playable_source_duration_ticks
+    if rate.ticks_per_frame == 2_400 and "video" not in clip.media_types:
+        return duration - duration % rate.ticks_per_frame
+    return duration
+
+
 def project_fcp7_timing(timeline: NleHandoffTimeline) -> dict[str, Fcp7FrameRange]:
     """Project the exact frame fields both the FCP7 writer and merge guard use."""
     rate = timeline.frame_rate
@@ -495,7 +503,7 @@ def project_fcp7_timing(timeline: NleHandoffTimeline) -> dict[str, Fcp7FrameRang
                 result[clip.logical_clip_id] = fcp7_frame_range(
                     source_in_ticks=clip.source_in_ticks, source_out_ticks=clip.source_out_ticks,
                     timeline_in_ticks=clip.timeline_in_ticks, timeline_out_ticks=clip.timeline_out_ticks,
-                    source_duration_ticks=clip.playable_source_duration_ticks,
+                    source_duration_ticks=fcp7_source_duration_ticks(clip, source_rate),
                     sequence_rate=rate, source_rate=source_rate,
                 )
             except NleHandoffError as error:
