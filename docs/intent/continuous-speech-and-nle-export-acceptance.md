@@ -1,9 +1,10 @@
 # 连续原声与 50p 可编辑工程交付
 
-状态为「代码与自动化已验证，实机待验」。Remote 为
+状态为「已通过自动化、Windows CI 与双机实机验收（Office Mac + Home Mac）」。Remote 为
 `origin/feat/roughcut-continuity-nle-export`，起点为计划提交
-`8239292d6612ce53927c00d7967320a18960e03c`。验收请锁定交付消息中的完整实现 SHA，
-并把 `git rev-parse HEAD` 一同记入验收记录。每组复验创建新的对轨 operation 或新的
+`8239292d6612ce53927c00d7967320a18960e03c`，实机终验锁定代码提交为
+`7f7bc64372c696ef14ff33d67467ffd0a2d81ae8`（生产代码最终变更提交为
+`56a680146516456158505294f34dfbe1b9792c83`）。每组复验均创建新的对轨 operation 或新的
 验收工作流，以便实际执行两级策略。
 
 ## 独立构建与安装
@@ -166,3 +167,49 @@ npm --prefix review-ui run test:real-drag
 每份结果记录应用版本、导入入口、XML 格式版本、输出文件与 SHA-256、项目帧率、
 读回帧位置、试听结果及任一原始错误。达芬奇的两种入口、Final Cut 直接入口与
 外部往返各自记录通过情况。 [原施工计划](continuous-speech-and-nle-export-plan.md)
+
+## 返修与双机实机验收记录（`a01fff0` → `56a6801` → `7f7bc64`）
+
+### 1. Office Mac 实机复验与唯一剩余 P0 定位（`a01fff04b4f7c2541e05d6574da83286d1c87433`）
+
+- **已通过项（后续返修保持零改动）**：
+  - 连续原声默认推导（同说话人间隔 `<= 0.5s`）、显式 `continuous_ranges: []` 拆切、Review 跨 ref 标点修改 / 章节拆分 / 整句移动 / 删中间 ref / 撤销重做 / 选区解析，以及 `edit_change(trim)` 纯停顿拒绝；
+  - 常规双机位组 14（`DJI_0007 ↔ C4258`）完整回归 Correlation v1 主路径（`b = 489,135`、`spread = 435`、`mapped_ticks = 19,814,400`，与 `0.2.8` 逐 tick 一致）；
+  - `target_nle` 双目标导出：`davinci_resolve` 写入 Sony 原生 RTMD（`C4258: 23:21:59:20`、`KL0732: 14:14:23:10`），DaVinci Resolve Studio `21.1.1` 导入 FCP7 v5 与 FCPXML 1.14 零报错且 V1/V2 逐帧 0 帧差异；`final_cut` 写入 `start="0s"` 并通过 Apple `FCPXMLv1_14.dtd`；25p/50p 混帧最大同步误差 `0.097` 帧；单/双声道路由与 `4.01s` 半帧尾拒导通过；
+  - 组 8 后半卷 `DJI_0068 (1849.42s) ↔ KL0732 (4028.16s)` 经 v4 fallback 映射 `99.98%`（`b = -261,493,785`、`spread = 1,185 ticks`、独立 GCC-PHAT 误差 `0.19–0.68` 个 50p 帧）。
+- **唯一 P0 阻断与双层根因**：组 8 前半卷 `DJI_0067 (2181.65s) ↔ KL0732 (4028.16s)` 整卷判 `missing / no_candidate`（`mapped_ticks = 0`）：
+  1. **粗定位绝对峰值过严**：`overlap_worker.py` 在 `lag_bins = 128`（`coarse_b = +307,200 ticks = +2.56s`，误差 `< 20ms`）已精准命中，且主次峰区分度显著（`peak = 0.4205`、`runner_up = 0.2420`、`margin = +0.1785`），但因 `peak < 0.50` 被直接丢弃；
+  2. **三窗精验证容差与首窗代表值**：绕过粗门限后，三个 15s 活跃窗（`626.32s / 1440.28s / 2106.12s`，首末跨度 `1,479.80s`）单窗精峰全部高分通过（`peak = 0.7130–0.8377`、`margin = 0.5847–0.6791`），测得偏移 `[309315, 307500, 305820]`（展宽 `3,495 ticks ≈ 19.7 ppm` 民用相机正常晶振温漂）；但 v4 硬卡 `2,400 ticks` 且取首窗 `offsets[0]` 作代表值，把对称漂移单边放大至 `3,495 ticks`。
+
+### 2. 定向返修与 Windows CI 闭环（`56a6801` → `29181db` → `7f7bc64`）
+
+- **`56a680146516456158505294f34dfbe1b9792c83`（两级对轨 fallback 升级至 v5）**：
+  - 仅修改两级对轨 fallback 边界（`overlap_worker.py`、`domain/alignment.py`、`application/alignments.py`、`application/multicam_continuation.py`、`docs/architecture/multicam-alignment-contract.md` 及对应单测），Correlation v1 主路径、连续原声、审阅编辑与 NLE 导出代码零改动；
+  - 粗定位采用联合准入门限：`peak >= 0.50 & margin >= 0.06` 或 `0.30 <= peak < 0.50 & margin >= 0.10`；
+  - 冻结 v4（`1.3.1+roughcut.4`）只读兼容，新写入升至 **v5**（`1.3.1+roughcut.5` / `verification_profile.version = 5`）：代表偏移改取三窗中位数 `sorted(offsets)[1]`；三窗一致性改由 `fallback_windows_consistent` 逐对校核 `(0,1)/(1,2)/(0,2)` 满足 `abs(b_j - b_i) <= min(12_000, 2_400 + span_ij // 20_000)` 且中位最大局部残差 `<= 6_000 ticks`（兼防相邻窗拼接跳变与长卷晶振漂移）；单窗 `distinct_peak_distance_ticks` 保持 `2,400 ticks`；
+  - 独立审计与回归：Advisor（GPT-6.2-Sol High）Round 2 `VERDICT: PASS`；对轨与领域回归（含真实 Audalign `1.3.1`）`406 passed`；Python 3.11 干净工作树打包/发布/安装测试 `318 passed, 3 skipped, 0 failed`。
+- **`29181db288355f87aa6336bc707943ff97c70a3d` & `7f7bc64372c696ef14ff33d67467ffd0a2d81ae8`（Windows CI 测试闭环，零生产代码变更）**：
+  - `29181db`：同步 `core/tests/windows/test_w7_nle_export.py` 的立体声双轨 FCP7 XML 断言（`len(audio_tracks) == 2`、`numOutputChannels == "2"`、`outputchannelindex` 1/2、双声道互链、`channelcount == "2"` 与 FCPXML `audioChannels == "2"`）；
+  - `7f7bc64`：在 `core/tests/application/test_nle_handoff.py` 与 `core/tests/adapters/test_nle_50p_fixture.py` 显式绑定 `ffprobe`（`ROUGHCUT_FFPROBE_COMMAND` / `ffprobe_command`），消除在无 `~/.roughcut/runtime.json` 干净 CI Runner 上的隐式依赖；
+  - GitHub Actions `Windows Core Quick Gate` Run `#46634764316`（`windows-latest` / Python 3.11 / Gyan FFmpeg 9.0 / Ruff 0.16.5）**39/39 steps 全绿**（W7 组：`2 + 255 + 9 + 52 + 4 = 322 passed`）；隔离无 `runtime.json` 环境下 `test_nle_50p_fixture.py` 单独运行 `7 passed`；两轮 Advisor 均为 `VERDICT: PASS`。
+
+### 3. Home Mac 终验实测结果（`7f7bc64372c696ef14ff33d67467ffd0a2d81ae8`）
+
+- **环境与隔离验证**：
+  - 主机与工具：`macOS 27.2.1`（`26B131`, `arm64`）、`Python 3.11.15`、`FFmpeg/FFprobe 9.0`、`Audalign 1.3.1`（`d5955ae8a85b1cd480dadd005c3f88986f4ebbef`）、`FunASR 1.3.14`；
+  - NLE 版本：`DaVinci Resolve Studio 21.1.1`（`21.1.10010`）、`Final Cut Pro 12.3`（`450152`）；
+  - 独立目录构建并 `bootstrap.py` 安装后，`roughcut health --json` 返回 `core_version: "0.2.10"`、`tool_schema_version: 33`、`source_commit: "7f7bc64372c696ef14ff33d67467ffd0a2d81ae8"`，Review 静态文件 3 个 SHA-256 与上表逐字节一致；原片只读 `linked` 引用，既有 `~/.roughcut/runtime.json` 与正式工程零改动。
+- **验收 A — 组 8 长副机位对双主分卷（`DJI_0067` + `DJI_0068` ↔ `KL0732`）**：
+  - 产物命中 v5（`algorithm.version: "1.3.1+roughcut.5"`、`verification_profile.version: 5`），总覆盖 **`99.93%`**（`mapped_ticks = 483,375,205` / `total_main_ticks = 483,728,800`，`missing_ticks = 353,595`，`uncertain_ticks = 0`，`conflict_ticks = 0`）：
+    - `DJI_0067 ↔ KL0732`：`mapped`，`main [307500, 261798400]` / `aux [0, 261490900]`，`representative_b_ticks = 307,500`（三窗 `[309315, 307500, 305820]`），`cluster_spread_ticks = 3,495`，`max_local_offset_error_ticks = 1,815`，`offset_change_ticks = -3,495`，`support_probe_count = 3`；
+    - `DJI_0068 ↔ KL0732`：`mapped`，`main [0, 221884305]` / `aux [261494895, 483379200]`，`representative_b_ticks = -261,494,895`（三窗 `[-261493785, -261494970, -261494895]`），`cluster_spread_ticks = 1,185`，`max_local_offset_error_ticks = 1,110`，`offset_change_ticks = -1,110`，`support_probe_count = 3`；
+  - 独立 GCC-PHAT 线性漂移复核（约 `17 ppm`）：`DJI_0067` 为 `+0.73f@10s / +1.34f@30s(低信噪比) / +1.08f@60s / +0.38f@1090s / -0.55f@2150s / -0.52f@2160s`；`DJI_0068` 为 `+0.98f@2s / +0.92f@30s / +0.23f@920s / -0.004f@1810s / -0.007f@1820s`。
+- **验收 B — 组 14 常规双机位零退化（`DJI_0007 ↔ C4258`）**：
+  - 命中 **Correlation v1 主路径**（`verification_profile.version = 1`）：`mapped_ticks = 19,814,400`、`missing_ticks = 962,560`、`uncertain = 0`、`conflict = 0`、`representative_b_ticks = 489,135`、`cluster_spread_ticks = 435`、`support_probe_count = 2`（`50%: 489135`, `80%: 488700`），与历史基线逐 tick 一致。
+- **验收 C — 组 8 全流程编排、双目标导出与双 NLE 实机核对**：
+  - 真实 FunASR 转写（`DJI_0067` `1,005` 段、`DJI_0068` `821` 段）→ 工作流推进至 `adopt_roughcut` → 跨 `DJI_0067`（3 段）+ `DJI_0068`（1 段）共 `481` 帧（`9.62s` / `50p`）导出 3 份 XML，全部顺利通过 50p `2,400 ticks` 联合同步预算：
+    - `group8-davinci-fcp7.xml`（`51,950` B，`sha256: ee8fed7aaa48ec68cfdb618211e7499eb25fd74ead4250e61f9ba1bcad296034`，`xmllint --nonet --noout` OK）；
+    - `group8-davinci.fcpxml`（`7,022` B，`sha256: f2bf04056a94a131d7969ad7557d0de67ca13d04024958c7cd62f225b2c7d9ba`，`FCPXMLv1_14.dtd` OK）；
+    - `group8-finalcut.fcpxml`（`7,006` B，`sha256: 99c89175a51d3e7bbf304e0219d337fe9af1df2f4d2c5be81f4610bdd980ad28`，`FCPXMLv1_14.dtd` OK）。
+  - **DaVinci Resolve Studio `21.1.1`**：3 个素材全部在线识别为 `50.0 fps`（`DJI_0067: 20:15:51:02`、`DJI_0068: 20:52:12:34`、`KL0732: 14:14:23:10`）；`TL_FCP7_XML`（`2V + 4A`，`A1/A2` 启用、`A3/A4` `KL0732` 静音）与 `TL_FCPXML`（`2V + 2A`）V1/V2 全部 4 段坐标 **0 帧差异**（V1：`0..156 (275)` / `156..299 (58582)` / `299..354 (109017)` / `354..481 (550)`；V2：`0..156 (147)` / `156..299 (58454)` / `299..354 (108889)` / `354..481 (109506)`）；Deliver 实机渲染成品 FCP7 vs FCPXML 音频延迟 **`0` 采样**，V1↔V2 逐段音频 GCC-PHAT 同步残差全部 `< 0.8` 帧（`0.690 / 0.508 / -0.597 / 0.797` 帧）。
+  - **Final Cut Pro `12.3`**：隔离资源库实机导入 `group8-finalcut.fcpxml` 全程零弹窗报错/警告，序列 `481/50s`（`50p` / `NDF`），3 个原片链接与波形/缩略图生成正常。
