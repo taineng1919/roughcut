@@ -1,37 +1,65 @@
 """Deterministic source-local overlap fixtures without private media."""
 
+import os
+from pathlib import Path
 from random import Random
 
 import pytest
 
-from roughcut.application import alignment_profile
+from roughcut.adapters.child_budget import ChildBudget
+from roughcut.application.alignment_overlap import localize_overlap
+from roughcut.application.alignments import _Deadline
+from roughcut.application.waveform_alignment import WaveformEnvelope
 from roughcut.domain.time import TICKS_PER_SECOND
 
 
-def test_long_auxiliary_maps_both_main_rolls_and_preserves_late_start() -> None:
-    # Distinct, repeating within each 10 ms energy cell but never across cells.
+@pytest.fixture
+def find_overlap(tmp_path):
+    executable = os.environ.get("ROUGHCUT_TEST_AUDALIGN_PYTHON")
+    if not executable:
+        pytest.skip("set ROUGHCUT_TEST_AUDALIGN_PYTHON to the hash-locked Audalign interpreter")
+
+    def correlate(main, auxiliary):
+        return localize_overlap(
+            WaveformEnvelope(tuple(main), (), ()), WaveformEnvelope(tuple(auxiliary), (), ()),
+            Path(executable), tmp_path, ChildBudget(_Deadline(30), 536_870_912),
+        )
+
+    return correlate
+
+
+def test_long_auxiliary_maps_both_main_rolls_and_preserves_late_start(find_overlap) -> None:
+    # Distinct, repeating within each 20 ms energy cell but never across cells.
     rng = Random(1919)
     envelope = [rng.randrange(1, 30_000) for _ in range(3_000)]
     auxiliary = envelope[300:2700]
-    find_overlap = lambda a, b: alignment_profile.correlation_overlap(a, b)[0]
     # B = main time - auxiliary time, normalized independently for each roll.
-    assert find_overlap(envelope[:1100], auxiliary) == 3 * TICKS_PER_SECOND
-    assert find_overlap(envelope[1900:], auxiliary) == -16 * TICKS_PER_SECOND
-    assert find_overlap(auxiliary, envelope[1900:]) == 16 * TICKS_PER_SECOND
-    assert find_overlap(envelope[:1100], envelope[2200:]) is None
+    assert find_overlap(envelope[:1100], auxiliary)[0] == 6 * TICKS_PER_SECOND
+    assert find_overlap(envelope[1900:], auxiliary)[0] == -32 * TICKS_PER_SECOND
+    assert find_overlap(auxiliary, envelope[1900:])[0] == 32 * TICKS_PER_SECOND
+    assert find_overlap(envelope[:1100], envelope[2200:]) == (None, "no_candidate")
 
 
-def test_short_overlap_below_half_the_shorter_source_and_ambiguity() -> None:
+def test_fft_localizes_minute_scale_rolls_without_dropping_bins(find_overlap):
+    rng = Random(82)
+    roll = [rng.random() for _ in range(67 * 60 * 50)]
+    split = 36 * 60 * 50
+    lead = 4 * 50
+    auxiliary = [level * 0.1778 for level in roll[lead:-500]]
+    assert find_overlap(roll[:split], auxiliary)[0] == 4 * TICKS_PER_SECOND
+    assert find_overlap(roll[split:], auxiliary)[0] == (4 - 36 * 60) * TICKS_PER_SECOND
+
+
+def test_short_overlap_below_half_the_shorter_source_and_ambiguity(find_overlap) -> None:
     rng = Random(40)
     envelope = [rng.randrange(1, 30_000) for _ in range(3_000)]
-    find_overlap = lambda a, b: alignment_profile.correlation_overlap(a, b)[0]
-    assert find_overlap(envelope[:1500], envelope[1100:]) == 11 * TICKS_PER_SECOND
-    assert alignment_profile.correlation_overlap(envelope[:700], envelope[:700] * 2) == (
+    assert find_overlap(envelope[:750], envelope[550:])[0] == 11 * TICKS_PER_SECOND
+    assert find_overlap(envelope[:700], envelope[:700] * 2) == (
         None, "insufficient_probes",
     )
 
 
-def test_weak_coarse_peak_between_unrelated_speech_envelopes_is_no_candidate() -> None:
+def test_weak_coarse_peak_between_unrelated_speech_envelopes_is_no_candidate(find_overlap) -> None:
     def envelope(seed: int) -> list[float]:
         rng = Random(seed)
         values: list[float] = []
@@ -41,10 +69,10 @@ def test_weak_coarse_peak_between_unrelated_speech_envelopes_is_no_candidate() -
             values.extend(level * rng.uniform(0.25, 1) for _ in range(rng.randrange(40, 201)))
         return values[:3_000]
 
-    assert alignment_profile.correlation_overlap(envelope(1919), envelope(1)) == (
+    assert find_overlap(envelope(1919), envelope(1)) == (
         None, "no_candidate",
     )
-    assert alignment_profile.correlation_overlap([0.0] * 3_000, envelope(1)) == (
+    assert find_overlap([0.0] * 3_000, envelope(1)) == (
         None, "insufficient_probes",
     )
 
@@ -62,7 +90,7 @@ def test_overlap_admission_rejects_weak_drift_and_one_frame_overrun(tmp_path, mo
         (["0.25", "0.25", "0.25"], True),
         (["0.25", "0.27", "0.25"], True),
         (["0.25", "0.271", "0.25"], False),
-        (["0.25", "0.258", "0.267"], False),
+        (["0.25", "0.258", "0.2675"], True),
         (["0.25", None, None], False),
         (["0.25", "0.25", "ambiguous"], False),
     ):
@@ -83,7 +111,7 @@ def test_overlap_admission_rejects_weak_drift_and_one_frame_overrun(tmp_path, mo
         monkeypatch.setattr(alignments, "run_audalign_correlation", recognize)
         b_ticks, evidence = alignments._verify_correlation_overlap(
             main_path=tmp_path / "main.wav", auxiliary_path=tmp_path / "aux.wav",
-            main_duration=10 * TICKS_PER_SECOND, auxiliary_duration=10 * TICKS_PER_SECOND,
+            windows=(120_000, 1_440_000, 2_760_000), window_ticks=1_200_000,
             coarse_b=0, alignment_python=tmp_path / "python", ffmpeg=None,
             workspace=tmp_path, deadline=deadline, child_budget=None,
             workspace_budget=workspace, check_sources=lambda: None,
@@ -104,36 +132,19 @@ def test_overlap_admission_rejects_weak_drift_and_one_frame_overrun(tmp_path, mo
 
 @pytest.mark.parametrize("media_kind", ["wav", "50p_with_short_main_audio"])
 def test_split_rolls_with_ffmpeg_and_managed_audalign(tmp_path, monkeypatch, media_kind):
-    import os
-    import shutil
     import subprocess
-    from pathlib import Path
-    from types import SimpleNamespace
 
-    from test_bbc_alignment_e2e import _runtime, _write_wav
+    from test_bbc_alignment_e2e import _write_wav
 
     from roughcut.adapters.alignment_store import AlignmentStore
     from roughcut.adapters.media_operation_store import MediaOperationStore
     from roughcut.application import alignments
     from roughcut.application.projects import create_project
     from roughcut.application.sources import add_source
-    from roughcut.domain.alignment import AUDALIGN_OVERLAP_PROFILE_VERSION, AlignmentError
+    from roughcut.domain.alignment import AUDALIGN_TWO_STAGE_PROFILE_VERSION, AlignmentError
     from roughcut.domain.project import ImportMode
 
-    executable = os.environ.get("ROUGHCUT_TEST_AUDALIGN_PYTHON")
-    if not executable:
-        pytest.skip("set ROUGHCUT_TEST_AUDALIGN_PYTHON to the hash-locked Audalign interpreter")
-    assert Path(executable).is_file()
-    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
-    assert ffmpeg and ffprobe
-    runtime = _runtime(ffmpeg, ffprobe)
-    selection = SimpleNamespace(
-        interpreter=executable, provider="audalign", provider_version="1.3.1",
-        to_dict=lambda: {"provider": "audalign", "interpreter": executable},
-    )
-    runtime.binding.alignment_python = selection
-    monkeypatch.setattr(alignments, "_load_persistent_runtime", lambda: runtime)
-    monkeypatch.setattr(alignments, "validate_audalign_selection", lambda value: value)
+    ffmpeg = _managed_alignment_fixture(monkeypatch)
 
     rng = Random(1919)
     # Shared independently varying 10 ms energy cells with non-periodic PCM.
@@ -181,7 +192,7 @@ def test_split_rolls_with_ffmpeg_and_managed_audalign(tmp_path, monkeypatch, med
     assert outcome.record.status == "succeeded"
     artifact = outcome.artifact
     assert artifact is not None
-    assert artifact.algorithm.verification_profile.version == AUDALIGN_OVERLAP_PROFILE_VERSION
+    assert artifact.algorithm.verification_profile.version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
     mapped = {interval.main["source_id"]: interval for interval in artifact.intervals if interval.classification == "mapped"}
     assert set(mapped) == {first, second}
     assert mapped[first].evidence["representative_b_ticks"] == 10 * TICKS_PER_SECOND
@@ -212,3 +223,148 @@ def test_split_rolls_with_ffmpeg_and_managed_audalign(tmp_path, monkeypatch, med
         assert failed.error is not None and failed.error.code == "alignment_main_decode_failed"
         assert failed.result_ref is None
         assert AlignmentStore(root).read("aln_failed_main_50p") is None
+
+
+def _managed_alignment_fixture(monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
+    from test_bbc_alignment_e2e import _runtime
+
+    from roughcut.application import alignments
+
+    executable = os.environ.get("ROUGHCUT_TEST_AUDALIGN_PYTHON")
+    if not executable:
+        pytest.skip("set ROUGHCUT_TEST_AUDALIGN_PYTHON to the hash-locked Audalign interpreter")
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    assert ffmpeg and ffprobe
+    runtime = _runtime(ffmpeg, ffprobe)
+    runtime.binding.alignment_python = SimpleNamespace(
+        interpreter=executable, provider="audalign", provider_version="1.3.1",
+        to_dict=lambda: {"provider": "audalign", "interpreter": executable},
+    )
+    monkeypatch.setattr(alignments, "_load_persistent_runtime", lambda: runtime)
+    monkeypatch.setattr(alignments, "validate_audalign_selection", lambda value: value)
+    return ffmpeg
+
+
+def _run_speech_rolls(tmp_path, monkeypatch, main_ranges, aux_ranges, *, fallback_only=False,
+                      tail_silences=(), drift=False):
+    import subprocess
+    from array import array
+
+    from test_bbc_alignment_e2e import _write_wav
+
+    from roughcut.application import alignments
+    from roughcut.application.projects import create_project
+    from roughcut.application.sources import add_source
+    from roughcut.domain.project import ImportMode
+
+    ffmpeg = _managed_alignment_fixture(monkeypatch)
+    rng = Random(7119)
+    rate = 8_000
+    length = max(stop for _, stop in (*main_ranges, *aux_ranges))
+    pcm = array("h")
+    # Irregular syllable envelopes on non-repeating broadband content.
+    while len(pcm) < length * rate:
+        pcm.extend([0] * rng.randint(0, 1120))
+        level = rng.randint(2_000, 28_000)
+        pcm.extend(rng.randint(-level, level) for _ in range(rng.randint(300, 2_240)))
+    for start, end in tail_silences:
+        pcm[start * rate:end * rate] = array("h", [0]) * ((end - start) * rate)
+    root = tmp_path / "project"
+    project = create_project(root, "Two-stage speech", frame_rate=50)
+    for index, (start, end) in enumerate((*main_ranges, *aux_ranges)):
+        path = tmp_path / f"audio-{index}.wav"
+        _write_wav(path, pcm[start * rate:end * rate])
+        if index >= len(main_ranges):
+            processed = path.with_stem(path.stem + "-other-mic")
+            filters = "highpass=f=600,lowpass=f=2500,volume=-15dB"
+            if drift:
+                filters += ",asetrate=7990,aresample=8000"
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-i", str(path), "-af", filters, str(processed)],
+                check=True, capture_output=True,
+            )
+            path = processed
+        project = add_source(root, path, ImportMode.LINKED, expected_revision=project.revision)
+    sources = [source.source_id for source in project.sources]
+    main_ids, aux_ids = sources[:len(main_ranges)], sources[len(main_ranges):]
+    outcome = alignments.run_align_multicam(
+        root, operation_id="op_00000000000040008000000000000052", alignment_id="aln_real_speech",
+        expected_revision=project.revision, main_audio_stable=True,
+        main_camera={"camera_id": "main", "ordered_source_ids": main_ids},
+        auxiliary_cameras=[{
+            "camera_id": "aux", "ordered_source_ids": aux_ids,
+            "source_pairs": [
+                {"main_source_id": main, "auxiliary_source_id": auxiliary}
+                for main in main_ids for auxiliary in aux_ids
+            ],
+        }],
+        max_temporary_disk_bytes=(46 if fallback_only else 512) * 1024**2,
+        max_analysis_memory_bytes=4_294_967_296, max_runtime_seconds=180,
+    )
+    assert outcome.record.status == "succeeded"
+    assert outcome.artifact is not None
+    return outcome.artifact, main_ids, aux_ids
+
+
+def test_v1_stays_primary_for_regular_cross_microphone_pair(tmp_path, monkeypatch):
+    from roughcut.application import alignments
+    from roughcut.domain.alignment import AUDALIGN_CORRELATION_PROFILE_VERSION
+
+    def fallback(*args, **kwargs):
+        pytest.fail("the normal v1 pair must not decode fallback envelopes")
+
+    monkeypatch.setattr(alignments, "stream_source_envelope", fallback)
+    artifact, _, _ = _run_speech_rolls(tmp_path, monkeypatch, [(0, 70)], [(7, 67)])
+    mapped = [item for item in artifact.intervals if item.classification == "mapped"]
+    assert len(mapped) == 1
+    evidence = mapped[0].evidence
+    assert evidence["verification_profile"]["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
+    assert abs(evidence["representative_b_ticks"] - 7 * TICKS_PER_SECOND) <= 2_400
+    assert [p["auxiliary_start_ticks"] for p in evidence["probe_records"]] == [
+        12 * TICKS_PER_SECOND, 30 * TICKS_PER_SECOND, 45 * TICKS_PER_SECOND,
+    ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_asymmetric_cross_microphone_fallback_uses_active_long_windows(tmp_path, monkeypatch, reverse):
+    from roughcut.domain.alignment import AUDALIGN_TWO_STAGE_PROFILE_VERSION
+
+    divided, continuous = [(0, 80), (175, 260)], [(40, 215)]
+    main_ranges, aux_ranges = (continuous, divided) if reverse else (divided, continuous)
+    artifact, main_ids, aux_ids = _run_speech_rolls(
+        tmp_path, monkeypatch, main_ranges, aux_ranges, fallback_only=reverse,
+        tail_silences=[(75, 80), (210, 215)],
+    )
+    mapped = {
+        (item.main["source_id"], item.auxiliary["source_id"]): item
+        for item in artifact.intervals if item.classification == "mapped"
+    }
+    assert len(mapped) == 2
+    for index in range(2):
+        main_index, aux_index = (0, index) if reverse else (index, 0)
+        evidence = mapped[main_ids[main_index], aux_ids[aux_index]].evidence
+        expected = (aux_ranges[aux_index][0] - main_ranges[main_index][0]) * TICKS_PER_SECOND
+        assert evidence["verification_profile"]["version"] == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+        assert abs(evidence["representative_b_ticks"] - expected) <= 2_400
+        assert evidence["max_local_offset_error_ticks"] <= 2_400
+        assert len(evidence["probe_records"]) == 3
+        assert all(
+            10 * TICKS_PER_SECOND <= probe["auxiliary_end_ticks"] - probe["auxiliary_start_ticks"]
+            <= 15 * TICKS_PER_SECOND for probe in evidence["probe_records"]
+        )
+
+
+@pytest.mark.parametrize("drift", [False, True], ids=["no-overlap", "large-drift"])
+def test_fallback_keeps_unrelated_or_drifting_audio_off_the_timeline(tmp_path, monkeypatch, drift):
+    artifact, _, _ = _run_speech_rolls(
+        tmp_path, monkeypatch, [(0, 75)], [(0, 70)] if drift else [(90, 160)],
+        fallback_only=drift, drift=drift,
+    )
+    assert artifact.summary.mapped_ticks == 0
+    if drift:
+        assert artifact.summary.uncertain_ticks == 75 * TICKS_PER_SECOND
+    else:
+        assert artifact.summary.missing_ticks == 75 * TICKS_PER_SECOND

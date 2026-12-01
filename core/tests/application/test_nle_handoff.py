@@ -33,9 +33,9 @@ from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_ALGORITHM_NAME,
     AUDALIGN_CORRELATION_PROFILE_NAME,
     AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
-    AUDALIGN_OVERLAP_ALGORITHM_VERSION,
     AUDALIGN_OVERLAP_PROBE_TICKS,
-    AUDALIGN_OVERLAP_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+    AUDALIGN_TWO_STAGE_PROFILE_VERSION,
     AlignmentAlgorithm,
     AlignmentCamera,
     AlignmentCameraGroup,
@@ -501,7 +501,7 @@ def _prepare_multicam_export(
             request_hash=continuation.request_hash,
             input_hash="e" * 64,
             partial=False,
-            overlap_profile=True,
+            profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         )
         sources = {source.source_id: source for source in current_project.sources}
         basis = tuple(
@@ -639,11 +639,11 @@ def _build_multicam_alignment_artifact(
     duration = 14_400_000
     profile = AlignmentVerificationProfile(
         AUDALIGN_CORRELATION_PROFILE_NAME,
-        AUDALIGN_OVERLAP_PROFILE_VERSION,
+        AUDALIGN_TWO_STAGE_PROFILE_VERSION,
     )
     algorithm = AlignmentAlgorithm(
         name=AUDALIGN_CORRELATION_ALGORITHM_NAME,
-        version=AUDALIGN_OVERLAP_ALGORITHM_VERSION,
+        version=AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
         upstream_commit=AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         accuracy=None,
         num_processors=None,

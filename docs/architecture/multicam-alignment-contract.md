@@ -1,7 +1,7 @@
 # 多机位对轨生产契约
 
 
-当前实现按精确源配对定位重叠，再用固定 Audalign CorrelationRecognizer 验证对轨结果。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
+当前实现对每个精确源配对先走 Correlation v1，再为未验证的配对定位重叠并精配。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
 
 ## 0. 平台拆分发布冻结
 
@@ -70,31 +70,31 @@ readback 在安全加载当前 Project identity/scope 后、任何 Source/runtim
 调用不接受 finder/config override；worker 从 parent 接收该 canonical typed config，构造
 pinned recognizer 后逐字段比对，config 漂移直接返回非零。
 
-新写入使用 `roughcut_audalign_correlation_fixed_offset` v3，algorithm
-`audalign_correlation` / `1.3.1+roughcut.3`，evidence family
-`roughcut_audalign_correlation_evidence_v2`。每个 caller-declared source pair 独立定位，
-同一长副机位可分别覆盖多个主分卷。FFmpeg 流式读取第一音轨，使用 10 ms RMS mono
-包络，粗定位至少需要 3.5 秒有效重叠，无短侧 50% 门槛。低信号、接近并列的候选、
-精配窗口不足或不一致均保留 `uncertain`。信号与时长足够但最高相关分数低于 0.55 时，
-没有可信候选，记作 `missing`。已验证区间之外的覆盖空档也记作 `missing`。
+新写入使用 `roughcut_audalign_correlation_fixed_offset` v4，algorithm
+`audalign_correlation` / `1.3.1+roughcut.4`。每个 exact source pair 独立执行两级策略：
 
-头、中、尾三个独立的一秒窗口在已定位重叠内串行精配。主副精配窗受首音轨实际 PCM
-解码长度限制，主窗另留 250 ms 匹配边距，尾部预留一个 10 ms 包络格。主机位精配解码
-失败以 `alignment_main_decode_failed` 结束 operation，副机位解码失败记入该副机位。
-可信偏移仍按媒体范围投影。每条证据记录主窗起点、
-副窗范围、原始偏移十进制秒和导出的整数 ticks，使用
-`B = main_window_start - auxiliary_window_start + seconds_to_ticks(delta)`。
-三个窗口均须提供分离的主峰，且验证结果相对第一窗的最大残差不超过 2,400 ticks
-（50p 的一个源帧）。允许的聚类跨度同为 2,400 ticks。持续单向变化超过 1,200 ticks
-判为漂移。证据记录最大残差及首尾偏移变化。通过后按 `fixed_offset_equal_speed`
-投影每对原片的可用重叠。源配对范围内无副画面的时间保持空档。
+1. 首先执行原版 Correlation v1。主源完整解码，取副源 20/50/80% 的 15 秒窗，并沿用
+   原版探针、聚类、代表偏移和 admission。得到 `fixed_offset_verified` 且映射有实际重叠
+   即采用，保留 v1 probe evidence。没有可用的三个固定取样位置，或完整主源分析在声明的
+   磁盘、内存预算内不可行时，可直接进入下一层。
+2. 其余配对使用重叠兜底。FFmpeg 先将首音轨带通至约 300–3400 Hz，再连续分块计算
+   20 ms RMS。复用受管 Audalign 环境已有 NumPy 做全 lag FFT 相关，按每个合法重叠
+   单独归一化，最短 3.5 秒。短重叠分数按支持长度加权。低信号和多峰保留
+   `uncertain`，信号足够但无可信相关峰时留 `missing`。双方谁更长不影响搜索。
+3. 在已定位重叠内，按双方语音能量从前、中、后段各选一个互不重叠的活跃窗。
+   内缩并避开静音端点和实际 PCM 尾界。可用语音覆盖足够时优先 10–15 秒，较短重叠
+   缩到其能容纳的三个窗，最短每窗 1 秒。三个 Audalign 匹配均须有效、独立并一致。
+   代表偏移为第一窗的整数 ticks，最大残差和聚类跨度各最多 2,400 ticks。
+   17.5 ms 的窗口变化可以通过，超过一个 50p 源帧的偏移变化判为 `uncertain`。
+   主机位精配解码出错以 `alignment_main_decode_failed` 结束操作，副机位解码失败
+   留在该副机位证据中。通过后保持 `fixed_offset_equal_speed`，未覆盖的区间留空。
 
-新请求哈希及 continuation ID 绑定 `AUDALIGN_OVERLAP_WRITER_PROFILE`；输入哈希另绑定
-媒体指纹、FFmpeg/FFprobe 和受管 Audalign。Correlation v1、v2 与 BBC v1 保留各自的
-身份及验证规则。已落盘的旧终态可通过原请求、产物与 workflow status 验证，历史
-BBC continuation 与 Correlation v1 operation 的精确配对仍可读。历史 Correlation
-continuation 缺 operation 时返回 `interrupted`。有 operation 时保留仍持锁的运行状态，
-遗留的非终态通过媒体操作状态检查收敛为 `interrupted`，沿用原 operation ID 和 hash。
+v4 可在同一产物保存 v1 主路径与 v4 兜底的各自证据。新请求哈希及 continuation ID
+绑定 `AUDALIGN_TWO_STAGE_WRITER_PROFILE`，输入哈希另绑定媒体指纹、FFmpeg/FFprobe 和
+受管 Audalign。Correlation v1、v2、v3 与 BBC v1 的历史终态沿用各自身份和校验规则。
+历史 BBC continuation 与 Correlation v1 operation 的精确配对仍可读。历史 Correlation
+continuation 缺 operation 时返回 `interrupted`。已有 operation 时保留仍持锁的运行状态，
+遗留非终态通过媒体操作状态检查收敛为 `interrupted`，沿用原 operation ID 和 hash。
 
 ### 2.0.1 历史 Correlation v1
 

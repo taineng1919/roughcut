@@ -66,6 +66,7 @@ from roughcut.adapters.project_store import ProjectStore
 from roughcut.adapters.runtime_binding import (
     RuntimeAlignmentPython,
 )
+from roughcut.application.alignment_overlap import active_overlap_windows, localize_overlap
 from roughcut.application.alignment_profile import (
     CORRELATION_PROBE_PERCENTS,
     CORRELATION_RECALL_EXCERPT_LENGTH_TICKS,
@@ -79,7 +80,6 @@ from roughcut.application.alignment_profile import (
     FixedOffsetVerifier,
     _recheck_workspace_after_child,
     correlation_admission,
-    correlation_overlap,
     correlation_probe_starts,
     frozen_profile,
     group_candidates,
@@ -114,13 +114,15 @@ from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_RECOGNIZER,
     AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
     AUDALIGN_CORRELATION_WRITER_PROFILE,
-    AUDALIGN_OVERLAP_ALGORITHM_VERSION,
-    AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS,
+    AUDALIGN_FALLBACK_BIN_TICKS,
+    AUDALIGN_FALLBACK_MAX_PROBE_TICKS,
+    AUDALIGN_FALLBACK_PADDING_TICKS,
     AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
-    AUDALIGN_OVERLAP_PROBE_TICKS,
-    AUDALIGN_OVERLAP_PROFILE_VERSION,
     AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
     AUDALIGN_OVERLAP_WRITER_PROFILE,
+    AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+    AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_WRITER_PROFILE,
     AUDALIGN_VERSION,
     BBC_ALGORITHM_NAME,
     BBC_ALGORITHM_UPSTREAM,
@@ -142,7 +144,6 @@ from roughcut.domain.alignment import (
     AlignmentSummary,
     MulticamAlignmentArtifact,
     alignment_request_projection,
-    correlation_offset_drifts,
     hash_alignment_request,
     parse_alignment_request_groups,
     seconds_to_ticks,
@@ -162,7 +163,7 @@ from roughcut.domain.time import TICKS_PER_SECOND
 from roughcut.domain.workflow import canonical_sha256_v1
 
 ALIGNMENT_WRITE_PROFILE_VERSION = 2
-CURRENT_ALIGNMENT_WRITER_PROFILE = AUDALIGN_OVERLAP_WRITER_PROFILE
+CURRENT_ALIGNMENT_WRITER_PROFILE = AUDALIGN_TWO_STAGE_WRITER_PROFILE
 
 ALIGNMENT_TERMINAL_CODES = frozenset(
     {
@@ -345,8 +346,11 @@ def run_align_multicam(
     overlap_v2_hash = hash_alignment_request(
         projection(writer_profile=AUDALIGN_OVERLAP_V2_WRITER_PROFILE)
     )
+    overlap_v3_hash = hash_alignment_request(
+        projection(writer_profile=AUDALIGN_OVERLAP_WRITER_PROFILE)
+    )
     acceptable_request_hashes = frozenset({
-        request_hash, correlation_v1_hash, overlap_v2_hash,
+        request_hash, correlation_v1_hash, overlap_v2_hash, overlap_v3_hash,
         bbc_request_hash, waveform_request_hash, legacy_request_hash,
     })
     existing = store.read(operation_id, allow_writer_temp=True)
@@ -432,16 +436,41 @@ def run_align_multicam(
             for pair in group.pairs
         ),
     )
-    if writer_profile == AUDALIGN_OVERLAP_WRITER_PROFILE:
-        workspace_estimate = _estimate_correlation_workspace_bytes((2 * AUDALIGN_OVERLAP_PROBE_TICKS,), (1,))
-        envelope_bytes = sum(
-            (source.probe.duration_ticks // AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS + 1) * 256
+    primary_sources = selected_main_group.ordered_source_ids
+    if writer_profile == AUDALIGN_TWO_STAGE_WRITER_PROFILE:
+        # The fallback keeps two short excerpts and two contiguous RMS vectors.
+        workspace_estimate = _estimate_correlation_workspace_bytes(
+            (AUDALIGN_FALLBACK_MAX_PROBE_TICKS + 2 * AUDALIGN_FALLBACK_PADDING_TICKS,), (1,),
+        )
+        bins = sum(
+            source.probe.duration_ticks // AUDALIGN_FALLBACK_BIN_TICKS + 1
             for source in all_sources.values()
         )
-        if envelope_bytes > max_analysis_memory_bytes:
+        workspace_estimate += bins * 4
+        if bins * 256 > max_analysis_memory_bytes:
             raise _preflight_error(
-                "alignment_memory_budget_exceeded", "estimated streaming envelope exceeds the memory budget"
+                "alignment_memory_budget_exceeded",
+                "estimated streaming envelopes exceed the memory budget",
             )
+        schedulable = {
+            pair.main_source_id for group in pair_groups for pair in group.pairs
+            if correlation_probe_starts(all_sources[pair.auxiliary_source_id].probe.duration_ticks)
+        }
+        eligible = []
+        for source_id in primary_sources:
+            if source_id not in schedulable:
+                continue
+            duration = all_sources[source_id].probe.duration_ticks
+            wav_bytes = _ceil_pcm_wav_bytes(duration)
+            # Full-length correlation needs decoded data and multiple FFT buffers.
+            # A pair that cannot safely start the primary can still use bounded windows.
+            if (
+                96 * 1024**2 + wav_bytes * 16 <= max_analysis_memory_bytes
+                and workspace_estimate + wav_bytes <= max_temporary_disk_bytes
+            ):
+                eligible.append(source_id)
+                workspace_estimate += wav_bytes
+        primary_sources = tuple(eligible)
     if workspace_estimate > max_temporary_disk_bytes:
         raise _preflight_error(
             "alignment_disk_budget_exceeded",
@@ -520,6 +549,7 @@ def run_align_multicam(
                 operation_id,
                 alignment_id,
                 pair_groups=pair_groups,
+                primary_sources=primary_sources,
             )
             succeeded = store.write_locked(
                 _terminal_record(
@@ -839,11 +869,17 @@ def _waveform_partition_camera_timeline(
             for owner in owners
             if _refined_evidence_b(owner[5]) is not None
         ]
-        profile = owners[0][5].get("verification_profile")
+        evidences = [owner[5] for owner in owners]
+        if family == "correlation":
+            evidences.sort(key=lambda item: item["verification_profile"] == {
+                "name": AUDALIGN_CORRELATION_PROFILE_NAME,
+                "version": AUDALIGN_CORRELATION_PROFILE_VERSION,
+            })
+        profile = evidences[0].get("verification_profile")
         pair_tolerance = (
             AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
             if family == "correlation" and isinstance(profile, dict)
-            and profile.get("version") == AUDALIGN_OVERLAP_PROFILE_VERSION
+            and profile.get("version") != AUDALIGN_CORRELATION_PROFILE_VERSION
             else ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
         )
         agreeing = (
@@ -871,7 +907,6 @@ def _waveform_partition_camera_timeline(
             )
             mapped_ticks += end - start
             return
-        evidences = [owner[5] for owner in owners]
         conflict_offsets = [
             int(cast(int, _refined_evidence_b(evidence)))
             for evidence in evidences
@@ -1802,11 +1837,52 @@ def _run_one_correlation_probe(
         workspace_budget.recheck()
 
 
+def _correlate_v1_pair(
+    main_wav: Path,
+    auxiliary_path: Path,
+    auxiliary_duration: int,
+    alignment_python: Path,
+    ffmpeg: ToolResolution,
+    workspace: Path,
+    pair_key: str,
+    deadline: _Deadline,
+    child_budget: ChildBudget,
+    workspace_budget: _WorkspaceBudget,
+    check_sources: Callable[[], None],
+) -> tuple[int | None, dict[str, object]]:
+    starts = correlation_probe_starts(auxiliary_duration)
+    if not starts:
+        return None, _correlation_empty_evidence("insufficient_probes")
+    records = []
+    offsets = []
+    failures = []
+    for percentage, start in zip(CORRELATION_PROBE_PERCENTS, starts):
+        check_sources()
+        record, offset, failure = _run_one_correlation_probe(
+            main_wav, auxiliary_path, start, start + AUDALIGN_CORRELATION_PROBE_TICKS,
+            percentage, alignment_python, ffmpeg, workspace, pair_key, deadline,
+            child_budget, workspace_budget,
+        )
+        records.append(record)
+        offsets.append(offset)
+        failures.append(failure)
+    if "auxiliary_decode_failed" in failures:
+        return None, _build_correlation_evidence(code="auxiliary_decode_failed", probe_records=records)
+    if "worker_failed" in failures:
+        return None, _build_correlation_evidence(code="worker_failed", probe_records=records)
+    code, representative, spread, support = correlation_admission(tuple(offsets), starts)
+    return representative, _build_correlation_evidence(
+        code=code, probe_records=records, support=support, spread=spread,
+        representative=representative,
+    )
+
+
 def _overlap_evidence(
-    code: str,
+    code: str = "no_candidate",
     *,
     records: list[dict[str, object]] | None = None,
     offsets: list[int] | None = None,
+    profile_version: int = AUDALIGN_TWO_STAGE_PROFILE_VERSION,
 ) -> dict[str, object]:
     representative = offsets[0] if offsets else None
     evidence = _build_correlation_evidence(
@@ -1816,7 +1892,7 @@ def _overlap_evidence(
         representative=representative,
     )
     evidence["verification_profile"] = {
-        "name": AUDALIGN_CORRELATION_PROFILE_NAME, "version": AUDALIGN_OVERLAP_PROFILE_VERSION,
+        "name": AUDALIGN_CORRELATION_PROFILE_NAME, "version": profile_version,
     }
     evidence["max_local_offset_error_ticks"] = (
         max(abs(value - representative) for value in offsets)
@@ -1832,8 +1908,8 @@ def _verify_correlation_overlap(
     *,
     main_path: Path,
     auxiliary_path: Path,
-    main_duration: int,
-    auxiliary_duration: int,
+    windows: tuple[int, ...],
+    window_ticks: int,
     coarse_b: int,
     alignment_python: Path,
     ffmpeg: ToolResolution,
@@ -1843,36 +1919,22 @@ def _verify_correlation_overlap(
     workspace_budget: _WorkspaceBudget,
     check_sources: Callable[[], None],
 ) -> tuple[int | None, dict[str, object]]:
-    padding = 30_000
-    # Inset both recordings so a small localization error cannot seek outside
-    # the source. Select disjoint head, middle and tail probes.
-    start = max(0, coarse_b) + padding
-    # The padded main decode needs extra room before the actual audio EOF,
-    # while the auxiliary window ends at its unpadded boundary.
-    last = (
-        min(main_duration - padding, auxiliary_duration + coarse_b)
-        - AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS
-        - AUDALIGN_OVERLAP_PROBE_TICKS
-    )
-    if last - start < 2 * AUDALIGN_OVERLAP_PROBE_TICKS:
-        return None, _overlap_evidence("insufficient_probes")
+    padding = AUDALIGN_FALLBACK_PADDING_TICKS
     records: list[dict[str, object]] = []
     offsets: list[int] = []
     target = workspace / "overlap-aux.wav"
     against = workspace / "overlap-main.wav"
     output = workspace / "overlap-match.json"
     failure = None
-    for percentage, main_start in zip(CORRELATION_PROBE_PERCENTS, (start, (start + last) // 2, last)):
-        # Keep the enclosing windows on an exact FFmpeg PCM sample time.
-        main_start -= main_start % 40
+    for percentage, main_start in zip(CORRELATION_PROBE_PERCENTS, windows, strict=True):
         auxiliary_start = main_start - coarse_b
         against_start = main_start - padding
-        auxiliary_end = auxiliary_start + AUDALIGN_OVERLAP_PROBE_TICKS
+        auxiliary_end = auxiliary_start + window_ticks
         check_sources()
         offset = None
         native_offset = None
         try:
-            main_length = AUDALIGN_OVERLAP_PROBE_TICKS + 2 * padding
+            main_length = window_ticks + 2 * padding
             try:
                 _extract_aux_excerpt(
                     main_path, against, against_start, against_start + main_length,
@@ -1886,7 +1948,7 @@ def _verify_correlation_overlap(
                 raise
             _extract_aux_excerpt(
                 auxiliary_path, target, auxiliary_start, auxiliary_end,
-                ffmpeg, child_budget, workspace_budget, window_ticks=AUDALIGN_OVERLAP_PROBE_TICKS,
+                ffmpeg, child_budget, workspace_budget, window_ticks=window_ticks,
             )
             workspace_budget.reserve_bytes(size_bytes=AUDALIGN_WORKER_MAX_OUTPUT_BYTES)
             result = run_audalign_correlation(
@@ -1934,7 +1996,6 @@ def _verify_correlation_overlap(
         return None, _overlap_evidence("no_candidate", records=records)
     if (
         len(offsets) < 3 or max(offsets) - min(offsets) > AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
-        or correlation_offset_drifts(offsets)
     ):
         return None, _overlap_evidence("probe_inconsistent", records=records)
     return offsets[0], _overlap_evidence("fixed_offset_verified", records=records, offsets=offsets)
@@ -1954,7 +2015,7 @@ def _process_correlation_camera(
     child_budget: ChildBudget,
     workspace_budget: _WorkspaceBudget,
     frozen_identity: dict[str, dict[str, object]],
-    envelopes: dict[str, WaveformEnvelope | None] | None = None,
+    get_envelope: Callable[[str], WaveformEnvelope | None] | None = None,
 ) -> tuple[AlignmentCamera, list[AlignmentInterval]]:
     intervals: list[AlignmentInterval] = []
     errors: list[AlignmentPerCameraError] = []
@@ -1962,7 +2023,7 @@ def _process_correlation_camera(
     missing_total = 0
     uncertain_total = 0
     conflict_total = 0
-    empty_evidence = _correlation_empty_evidence if envelopes is None else _overlap_evidence
+    empty_evidence = _correlation_empty_evidence if get_envelope is None else _overlap_evidence
     # Build map from main source id to its paired aux ids
     pairs_by_main: dict[str, list[AlignmentSourcePair]] = {}
     for pair in pair_group.pairs:
@@ -1978,235 +2039,101 @@ def _process_correlation_camera(
         unverifiable_segments: list[tuple[int, int, str, dict[str, object]]] = []
         pairs = pairs_by_main.get(main_source_id, [])
         if not pairs:
-            # No declared pair means no probes were run for this camera/source;
-            # keep the uncovered span uncertain without calling it inconsistent.
-            unverifiable_segments.append(
-                (
-                    0,
-                    main_duration,
-                    "uncertain",
-                    empty_evidence("insufficient_probes"),
-                )
-            )
-            # continue to partition
-        else:
-            for pair in pairs:
-                aux_source_id = pair.auxiliary_source_id
-                aux_source = sources[aux_source_id]
-                aux_path = _resolve_source_path(root, aux_source)
-                aux_duration = aux_source.probe.duration_ticks
-                # frozen identity checks before any probe
-                _assert_source_matches_frozen(main_path, main_source, frozen_identity, main_source_id)
-                _assert_source_matches_frozen(aux_path, aux_source, frozen_identity, aux_source_id)
-                if envelopes is not None:
-                    main_envelope, aux_envelope = envelopes[main_source_id], envelopes[aux_source_id]
-                    assert main_envelope is not None
-                    if aux_envelope is None:
-                        if any(error.source_id == aux_source_id for error in errors):
-                            unverifiable_segments.append((0, main_duration, "uncertain", empty_evidence("insufficient_probes")))
-                            continue
-                        errors.append(AlignmentPerCameraError(code="auxiliary_decode_failed", source_id=aux_source_id))
-                        unverifiable_segments.append((0, main_duration, "uncertain", empty_evidence("insufficient_probes")))
-                        continue
-                    coarse_b, coarse_code = correlation_overlap(
-                        main_envelope.mono, aux_envelope.mono, check_budget=deadline.remaining,
+            unverifiable_segments.append((
+                0, main_duration, "uncertain", empty_evidence("insufficient_probes"),
+            ))
+        for pair in pairs:
+            aux_source_id = pair.auxiliary_source_id
+            aux_source = sources[aux_source_id]
+            aux_path = _resolve_source_path(root, aux_source)
+            aux_duration = aux_source.probe.duration_ticks
+
+            def check_sources(
+                main_basis: tuple[Path, SourceAsset, str] = (main_path, main_source, main_source_id),
+                aux_basis: tuple[Path, SourceAsset, str] = (aux_path, aux_source, aux_source_id),
+            ) -> None:
+                for path, source, source_id in (main_basis, aux_basis):
+                    _assert_source_matches_frozen(path, source, frozen_identity, source_id)
+
+            check_sources()
+            representative = None
+            evidence = empty_evidence("insufficient_probes")
+            if main_wav is not None:
+                try:
+                    representative, evidence = _correlate_v1_pair(
+                        main_wav, aux_path, aux_duration, alignment_python, ffmpeg,
+                        workspace, f"pair-{main_source_id}-{aux_source_id}", deadline,
+                        child_budget, workspace_budget, check_sources,
+                    )
+                except AudalignMemoryBudgetError:
+                    if get_envelope is None:
+                        raise
+                    workspace_budget.recheck()
+            if representative is not None and max(0, representative) >= min(
+                main_duration, aux_duration + representative,
+            ):
+                representative = None
+                evidence = empty_evidence("no_candidate")
+
+            if representative is None and get_envelope is not None:
+                main_envelope = get_envelope(main_source_id)
+                auxiliary_envelope = get_envelope(aux_source_id)
+                assert main_envelope is not None
+                if auxiliary_envelope is None:
+                    if not any(error.source_id == aux_source_id for error in errors):
+                        errors.append(AlignmentPerCameraError(
+                            code="auxiliary_decode_failed", source_id=aux_source_id,
+                        ))
+                    evidence = empty_evidence("insufficient_probes")
+                else:
+                    workspace_budget.reserve_bytes(
+                        size_bytes=4 * (len(main_envelope.mono) + len(auxiliary_envelope.mono)),
+                    )
+                    coarse_b, coarse_code = localize_overlap(
+                        main_envelope, auxiliary_envelope, alignment_python, workspace, child_budget,
                     )
                     if coarse_b is None:
-                        if coarse_code != "no_candidate":
-                            unverifiable_segments.append((0, main_duration, "uncertain", empty_evidence(coarse_code)))
-                        continue
-
-                    def check_sources(
-                        main_basis: tuple[Path, SourceAsset, str] = (main_path, main_source, main_source_id),
-                        aux_basis: tuple[Path, SourceAsset, str] = (aux_path, aux_source, aux_source_id),
-                    ) -> None:
-                        for path, source, source_id in (main_basis, aux_basis):
-                            _assert_source_matches_frozen(path, source, frozen_identity, source_id)
-
-                    representative, evidence = _verify_correlation_overlap(
-                        main_path=main_path,
-                        auxiliary_path=aux_path,
-                        main_duration=min(
-                            main_duration, main_envelope.decoded_duration_ticks or main_duration,
-                        ),
-                        auxiliary_duration=min(
-                            aux_duration, aux_envelope.decoded_duration_ticks or aux_duration,
-                        ),
-                        coarse_b=coarse_b,
-                        alignment_python=alignment_python, ffmpeg=ffmpeg, workspace=workspace,
-                        deadline=deadline, child_budget=child_budget, workspace_budget=workspace_budget,
-                        check_sources=check_sources,
-                    )
-                    if representative is None:
-                        if evidence["code"] in {"auxiliary_decode_failed", "worker_failed"}:
-                            errors.append(AlignmentPerCameraError(
-                                code="auxiliary_decode_failed" if evidence["code"] == "auxiliary_decode_failed"
-                                else "auxiliary_recognition_failed", source_id=aux_source_id,
-                            ))
-                        unverifiable_segments.append((0, main_duration, "uncertain", evidence))
-                        continue
-                    mapped_start = max(0, representative)
-                    mapped_end = min(main_duration, aux_duration + representative)
-                    if mapped_end > mapped_start:
-                        mapped_segments.append((
-                            mapped_start, mapped_end, aux_source_id,
-                            mapped_start - representative, mapped_end - representative, evidence,
-                        ))
-                    continue
-
-                assert main_wav is not None
-                # Probe schedule
-                if aux_duration < AUDALIGN_CORRELATION_PROBE_TICKS:
-                    evidence = _build_correlation_evidence(
-                        code="insufficient_probes",
-                        probe_records=[],
-                        support=(),
-                        spread=None,
-                        representative=None,
-                    )
-                    unverifiable_segments.append((0, main_duration, "uncertain", evidence))
-                    continue
-                probe_starts = correlation_probe_starts(aux_duration)
-                if not probe_starts:
-                    evidence = _build_correlation_evidence(
-                        code="insufficient_probes",
-                        probe_records=[],
-                        support=(),
-                        spread=None,
-                        representative=None,
-                    )
-                    unverifiable_segments.append((0, main_duration, "uncertain", evidence))
-                    continue
-                # Run three probes serially
-                probe_records: list[dict[str, object]] = []
-                derived_bs: list[int | None] = []
-                pair_key = f"pair-{main_source_id}-{aux_source_id}"
-                probe_failure_codes: list[str | None] = []
-                for pct, aux_start in zip(CORRELATION_PROBE_PERCENTS, probe_starts):
-                    aux_end = aux_start + AUDALIGN_CORRELATION_PROBE_TICKS
-                    # re-check identity before each bounded read
-                    _assert_source_matches_frozen(main_path, main_source, frozen_identity, main_source_id)
-                    _assert_source_matches_frozen(aux_path, aux_source, frozen_identity, aux_source_id)
-                    record, derived, failure_code = _run_one_correlation_probe(
-                        main_wav,
-                        aux_path,
-                        aux_start,
-                        aux_end,
-                        pct,
-                        alignment_python,
-                        ffmpeg,
-                        workspace,
-                        pair_key,
-                        deadline,
-                        child_budget,
-                        workspace_budget,
-                    )
-                    probe_records.append(record)
-                    derived_bs.append(derived)
-                    probe_failure_codes.append(failure_code)
-                pair_failure_code = (
-                    "auxiliary_decode_failed"
-                    if "auxiliary_decode_failed" in probe_failure_codes
-                    else "worker_failed"
-                    if "worker_failed" in probe_failure_codes
-                    else None
-                )
-                if pair_failure_code is not None:
-                    errors.append(
-                        AlignmentPerCameraError(
-                            code=(
-                                "auxiliary_decode_failed"
-                                if pair_failure_code == "auxiliary_decode_failed"
-                                else "auxiliary_recognition_failed"
-                            ),
-                            source_id=aux_source_id,
+                        if coarse_code == "no_candidate":
+                            continue
+                        evidence = empty_evidence(coarse_code)
+                    else:
+                        windows, window_ticks = active_overlap_windows(
+                            main_envelope, auxiliary_envelope, main_duration, aux_duration, coarse_b,
                         )
-                    )
-                # Any non-budget decode/worker failure makes this exact pair
-                # uncertain, even when the other probes happen to agree. A
-                # safe pair in another declared relationship still proceeds.
-                admission_code, representative, spread, support_indices = correlation_admission(
-                    tuple(derived_bs), probe_starts
-                )
-                if pair_failure_code is None and admission_code == "fixed_offset_verified":
-                    assert representative is not None and spread is not None and support_indices
-                    evidence = _build_correlation_evidence(
-                        code="fixed_offset_verified",
-                        probe_records=probe_records,
-                        support=support_indices,
-                        spread=spread,
-                        representative=representative,
-                        conflicts=[],
-                    )
-                    # Map the whole overlap as mapped segment with that B
-                    mapped_start = max(0, representative)
-                    mapped_end = min(main_duration, aux_duration + representative)
-                    if mapped_end > mapped_start:
-                        mapped_segments.append(
-                            (
-                                mapped_start,
-                                mapped_end,
-                                aux_source_id,
-                                mapped_start - representative,
-                                mapped_end - representative,
-                                evidence,
+                        evidence = empty_evidence("insufficient_probes")
+                        if windows:
+                            representative, evidence = _verify_correlation_overlap(
+                                main_path=main_path, auxiliary_path=aux_path, windows=windows,
+                                window_ticks=window_ticks, coarse_b=coarse_b,
+                                alignment_python=alignment_python, ffmpeg=ffmpeg, workspace=workspace,
+                                deadline=deadline, child_budget=child_budget,
+                                workspace_budget=workspace_budget, check_sources=check_sources,
                             )
-                        )
-                    else:
-                        # No overlap: B is valid but yields no main overlap, so it is not a verifiable mapping
-                        # Convert to legitimate uncertain evidence (not fixed_offset_verified on uncertain interval)
-                        no_overlap_evidence = _build_correlation_evidence(
-                            code="no_candidate",
-                            probe_records=probe_records,
-                            support=(),
-                            spread=None,
-                            representative=None,
-                            conflicts=[],
-                        )
-                        unverifiable_segments.append((0, main_duration, "uncertain", no_overlap_evidence))
-                else:
-                    # Handle worker_failed distinct from legitimate no_candidate
-                    if pair_failure_code is not None:
-                        evidence_code = pair_failure_code
-                    else:
-                        code_map = {
-                            "no_candidate": "no_candidate",
-                            "probe_inconsistent": "probe_inconsistent",
-                            "insufficient_probes": "insufficient_probes",
-                        }
-                        evidence_code = code_map.get(admission_code, "probe_inconsistent")
-                    evidence = _build_correlation_evidence(
-                        code=evidence_code,
-                        probe_records=probe_records,
-                        support=(),
-                        spread=None,
-                        representative=None,
-                        conflicts=[],
-                    )
-                    unverifiable_segments.append((0, main_duration, "uncertain", evidence))
-        # Partition this main source's timeline
-        if not pairs:
-            # placeholder already added; partition will emit uncertain
-            mapped, missing, uncertain, conflict = _waveform_partition_camera_timeline(
-                main_duration=main_duration,
-                camera_id=pair_group.camera.camera_id,
-                main_source_id=main_source_id,
-                mapped_segments=mapped_segments,
-                unverifiable_segments=unverifiable_segments,
-                intervals=intervals,
-                empty_evidence=lambda: empty_evidence("no_candidate"),
-            )
-        else:
-            # Check if there are any mapped segments; if none, the gap handling will use unverifiable_segments
-            mapped, missing, uncertain, conflict = _waveform_partition_camera_timeline(
-                main_duration=main_duration,
-                camera_id=pair_group.camera.camera_id,
-                main_source_id=main_source_id,
-                mapped_segments=mapped_segments,
-                unverifiable_segments=unverifiable_segments,
-                intervals=intervals,
-                empty_evidence=lambda: empty_evidence("no_candidate"),
-            )
+            if representative is None:
+                if evidence["code"] in {"auxiliary_decode_failed", "worker_failed"}:
+                    errors.append(AlignmentPerCameraError(
+                        code="auxiliary_decode_failed" if evidence["code"] == "auxiliary_decode_failed"
+                        else "auxiliary_recognition_failed", source_id=aux_source_id,
+                    ))
+                unverifiable_segments.append((0, main_duration, "uncertain", evidence))
+                continue
+            mapped_start = max(0, representative)
+            mapped_end = min(main_duration, aux_duration + representative)
+            if mapped_end > mapped_start:
+                mapped_segments.append((
+                    mapped_start, mapped_end, aux_source_id,
+                    mapped_start - representative, mapped_end - representative, evidence,
+                ))
+
+        mapped, missing, uncertain, conflict = _waveform_partition_camera_timeline(
+            main_duration=main_duration,
+            camera_id=pair_group.camera.camera_id,
+            main_source_id=main_source_id,
+            mapped_segments=mapped_segments,
+            unverifiable_segments=unverifiable_segments,
+            intervals=intervals,
+            empty_evidence=empty_evidence,
+        )
         mapped_total += mapped
         missing_total += missing
         uncertain_total += uncertain
@@ -2260,29 +2187,37 @@ def _execute_audalign_correlation_alignment(
     alignment_id: str,
     *,
     pair_groups: tuple[_AlignmentPairGroup, ...],
+    primary_sources: tuple[str, ...],
 ) -> MulticamAlignmentArtifact:
-    overlap_profile = request_projection.get("writer_profile") == AUDALIGN_OVERLAP_WRITER_PROFILE
+    two_stage = request_projection.get("writer_profile") == AUDALIGN_TWO_STAGE_WRITER_PROFILE
     del scope, auxiliary_groups, memory_limit
-    # The overlap writer streams one low-rate envelope per source.
     main_wavs: dict[str, Path] = {}
     update_phase("alignment_decoding_main")
     envelopes: dict[str, WaveformEnvelope | None] = {}
-    for source_id in (sources if overlap_profile else main_group.ordered_source_ids):
-        source = sources[source_id]
-        source_path = _resolve_source_path(root, source)
-        _assert_source_matches_frozen(source_path, source, frozen_identity, source_id)
-        if overlap_profile:
+
+    def get_envelope(source_id: str) -> WaveformEnvelope | None:
+        if source_id not in envelopes:
+            source = sources[source_id]
+            path = _resolve_source_path(root, source)
+            _assert_source_matches_frozen(path, source, frozen_identity, source_id)
             try:
                 envelopes[source_id] = stream_source_envelope(
-                    source_path, ffmpeg_command=ffmpeg.command, budget=child_budget,
-                    bin_ticks=AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS,
+                    path, ffmpeg_command=ffmpeg.command, budget=child_budget,
+                    bin_ticks=AUDALIGN_FALLBACK_BIN_TICKS, speech_band=True,
                 )
             except WaveformDecodeError as error:
                 if source_id in main_group.ordered_source_ids:
-                    raise AlignmentError("alignment_main_decode_failed", "main envelope decode failed") from error
+                    raise AlignmentError(
+                        "alignment_main_decode_failed", "main envelope decode failed",
+                    ) from error
                 envelopes[source_id] = None
             workspace_budget.recheck()
-            continue
+        return envelopes[source_id]
+
+    for source_id in primary_sources:
+        source = sources[source_id]
+        source_path = _resolve_source_path(root, source)
+        _assert_source_matches_frozen(source_path, source, frozen_identity, source_id)
         wav = workspace / f"main-{source_id}.wav"
         workspace_budget.reserve_decode(duration_ticks=source.probe.duration_ticks)
         try:
@@ -2323,7 +2258,7 @@ def _execute_audalign_correlation_alignment(
                 child_budget=child_budget,
                 workspace_budget=workspace_budget,
                 frozen_identity=frozen_identity,
-                envelopes=envelopes if overlap_profile else None,
+                get_envelope=get_envelope if two_stage else None,
             )
         except (ChildProcessTimeBudgetError, AudalignTimeBudgetError) as error:
             _recheck_workspace_after_child(workspace_budget, error)
@@ -2386,7 +2321,7 @@ def _execute_audalign_correlation_alignment(
 
     algorithm = AlignmentAlgorithm(
         name=AUDALIGN_CORRELATION_ALGORITHM_NAME,
-        version=AUDALIGN_OVERLAP_ALGORITHM_VERSION if overlap_profile else AUDALIGN_CORRELATION_ALGORITHM_VERSION,
+        version=AUDALIGN_TWO_STAGE_ALGORITHM_VERSION if two_stage else AUDALIGN_CORRELATION_ALGORITHM_VERSION,
         upstream_commit=AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         accuracy=None,
         num_processors=None,
@@ -2394,7 +2329,7 @@ def _execute_audalign_correlation_alignment(
         ticks_per_second=ALIGNMENT_TICKS_PER_SECOND,
         verification_profile=AlignmentVerificationProfile(
             name=AUDALIGN_CORRELATION_PROFILE_NAME,
-            version=AUDALIGN_OVERLAP_PROFILE_VERSION if overlap_profile else AUDALIGN_CORRELATION_PROFILE_VERSION,
+            version=AUDALIGN_TWO_STAGE_PROFILE_VERSION if two_stage else AUDALIGN_CORRELATION_PROFILE_VERSION,
         ),
     )
     artifact = MulticamAlignmentArtifact(
@@ -4433,7 +4368,9 @@ def _alignment_input_projection(
             "workspace_estimate_bytes": workspace_estimate,
             "profile": profile,
         }
-        if profile in (BBC_WRITER_PROFILE, AUDALIGN_CORRELATION_WRITER_PROFILE, AUDALIGN_OVERLAP_WRITER_PROFILE):
+        if profile in (
+            BBC_WRITER_PROFILE, AUDALIGN_CORRELATION_WRITER_PROFILE, AUDALIGN_TWO_STAGE_WRITER_PROFILE,
+        ):
             selection = binding.alignment_python
             projection["alignment_python"] = (
                 selection.to_dict() if selection is not None else None

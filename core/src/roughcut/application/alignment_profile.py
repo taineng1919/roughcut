@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import math
-import operator
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import combinations
@@ -26,7 +24,6 @@ from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_PROFILE_NAME,
     AUDALIGN_CORRELATION_PROFILE_VERSION,
     AUDALIGN_CORRELATION_WRITER_PROFILE,
-    AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS,
     AlignmentError,
     seconds_to_ticks,
 )
@@ -242,45 +239,6 @@ def correlation_probe_starts(auxiliary_duration_ticks: int) -> tuple[int, ...]:
     if len(set(starts)) != len(starts):
         return ()
     return tuple(starts)
-
-
-def correlation_overlap(
-    main: Sequence[float], auxiliary: Sequence[float], *, check_budget: Callable[[], object] = lambda: None
-) -> tuple[int | None, str]:
-    """Find an offset from at least 3.5 s of non-flat envelope support."""
-    minimum_bins = 420_000 // AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS
-    if min(len(main), len(auxiliary)) < minimum_bins:
-        return None, "insufficient_probes"
-    if any(max(side) <= 0.0001 or max(side) - min(side) <= 0.0001 for side in (main, auxiliary)):
-        return None, "insufficient_probes"
-
-    def score(lag: int) -> float:
-        main_start, aux_start = max(0, lag), max(0, -lag)
-        size = min(len(main) - main_start, len(auxiliary) - aux_start)
-        # A fixed cap makes a pass linear in the combined source lengths.
-        step = max(1, size // 192)
-        left = main[main_start:main_start + size:step]
-        right = auxiliary[aux_start:aux_start + size:step]
-        n = len(left)
-        sl, sr = sum(left), sum(right)
-        vl = n * sum(map(operator.mul, left, left)) - sl * sl
-        vr = n * sum(map(operator.mul, right, right)) - sr * sr
-        if vl <= 0 or vr <= 0:
-            return 0.0
-        return float(n * sum(map(operator.mul, left, right)) - sl * sr) / math.sqrt(vl * vr)
-
-    scores: list[tuple[float, int]] = []
-    for index, lag in enumerate(range(minimum_bins - len(auxiliary), len(main) - minimum_bins + 1)):
-        if index % 512 == 0:
-            check_budget()
-        scores.append((score(lag), lag))
-    peak, lag = max(scores, key=lambda item: (item[0], -abs(item[1]), -item[1]))
-    if peak < 0.55:
-        return None, "no_candidate"
-    runner = max((value for value, other in scores if abs(other - lag) >= 10), default=-1.0)
-    if peak - runner < 0.10:
-        return None, "insufficient_probes"
-    return lag * AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS, "fixed_offset_verified"
 
 
 def correlation_admission(

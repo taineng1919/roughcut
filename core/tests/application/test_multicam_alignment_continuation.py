@@ -39,7 +39,10 @@ from roughcut.domain.alignment import (
     AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
     AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
     AUDALIGN_OVERLAP_WRITER_PROFILE,
-    AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256,
+    AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+    AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_WRITER_PROFILE,
+    AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
     AUDALIGN_VERSION,
     BBC_PROFILE_NAME,
     BBC_PROFILE_VERSION,
@@ -80,18 +83,14 @@ def _fixture_alignment_artifact(
     request_hash: str,
     input_hash: str,
     partial: bool,
-    overlap_profile: bool = False,
-    historical_overlap: bool = False,
+    profile_version: int = AUDALIGN_CORRELATION_PROFILE_VERSION,
 ) -> MulticamAlignmentArtifact:
-    if historical_overlap:
-        profile_version = AUDALIGN_OVERLAP_V2_PROFILE_VERSION
-        algorithm_version = AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION
-    elif overlap_profile:
-        profile_version = AUDALIGN_OVERLAP_PROFILE_VERSION
-        algorithm_version = AUDALIGN_OVERLAP_ALGORITHM_VERSION
-    else:
-        profile_version = AUDALIGN_CORRELATION_PROFILE_VERSION
-        algorithm_version = AUDALIGN_CORRELATION_ALGORITHM_VERSION
+    algorithm_version = {
+        AUDALIGN_CORRELATION_PROFILE_VERSION: AUDALIGN_CORRELATION_ALGORITHM_VERSION,
+        AUDALIGN_OVERLAP_V2_PROFILE_VERSION: AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION,
+        AUDALIGN_OVERLAP_PROFILE_VERSION: AUDALIGN_OVERLAP_ALGORITHM_VERSION,
+        AUDALIGN_TWO_STAGE_PROFILE_VERSION: AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+    }[profile_version]
     duration = 14_400_000
     half = duration // 2
     profile = AlignmentVerificationProfile(
@@ -123,7 +122,7 @@ def _fixture_alignment_artifact(
         ),
     )
     def evidence(code: str) -> dict[str, object]:
-        if overlap_profile or historical_overlap:
+        if profile_version != AUDALIGN_CORRELATION_PROFILE_VERSION:
             from roughcut.application.alignments import _overlap_evidence
 
             evidence = _overlap_evidence(
@@ -274,7 +273,7 @@ def _fake_success_runner(root: Path, *, partial: bool):
             run,
             continuation,
             setup,
-            AUDALIGN_OVERLAP_WRITER_PROFILE,
+            AUDALIGN_TWO_STAGE_WRITER_PROFILE,
         )
         assert operation_request_hash == continuation.request_hash
         input_hash = "e" * 64
@@ -285,7 +284,7 @@ def _fake_success_runner(root: Path, *, partial: bool):
             request_hash=continuation.request_hash,
             input_hash=input_hash,
             partial=partial,
-            overlap_profile=True,
+            profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         )
         AlignmentStore(root).publish(alignment_id, artifact)
         project = ProjectStore(root).load()
@@ -639,8 +638,8 @@ def test_windows_required_adopt_publishes_durable_identity_without_alignment_wor
     assert continuation.alignment_id is not None
     assert continuation.request_hash is not None
     assert continuation.writer_profile_name == AUDALIGN_CORRELATION_PROFILE_NAME
-    assert continuation.writer_profile_version == AUDALIGN_OVERLAP_PROFILE_VERSION
-    assert continuation.writer_profile_hash == AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256
+    assert continuation.writer_profile_version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+    assert continuation.writer_profile_hash == AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256
     assert adopted.receipt is not None
     assert adopted.receipt.action == "adopt_roughcut"
     assert adopted.status["multicam_alignment"]["status"] == "failed"
@@ -1052,8 +1051,8 @@ def test_adopt_reads_exact_published_alignment_and_reuses_terminal_operation(
     continuation = adopted.workflow_run.multicam_alignment_continuation
     assert continuation is not None
     assert continuation.writer_profile_name == AUDALIGN_CORRELATION_PROFILE_NAME
-    assert continuation.writer_profile_version == AUDALIGN_OVERLAP_PROFILE_VERSION
-    assert continuation.writer_profile_hash == AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256
+    assert continuation.writer_profile_version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+    assert continuation.writer_profile_hash == AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256
     assert continuation.operation_id is not None
     operation = MediaOperationStore(root, adopted.workflow_run.project_id).read(
         continuation.operation_id
@@ -1085,7 +1084,11 @@ def test_adopt_reads_exact_published_alignment_and_reuses_terminal_operation(
 
 
 @pytest.mark.parametrize(
-    "profile", [AUDALIGN_CORRELATION_WRITER_PROFILE, AUDALIGN_OVERLAP_V2_WRITER_PROFILE],
+    "profile", [
+        AUDALIGN_CORRELATION_WRITER_PROFILE,
+        AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
+        AUDALIGN_OVERLAP_WRITER_PROFILE,
+    ],
 )
 @pytest.mark.parametrize("has_result", [False, True])
 def test_historical_correlation_continuation_preserves_identity(
@@ -1141,7 +1144,7 @@ def test_historical_correlation_continuation_preserves_identity(
         artifact = _fixture_alignment_artifact(
             root, operation_id=operation_id, alignment_id=alignment_id, request_hash=request_hash,
             input_hash=record.input_hash, partial=False,
-            historical_overlap=version == AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+            profile_version=version,
         )
         AlignmentStore(root).publish(alignment_id, artifact)
         result = AlignmentOperationResult(alignment_id, 1, artifact.content_hash)

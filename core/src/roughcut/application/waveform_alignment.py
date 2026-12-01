@@ -272,6 +272,7 @@ def stream_source_envelope(
     ffmpeg_command: str,
     budget: ChildBudget,
     bin_ticks: int = WAVEFORM_COARSE_BIN_TICKS,
+    speech_band: bool = False,
 ) -> WaveformEnvelope:
     """Stream one Source once as a full-speech-band stereo envelope."""
     accumulator = _EnvelopeAccumulator(
@@ -290,6 +291,7 @@ def stream_source_envelope(
         "-map_metadata",
         "-1",
         "-vn",
+        *(["-af", "highpass=f=300,lowpass=f=3400"] if speech_band else []),
         "-ac",
         "2",
         "-ar",
