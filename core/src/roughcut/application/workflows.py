@@ -3098,6 +3098,8 @@ def prepare_content_draft(
         require_active=True,
         schema_version=2,
         allow_derived_canonical=True,
+        infer_continuous_ranges=parent is None,
+        parent_blocks=parent.blocks if parent is not None else (),
     )
     parent_basis = project_schema1_to_schema2(parent) if parent is not None else None
     if parent_basis is not None:

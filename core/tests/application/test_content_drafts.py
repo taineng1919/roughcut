@@ -3138,3 +3138,53 @@ def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
                 "source_in_ticks": 12_000, "source_out_ticks": 240_001,
             },
         )
+
+
+@pytest.mark.parametrize(
+    ("speakers", "gap", "explicit_empty", "expected"),
+    [
+        (("speaker_a", "speaker_a"), 60_000, False, True),
+        (("speaker_a", "speaker_a"), 60_001, False, False),
+        (("speaker_a", "speaker_b"), 40, False, False),
+        ((None, None), 40, False, False),
+        (("speaker_a", "speaker_a"), 40, True, False),
+    ],
+)
+def test_new_draft_defaults_only_verified_short_same_speaker_pauses(
+    tmp_path: Path, speakers, gap, explicit_empty, expected,
+) -> None:
+    root = _fixture(tmp_path)["root"]
+    path = root / "transcripts/src_a/tr_a.json"
+    transcript = json.loads(path.read_text())
+    first, second = transcript["segments"][:2]
+    first["local_speaker_id"], second["local_speaker_id"] = speakers
+    second["start_ticks"] += gap
+    path.write_text(json.dumps(transcript))
+    block = {
+        **_source_block(text="甲素材第一句。\n甲素材第二句。"),
+        "refs": [_ref("src_a", "tr_a"), {**_ref("src_a", "tr_a", 2), "start_ticks": 120_000 + gap}],
+    }
+    if explicit_empty:
+        block["continuous_ranges"] = []
+    basis = {
+        "source_bindings": _bindings("src_a"), "brief_id": "brief_content",
+        "context_hash": _context_hash(root, 1, "src_a"), "expected_revision": 1,
+    }
+    first_draft = create_content_draft(root, parent_draft_id=None, blocks=[block], **basis).content_draft
+    source_block = first_draft.blocks[0]
+    assert isinstance(source_block, SourceExcerptBlock)
+    assert bool(source_block.continuous_ranges) is expected
+    if expected:
+        assert source_block.continuous_ranges[0].to_dict() == {
+            "version": 1, "first_ref": 0, "ref_count": 2, "start_ticks": 0, "end_ticks": 240_000,
+        }
+        assert read_content_draft(root, first_draft.content_draft_id).content_draft == first_draft
+        revision = create_content_draft(
+            root, parent_draft_id=first_draft.content_draft_id, blocks=[block], **basis,
+        ).content_draft
+        assert revision.blocks[0].continuous_ranges == source_block.continuous_ranges
+        cut = create_content_draft(
+            root, parent_draft_id=revision.content_draft_id,
+            blocks=[{**block, "continuous_ranges": []}], **basis,
+        ).content_draft
+        assert cut.blocks[0].continuous_ranges == ()

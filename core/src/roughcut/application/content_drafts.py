@@ -6,6 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypeAlias
 from uuid import uuid4
@@ -20,6 +21,7 @@ from roughcut.domain.content_draft import (
     ContentDraft,
     ContentDraftBlock,
     ContentDraftRef,
+    ContinuousSourceRange,
     NarrationBlock,
     SectionTitleBlock,
     SourceExcerptBlock,
@@ -50,7 +52,7 @@ from roughcut.domain.readable_transcript import (
     trusted_fine_unit_spans,
 )
 from roughcut.domain.time import TICKS_PER_SECOND, RationalRate
-from roughcut.domain.transcript import TimedTranscript
+from roughcut.domain.transcript import TimedTranscript, TranscriptSegment
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -196,6 +198,8 @@ def create_content_draft(
             require_active=True,
             schema_version=2,
             allow_derived_canonical=True,
+            infer_continuous_ranges=parent is None,
+            parent_blocks=parent.blocks if parent is not None else (),
         )
         if parent is not None:
             parsed_blocks = _normalize_editor_child_blocks(
@@ -864,10 +868,15 @@ def _parse_blocks(
     schema_version: int = 2,
     allow_display_text: bool = False,
     allow_derived_canonical: bool = False,
+    infer_continuous_ranges: bool = False,
+    parent_blocks: tuple[ContentDraftBlock, ...] = (),
 ) -> tuple[ContentDraftBlock, ...]:
     if not isinstance(blocks, list) or not blocks:
         raise ProjectError("content draft requires blocks")
     parsed: list[ContentDraftBlock] = []
+    parent_excerpts = {
+        block.block_id: block for block in parent_blocks if isinstance(block, SourceExcerptBlock)
+    }
     for item in blocks:
         if not isinstance(item, dict):
             raise ProjectError("content draft block must be an object")
@@ -898,7 +907,7 @@ def _parse_blocks(
                 if source_block is not None
                 else tuple(ContentDraftRef.from_dict(ref) for ref in item["refs"])
             )
-            _validate_ref_sequence(
+            segments = _validate_ref_sequence(
                 project,
                 project_path,
                 bindings,
@@ -922,9 +931,20 @@ def _parse_blocks(
                 )
             elif source_block.canonical_text != canonical:
                 raise ProjectError("content draft source canonical text does not match refs")
-            if source_block.continuous_ranges:
+            unspecified = schema_version == 2 and "continuous_ranges" not in item
+            previous = parent_excerpts.get(source_block.block_id)
+            if unspecified and previous is not None and previous.refs == refs:
+                source_block = replace(source_block, continuous_ranges=previous.continuous_ranges)
+            infer = infer_continuous_ranges and unspecified
+            if source_block.continuous_ranges or (infer and len(refs) > 1):
                 probe = _find_source(project, refs[0].source_id).probe
                 media_end = probe.video_duration_ticks or probe.duration_ticks
+                if infer:
+                    source_block = replace(
+                        source_block, continuous_ranges=_short_same_speaker_ranges(
+                            project, refs, segments, media_end,
+                        ),
+                    )
                 if any(decision.end_ticks > media_end for decision in source_block.continuous_ranges):
                     raise ProjectError("continuous source range exceeds playable media bounds")
             parsed.append(replace(source_block, canonical_text=canonical))
@@ -1195,7 +1215,7 @@ def _validate_ref_sequence(
     refs: tuple[ContentDraftRef, ...],
     *,
     require_active: bool,
-) -> None:
+) -> tuple[TranscriptSegment, ...]:
     identities = {(ref.source_id, ref.transcript_version_id) for ref in refs}
     if len(identities) != 1:
         raise ProjectError("content draft block refs must use one Transcript")
@@ -1261,6 +1281,50 @@ def _validate_ref_sequence(
         range(ref_positions[0], ref_positions[0] + len(ref_positions))
     ):
         raise ProjectError("content draft block refs must be consecutive and ordered")
+
+    return tuple(segments[ref.segment_id] for ref in refs)
+
+
+def _short_same_speaker_ranges(
+    project: Project,
+    refs: tuple[ContentDraftRef, ...],
+    segments: tuple[TranscriptSegment, ...],
+    media_end: int,
+) -> tuple[ContinuousSourceRange, ...]:
+    # _validate_ref_sequence has already verified one Source/Transcript,
+    # consecutive segment positions, and the retained inner speech boundaries.
+    first = refs[0]
+    people = {
+        mapping.local_speaker_id: mapping.person_id
+        for mapping in project.speaker_maps
+        if (mapping.source_id, mapping.transcript_version_id)
+        == (first.source_id, first.transcript_version_id)
+    }
+    speakers = [
+        ("person", people[speaker])
+        if speaker is not None and speaker in people else ("local", speaker)
+        for speaker in (segment.local_speaker_id for segment in segments)
+    ]
+    ranges = []
+    start = 0
+    for index, (left, right) in enumerate(pairwise(refs), start=1):
+        if (
+            speakers[index - 1][1] is not None
+            and speakers[index - 1] == speakers[index]
+            and 0 <= right.start_ticks - left.end_ticks <= TICKS_PER_SECOND // 2
+            and right.end_ticks <= media_end
+        ):
+            continue
+        if index - start > 1:
+            ranges.append(ContinuousSourceRange(
+                start, index - start, refs[start].start_ticks, left.end_ticks,
+            ))
+        start = index
+    if len(refs) - start > 1:
+        ranges.append(ContinuousSourceRange(
+            start, len(refs) - start, refs[start].start_ticks, refs[-1].end_ticks,
+        ))
+    return tuple(ranges)
 
 
 def _placeholder_clip_id(block_id: str) -> str:
