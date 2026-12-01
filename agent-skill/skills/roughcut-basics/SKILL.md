@@ -6,7 +6,10 @@ description: Confirm roughcut source scope, safely reuse existing results, and o
 # Roughcut basics
 
 Use the versioned local roughcut tools. Do not edit project JSON or invoke
-FFmpeg directly. Keep internal IDs, revisions, stages, hashes, receipts, bases,
+FFmpeg directly (the sole read-only exception is `script-roughcut`'s `prep_scene_media.py`,
+which only reads source media into a fresh exclusive temporary run directory outside Roughcut
+projects and source folders for scene visual perception, never replacing Roughcut proxies or
+exports). Keep internal IDs, revisions, stages, hashes, receipts, bases,
 refs, schemas, action names and artifact names out of normal user guidance.
 
 ## 面向用户的引导
@@ -17,6 +20,7 @@ refs, schemas, action names and artifact names out of normal user guidance.
 1. 新项目先请用户只提供每个机位素材文件夹或明确文件路径，不要求重命名原文件。推荐目录名是
    `A_主收声`、`B_副机位`、`C_副机位`；需要友好名称时只保存显示名，不改名、移动或覆盖媒体，
    尤其不破坏同名 XML、字幕或其他 sidecar。人物或内容不确定时写“待确认”，不要猜测。
+   若用户此前已用 `prepare-roughcut`（素材备注台）完成前置整理并交来 `material_index.json`（未使用时照旧直接提供目录，零额外负担），可直接读取其记录：将 `main_asr_assets`（含 `dialect: true` 显式写入 `asr:cloud`）、`aux_sync_assets`、`explicit_source_pairs`、`many_to_many_sync_groups` 以及各条目的 `content_label / shot_size / user_note`（映射为 Source 的 `display_name / tags / note`）汇总进下面现有的那一次素材确认摘要，**不新增确认门**；同时将 `broll / archive / reject` 自动隔离在 ASR 之外但保留完整 `user_note` 供下游 `script-roughcut` 画面提示卡与 NLE 精剪参考。前置整理阶段仅在未导入任何现有工程且经用户明确二选一确认时才允许可逆重命名原视频；一旦进入 Roughcut 项目导入起，严格禁止再重命名、移动或覆盖硬盘原素材。
 2. 取得路径后，Agent 只读枚举和 probe，形成候选素材清单，回读文件清单与数量、顺序、总时长、是否有音轨、
    `内容主线/主收声机位：A / B / C / 待确认`、`主收声全程稳定：是 / 否 / 不确定`、
    ASR/代理/对轨磁盘估算、Project 所在卷可用空间和预计运行时间。用户可见的候选可写作
@@ -234,6 +238,7 @@ scope reapproval 语义；scope 修正仍须先说明错误范围及影响、取
    不要求 `project.sources` 全局顺序与本轮确认清单完全相同；只核对本轮媒体的 membership 与 exact match。
    历史/额外 Source 不得自动进入当前 ASR/content scope、`source_authorizations` 或机位授权；当前 scope 顺序只来自本轮确认。
    在 4 主 + 4 副的新 Project 示例中，readback 必须确认 `Project Sources = 8` 后才允许 `workflow_start`。
+   导入完成后在汇报摘要中明确提醒用户：**素材已导入 Roughcut 工程，后续进入粗剪阶段请勿再手动重命名或移动硬盘中的原素材文件，以免导致工程、对轨或 NLE 导出断链。**
    如果本轮确认媒体缺失或 exact match 失败，停止并报告前序导入/回读不一致，不能继续 workflow。素材导入和元数据确认完成后，
    为本次工作生成并保留一个安全的 run ID，调用 `workflow_start`；已有 active run 则只调用 `workflow_status`，
    不得静默新建第二个 run。用户确认完整有序素材范围和逐素材转录/说话人处理选择后，从 `workflow_status` 回传

@@ -11,8 +11,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CANONICAL_SKILL_NAMES = (
     "roughcut",
+    "prepare-roughcut",
     "roughcut-basics",
     "create-roughcut",
+    "script-roughcut",
     "revise-roughcut",
     "render-roughcut",
     "handoff-roughcut",
@@ -26,7 +28,7 @@ SKILL_CONTRACTS = {
     name: path.parent / "references" / "tool-contract.md"
     for name, path in CANONICAL_SKILLS.items()
 }
-SKILL_RESOURCE_DIRECTORIES = ("scripts",)
+SKILL_RESOURCE_DIRECTORIES = ("scripts", "assets", "references")
 EXCLUDED_RESOURCE_NAMES = {"__pycache__"}
 EXCLUDED_RESOURCE_SUFFIXES = {".pyc", ".pyo"}
 SKILL_SOURCE_DIRECTORIES = (ROOT / "agent-skill", ROOT / "host-integrations")
@@ -63,9 +65,9 @@ def validate_canonical_sources() -> dict[str, str]:
 
 
 def validate_contract_references() -> None:
-    contract = CANONICAL_CONTRACT.read_text(encoding="utf-8")
+    contract = CANONICAL_CONTRACT.read_bytes()
     for name, skill_contract in SKILL_CONTRACTS.items():
-        if skill_contract.read_text(encoding="utf-8") != contract:
+        if skill_contract.read_bytes() != contract:
             fail(f"{name} tool contract has drifted from docs/agent-tool-contract.md")
 
 
@@ -124,9 +126,9 @@ def main() -> None:
             if args.check:
                 if not destination.is_file() or destination.read_text(encoding="utf-8") != content:
                     fail(f"generated {name} workflow has drifted from the canonical source")
-                if contract_destination.read_text(encoding="utf-8") != SKILL_CONTRACTS[
+                if not contract_destination.is_file() or contract_destination.read_bytes() != SKILL_CONTRACTS[
                     name
-                ].read_text(encoding="utf-8"):
+                ].read_bytes():
                     fail(f"generated {name} contract has drifted from the canonical source")
                 expected_resources = {
                     relative for _, relative in skill_resource_sources(name)
