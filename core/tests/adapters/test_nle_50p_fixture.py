@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import replace
@@ -28,12 +29,14 @@ def _synthetic_timeline(tmp_path: Path, *, export_locators: Path | None = None):
     rate = RationalRate(50, 1)
     timeline = build_partial_connected_child_timeline(tmp_path)
     main, aux = timeline.main_track.clips[0], timeline.auxiliary_tracks[0].clips[0]
+    ffprobe = shutil.which("ffprobe")
+    assert ffprobe is not None
     clips = []
     for index, original in enumerate((main, aux)):
         name = ("main.mov", "auxiliary.mov")[index]
         path = tmp_path / name
         make_50p_movie(path, auxiliary=index == 1)
-        probe = probe_media(path)
+        probe = probe_media(path, ffprobe_command=ffprobe)
         assert probe.duration_ticks == 607_200
         assert probe.video_duration_ticks == 600_000
         assert probe.audio_channels == 2

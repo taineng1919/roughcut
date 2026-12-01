@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import struct
 import xml.etree.ElementTree as ET
 from dataclasses import replace
@@ -2076,6 +2077,9 @@ def test_approved_50p_exports_probe_historical_media_record_and_retain_stereo(
     from roughcut.adapters.ffprobe import probe_media
     from roughcut.adapters.source_timecode import inspect_source_timecode
 
+    ffprobe = shutil.which("ffprobe")
+    assert ffprobe is not None
+    monkeypatch.setenv("ROUGHCUT_FFPROBE_COMMAND", ffprobe)
     monkeypatch.setattr(nle_handoff, "inspect_source_timecode", inspect_source_timecode)
 
     source = tmp_path / "synthetic-original.mov"
