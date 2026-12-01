@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -304,18 +305,59 @@ AUDALIGN_OVERLAP_WRITER_PROFILE: dict[str, object] = {
 }
 AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256 = canonical_sha256_v1(AUDALIGN_OVERLAP_WRITER_PROFILE)
 
-AUDALIGN_TWO_STAGE_PROFILE_VERSION = 4
-AUDALIGN_TWO_STAGE_ALGORITHM_VERSION = "1.3.1+roughcut.4"
+AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION = 4
+AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION = "1.3.1+roughcut.4"
 AUDALIGN_FALLBACK_BIN_TICKS = 2_400
 AUDALIGN_FALLBACK_MIN_PROBE_TICKS = 120_000
 AUDALIGN_FALLBACK_MAX_PROBE_TICKS = 1_800_000
 AUDALIGN_FALLBACK_PADDING_TICKS = 30_000
-AUDALIGN_TWO_STAGE_WRITER_PROFILE: dict[str, object] = {
+AUDALIGN_FALLBACK_MAX_SPREAD_TICKS = ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
+AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS = ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS // 2
+AUDALIGN_FALLBACK_DRIFT_PPM_DENOMINATOR = 20_000  # 50 ppm (1 / 20,000)
+
+
+def fallback_spread_tolerance_ticks(window_span_ticks: int) -> int:
+    """Return the integer spread budget for three-window v5 fallback verification.
+
+    Combines the 20 ms (2,400 ticks) acoustic/measurement floor with a 50 ppm
+    consumer-crystal drift allowance, capped at the 100 ms (12,000 ticks)
+    fixed-offset envelope shared with Correlation v1.
+    """
+    return min(
+        AUDALIGN_FALLBACK_MAX_SPREAD_TICKS,
+        AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
+        + max(0, window_span_ticks) // AUDALIGN_FALLBACK_DRIFT_PPM_DENOMINATOR,
+    )
+
+
+def fallback_windows_consistent(
+    window_starts: Sequence[int],
+    offsets: Sequence[int],
+) -> bool:
+    """Return whether three ordered fallback windows are mutually consistent.
+
+    Enforces both the 50 ms median residual cap and the span-proportional
+    drift budget on every window pair (adjacent and outer) so a local splice
+    jump between nearby windows cannot hide behind a long whole-roll span.
+    """
+    if len(window_starts) != 3 or len(offsets) != 3:
+        return False
+    median = sorted(offsets)[1]
+    if max(abs(value - median) for value in offsets) > AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS:
+        return False
+    return all(
+        abs(offsets[right] - offsets[left])
+        <= fallback_spread_tolerance_ticks(window_starts[right] - window_starts[left])
+        for left, right in ((0, 1), (1, 2), (0, 2))
+    )
+
+
+AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE: dict[str, object] = {
     **AUDALIGN_CORRELATION_WRITER_PROFILE,
-    "version": AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    "version": AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
     "algorithm": {
         "name": AUDALIGN_CORRELATION_ALGORITHM_NAME,
-        "version": AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+        "version": AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION,
         "upstream": AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         "evidence_family": "roughcut_audalign_correlation_v1_or_overlap_v4",
     },
@@ -333,6 +375,46 @@ AUDALIGN_TWO_STAGE_WRITER_PROFILE: dict[str, object] = {
         "maximum_probe_ticks": AUDALIGN_FALLBACK_MAX_PROBE_TICKS,
         "main_padding_ticks": AUDALIGN_FALLBACK_PADDING_TICKS,
         "maximum_local_error_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+    },
+}
+AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256 = canonical_sha256_v1(
+    AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE
+)
+
+AUDALIGN_TWO_STAGE_PROFILE_VERSION = 5
+AUDALIGN_TWO_STAGE_ALGORITHM_VERSION = "1.3.1+roughcut.5"
+AUDALIGN_TWO_STAGE_WRITER_PROFILE: dict[str, object] = {
+    **AUDALIGN_CORRELATION_WRITER_PROFILE,
+    "version": AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    "algorithm": {
+        "name": AUDALIGN_CORRELATION_ALGORITHM_NAME,
+        "version": AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+        "upstream": AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+        "evidence_family": "roughcut_audalign_correlation_v1_or_overlap_v5",
+    },
+    "primary": AUDALIGN_CORRELATION_WRITER_PROFILE,
+    "fallback": {
+        "trigger": "primary_unverified_or_exceeds_primary_resource_budget",
+        "decode": "300_3400_hz_contiguous_block_rms",
+        "bin_ticks": AUDALIGN_FALLBACK_BIN_TICKS,
+        "localization": "overlap_normalized_fft_correlation",
+        "minimum_overlap_ticks": 420_000,
+        "minimum_score": "0.50",
+        "minimum_separation": "0.06",
+        "weak_peak_minimum_score": "0.30",
+        "weak_peak_minimum_separation": "0.10",
+        "probe": "three_active_disjoint_thirds_prefer_10_to_15_seconds",
+        "minimum_probe_ticks": AUDALIGN_FALLBACK_MIN_PROBE_TICKS,
+        "maximum_probe_ticks": AUDALIGN_FALLBACK_MAX_PROBE_TICKS,
+        "main_padding_ticks": AUDALIGN_FALLBACK_PADDING_TICKS,
+        "representative": "median_of_three_verified_windows",
+        "offset_change": "last_minus_first_verified_window",
+        "distinct_peak_distance_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+        "spread_floor_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+        "drift_allowance_ppm": 50,
+        "pairwise_window_drift_guard": "all_three_pairs_within_floor_plus_50ppm_capped_12000",
+        "max_cluster_spread_ticks": AUDALIGN_FALLBACK_MAX_SPREAD_TICKS,
+        "maximum_local_error_ticks": AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS,
     },
 }
 AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256 = canonical_sha256_v1(AUDALIGN_TWO_STAGE_WRITER_PROFILE)
@@ -549,6 +631,7 @@ class AlignmentVerificationProfile:
                 AUDALIGN_CORRELATION_PROFILE_VERSION,
                 AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
                 AUDALIGN_OVERLAP_PROFILE_VERSION,
+                AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
                 AUDALIGN_TWO_STAGE_PROFILE_VERSION,
             }
         )
@@ -634,6 +717,7 @@ class AlignmentAlgorithm:
                     (AUDALIGN_CORRELATION_ALGORITHM_VERSION, AUDALIGN_CORRELATION_PROFILE_VERSION),
                     (AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION, AUDALIGN_OVERLAP_V2_PROFILE_VERSION),
                     (AUDALIGN_OVERLAP_ALGORITHM_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION),
+                    (AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION),
                     (AUDALIGN_TWO_STAGE_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_PROFILE_VERSION),
                 }
                 and self.upstream_commit == AUDALIGN_CORRELATION_UPSTREAM_COMMIT
@@ -1457,7 +1541,10 @@ def _validate_audalign_correlation_probe_record(
     aux_end = _integer(data["auxiliary_end_ticks"], field="probe.auxiliary_end_ticks", minimum=0)
     probe_duration = AUDALIGN_OVERLAP_PROBE_TICKS if overlap_profile else AUDALIGN_CORRELATION_PROBE_TICKS
     length = aux_end - aux_start
-    if profile_version == AUDALIGN_TWO_STAGE_PROFILE_VERSION:
+    if profile_version in {
+        AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+        AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    }:
         valid_length = (
             AUDALIGN_FALLBACK_MIN_PROBE_TICKS <= length <= AUDALIGN_FALLBACK_MAX_PROBE_TICKS
             and length % AUDALIGN_FALLBACK_BIN_TICKS == 0
@@ -1519,8 +1606,11 @@ def _validate_audalign_correlation_evidence(
     if not isinstance(probe_records_raw, list):
         raise _error("alignment_integrity_error", "rejected invalid correlation probe records")
     overlap_profile = profile.version != AUDALIGN_CORRELATION_PROFILE_VERSION
-    legacy_drift_limit = overlap_profile and profile.version != AUDALIGN_TWO_STAGE_PROFILE_VERSION
-    tolerance = AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS if overlap_profile else ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
+    two_stage_v5 = profile.version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+    legacy_drift_limit = profile.version in {
+        AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+        AUDALIGN_OVERLAP_PROFILE_VERSION,
+    }
     probe_records = [
         _validate_audalign_correlation_probe_record(item, profile_version=profile.version)
         for item in probe_records_raw
@@ -1547,6 +1637,19 @@ def _validate_audalign_correlation_evidence(
     # at most 3 probes
     if len(probe_records) > 3:
         raise _error("alignment_integrity_error", "rejected too many correlation probe records")
+    window_span = starts[-1] - starts[0] if len(starts) >= 2 else 0
+    if two_stage_v5:
+        tolerance = fallback_spread_tolerance_ticks(window_span)
+        residual_limit = AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS
+        conflict_tolerance = ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
+    elif overlap_profile:
+        tolerance = AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
+        residual_limit = AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
+        conflict_tolerance = AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
+    else:
+        tolerance = ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
+        residual_limit = ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
+        conflict_tolerance = ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
     # no matching_fingerprint_counts masquerade
     if "matching_fingerprint_counts" in evidence or "raw_candidate_count" in evidence:
         raise _error("alignment_integrity_error", "rejected correlation evidence masquerading as fingerprint")
@@ -1606,12 +1709,19 @@ def _validate_audalign_correlation_evidence(
         change = evidence["offset_change_ticks"]
         has_mapping = code in {"fixed_offset_verified", "fixed_offset_conflict"}
         if has_mapping:
-            if len(derived_b_values) != 3 or rep != derived_b_values[0] or rep is None:
+            expected_rep = (
+                sorted(derived_b_values)[1]
+                if two_stage_v5 and len(derived_b_values) == 3
+                else (derived_b_values[0] if derived_b_values else None)
+            )
+            if len(derived_b_values) != 3 or rep != expected_rep or rep is None:
                 raise _error("alignment_integrity_error", "overlap verification requires all three windows")
             required_residual = max(abs(value - rep) for value in derived_b_values)
-            if residual != required_residual or required_residual > tolerance:
+            if residual != required_residual or required_residual > residual_limit:
                 raise _error("alignment_integrity_error", "rejected overlap maximum residual")
-            if change != derived_b_values[-1] - rep or (
+            if two_stage_v5 and not fallback_windows_consistent(starts, derived_b_values):
+                raise _error("alignment_integrity_error", "rejected overlap local offset jump")
+            if change != derived_b_values[-1] - derived_b_values[0] or (
                 legacy_drift_limit and correlation_offset_drifts(derived_b_values)
             ):
                 raise _error("alignment_integrity_error", "rejected overlap offset drift")
@@ -1639,9 +1749,10 @@ def _validate_audalign_correlation_evidence(
         cluster_bs = [indexed_b_values[index][1] for index in winning]
         if len(cluster_bs) != support or max(cluster_bs) - min(cluster_bs) != spread:
             raise _error("alignment_integrity_error", "rejected incorrect correlation cluster spread")
-        # earliest fixed-order representative: the first probe in 20->50->80 that belongs to cluster
-        earliest_b = indexed_b_values[winning[0]][1]
-        if earliest_b != rep:
+        expected_cluster_rep = (
+            sorted(cluster_bs)[1] if two_stage_v5 else indexed_b_values[winning[0]][1]
+        )
+        if expected_cluster_rep != rep:
             raise _error("alignment_integrity_error", "rejected non-earliest correlation representative")
     elif code == "fixed_offset_conflict":
         if classification != "conflict":
@@ -1650,7 +1761,7 @@ def _validate_audalign_correlation_evidence(
             raise _error("alignment_integrity_error", "rejected correlation conflict without two supports")
         if (
             len(conflicts) < 2
-            or max(conflicts) - min(conflicts) <= tolerance
+            or max(conflicts) - min(conflicts) <= conflict_tolerance
         ):
             raise _error("alignment_integrity_error", "rejected correlation conflict without divergent B")
         if spread is None or len(qualifying_clusters) != 1:
@@ -1659,7 +1770,8 @@ def _validate_audalign_correlation_evidence(
         cluster_bs = [indexed_b_values[index][1] for index in winning]
         if len(cluster_bs) != support or max(cluster_bs) - min(cluster_bs) != spread:
             raise _error("alignment_integrity_error", "rejected incorrect correlation conflict cluster spread")
-        if rep is None or rep not in conflicts or rep != cluster_bs[0]:
+        expected_conflict_rep = sorted(cluster_bs)[1] if two_stage_v5 else cluster_bs[0]
+        if rep is None or rep not in conflicts or rep != expected_conflict_rep:
             raise _error("alignment_integrity_error", "rejected correlation conflict without representative in conflicts")
     else:
         # uncertain codes
@@ -1681,8 +1793,14 @@ def _validate_audalign_correlation_evidence(
                 len(qualifying_clusters) == 1
                 and (not overlap_profile or (
                     len(derived_b_values) == 3
-                    and max(derived_b_values) - min(derived_b_values) <= tolerance
-                    and (not legacy_drift_limit or not correlation_offset_drifts(derived_b_values))
+                    and (
+                        fallback_windows_consistent(starts, derived_b_values)
+                        if two_stage_v5
+                        else (
+                            max(derived_b_values) - min(derived_b_values) <= tolerance
+                            and (not legacy_drift_limit or not correlation_offset_drifts(derived_b_values))
+                        )
+                    )
                 ))
             )
         ):
@@ -2996,7 +3114,10 @@ class MulticamAlignmentArtifact:
                 interval.evidence["verification_profile"]
             ).to_dict()
             primary_evidence = (
-                self.algorithm.verification_profile.version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+                self.algorithm.verification_profile.version in {
+                    AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+                    AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+                }
                 and evidence_profile["name"] == AUDALIGN_CORRELATION_PROFILE_NAME
                 and evidence_profile["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
                 and (
@@ -3480,6 +3601,7 @@ def _validate_alignment_request(value: object) -> dict[str, Any]:
         or data["writer_profile"] == AUDALIGN_CORRELATION_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_OVERLAP_V2_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_OVERLAP_WRITER_PROFILE
+        or data["writer_profile"] == AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_TWO_STAGE_WRITER_PROFILE
     ):
         raise _error(

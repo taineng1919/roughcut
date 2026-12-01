@@ -50,10 +50,11 @@ def localize(main, auxiliary, minimum_bins: int) -> tuple[int | None, str]:
     scores *= np.minimum(1, np.sqrt(count / 500))
     best = int(scores.argmax())
     lag, peak = int(lags[best]), float(scores[best])
-    if peak < 0.50:
-        return None, "no_candidate"
     other = scores[np.abs(lags - lag) >= 20]
-    if other.size and peak - float(other.max()) < 0.06:
+    margin = peak - float(other.max()) if other.size else peak
+    if peak < 0.30 or (peak < 0.50 and margin < 0.10):
+        return None, "no_candidate"
+    if margin < 0.06:
         return None, "insufficient_probes"
     return lag, "localized"
 

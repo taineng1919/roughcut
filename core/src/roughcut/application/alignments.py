@@ -118,10 +118,14 @@ from roughcut.domain.alignment import (
     AUDALIGN_FALLBACK_MAX_PROBE_TICKS,
     AUDALIGN_FALLBACK_PADDING_TICKS,
     AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+    AUDALIGN_OVERLAP_PROFILE_VERSION,
+    AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
     AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
     AUDALIGN_OVERLAP_WRITER_PROFILE,
     AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
     AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE,
     AUDALIGN_TWO_STAGE_WRITER_PROFILE,
     AUDALIGN_VERSION,
     BBC_ALGORITHM_NAME,
@@ -144,6 +148,7 @@ from roughcut.domain.alignment import (
     AlignmentSummary,
     MulticamAlignmentArtifact,
     alignment_request_projection,
+    fallback_windows_consistent,
     hash_alignment_request,
     parse_alignment_request_groups,
     seconds_to_ticks,
@@ -349,9 +354,12 @@ def run_align_multicam(
     overlap_v3_hash = hash_alignment_request(
         projection(writer_profile=AUDALIGN_OVERLAP_WRITER_PROFILE)
     )
+    two_stage_v4_hash = hash_alignment_request(
+        projection(writer_profile=AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE)
+    )
     acceptable_request_hashes = frozenset({
         request_hash, correlation_v1_hash, overlap_v2_hash, overlap_v3_hash,
-        bbc_request_hash, waveform_request_hash, legacy_request_hash,
+        two_stage_v4_hash, bbc_request_hash, waveform_request_hash, legacy_request_hash,
     })
     existing = store.read(operation_id, allow_writer_temp=True)
     if existing is not None:
@@ -879,7 +887,11 @@ def _waveform_partition_camera_timeline(
         pair_tolerance = (
             AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
             if family == "correlation" and isinstance(profile, dict)
-            and profile.get("version") != AUDALIGN_CORRELATION_PROFILE_VERSION
+            and profile.get("version") in {
+                AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+                AUDALIGN_OVERLAP_PROFILE_VERSION,
+                AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+            }
             else ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
         )
         agreeing = (
@@ -1879,7 +1891,14 @@ def _overlap_evidence(
     offsets: list[int] | None = None,
     profile_version: int = AUDALIGN_TWO_STAGE_PROFILE_VERSION,
 ) -> dict[str, object]:
-    representative = offsets[0] if offsets else None
+    if offsets:
+        representative = (
+            sorted(offsets)[1]
+            if profile_version == AUDALIGN_TWO_STAGE_PROFILE_VERSION and len(offsets) == 3
+            else offsets[0]
+        )
+    else:
+        representative = None
     evidence = _build_correlation_evidence(
         code=code, probe_records=records or [],
         support=(0, 1, 2) if offsets else (),
@@ -1894,7 +1913,7 @@ def _overlap_evidence(
         if offsets and representative is not None else None
     )
     evidence["offset_change_ticks"] = (
-        offsets[-1] - representative if offsets and representative is not None else None
+        offsets[-1] - offsets[0] if offsets and representative is not None else None
     )
     return evidence
 
@@ -1991,11 +2010,12 @@ def _verify_correlation_overlap(
         return None, _overlap_evidence(failure, records=records)
     if len(offsets) < 2:
         return None, _overlap_evidence("no_candidate", records=records)
-    if (
-        len(offsets) < 3 or max(offsets) - min(offsets) > AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
-    ):
+    if not fallback_windows_consistent(windows, offsets):
         return None, _overlap_evidence("probe_inconsistent", records=records)
-    return offsets[0], _overlap_evidence("fixed_offset_verified", records=records, offsets=offsets)
+    return (
+        sorted(offsets)[1],
+        _overlap_evidence("fixed_offset_verified", records=records, offsets=offsets),
+    )
 
 
 def _process_correlation_camera(
@@ -4388,7 +4408,10 @@ def _alignment_input_projection(
             "profile": profile,
         }
         if profile in (
-            BBC_WRITER_PROFILE, AUDALIGN_CORRELATION_WRITER_PROFILE, AUDALIGN_TWO_STAGE_WRITER_PROFILE,
+            BBC_WRITER_PROFILE,
+            AUDALIGN_CORRELATION_WRITER_PROFILE,
+            AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE,
+            AUDALIGN_TWO_STAGE_WRITER_PROFILE,
         ):
             selection = binding.alignment_python
             projection["alignment_python"] = (
