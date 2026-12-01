@@ -1268,25 +1268,56 @@ def materialize_draft_editor_placement(
     if not placement.block_ids or len(set(placement.block_ids)) != len(placement.block_ids):
         raise ProjectError("draft editor placement occurrence identity is invalid")
 
+    expected_ref_counts: dict[str, int] = {}
+    for block in candidate.blocks:
+        if not isinstance(block, SourceExcerptBlock) or block.block_id not in placement.block_ids:
+            continue
+        if block.block_id in expected_ref_counts:
+            raise ProjectError("draft editor placement occurrence is not unique")
+        expected_ref_counts[block.block_id] = len(block.refs)
+
     positions: dict[str, tuple[int, str, int, int]] = {}
+    seen_ref_counts: dict[str, int] = {}
     for paragraph_index, paragraph in enumerate(paragraphs):
         if paragraph["kind"] != "source_excerpt":
             continue
+        previous_block_id: str | None = None
         for run in cast(list[dict[str, object]], paragraph["source_runs"]):
             block_id = cast(str, run["block_id"])
+            start_offset = cast(int, run["start_offset"])
+            end_offset = cast(int, run["end_offset"])
             if block_id not in placement.block_ids:
+                previous_block_id = block_id
                 continue
             if block_id in positions:
-                raise ProjectError("draft editor placement occurrence is not unique")
-            positions[block_id] = (
-                paragraph_index,
-                cast(str, paragraph["paragraph_id"]),
-                cast(int, run["start_offset"]),
-                cast(int, run["end_offset"]),
-            )
+                prev_index, prev_paragraph_id, prev_start, prev_end = positions[block_id]
+                if (
+                    previous_block_id != block_id
+                    or prev_index != paragraph_index
+                    or start_offset != prev_end
+                ):
+                    raise ProjectError("draft editor placement occurrence is not unique")
+                positions[block_id] = (
+                    prev_index,
+                    prev_paragraph_id,
+                    prev_start,
+                    end_offset,
+                )
+                seen_ref_counts[block_id] += 1
+            else:
+                positions[block_id] = (
+                    paragraph_index,
+                    cast(str, paragraph["paragraph_id"]),
+                    start_offset,
+                    end_offset,
+                )
+                seen_ref_counts[block_id] = 1
+            previous_block_id = block_id
 
     if tuple(positions) != placement.block_ids:
         raise ProjectError("draft editor placement range is not document-ordered")
+    if seen_ref_counts != expected_ref_counts:
+        raise ProjectError("draft editor placement occurrence is not unique")
 
     first_index, first_paragraph_id, first_start, _ = positions[placement.block_ids[0]]
     last_index, last_paragraph_id, _, last_end = positions[placement.block_ids[-1]]

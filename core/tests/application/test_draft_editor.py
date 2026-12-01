@@ -3001,6 +3001,27 @@ def test_compound_selection_spans_twelve_refs_and_two_sources_for_delete_and_mov
         paragraph_id=str(tail["paragraph_id"]),
         offset=len(str(tail["text"])),
     )
+    prepared_move = prepare_draft_candidate_with_placement(
+        snapshot,
+        operation="move",
+        selection=backward,
+        caret=caret,
+        accept_degraded=False,
+        child_id="draft_compound_move_placement",
+    )
+    assert prepared_move.placement is not None
+    materialized = materialize_draft_editor_placement(
+        snapshot,
+        prepared_move.child,
+        prepared_move.placement,
+    )
+    assert materialized.display_range is not None
+    assert (
+        materialized.display_range[0]["paragraph_id"]
+        == materialized.display_range[1]["paragraph_id"]
+    )
+    assert materialized.display_range[1]["character_offset"] - materialized.display_range[0]["character_offset"] == len(str(compound[0]["text"]))
+
     moved = edit_draft_candidate(
         snapshot,
         operation="move",
