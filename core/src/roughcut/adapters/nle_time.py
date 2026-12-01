@@ -402,12 +402,30 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             raw_offset_ticks = (
                 parent_timing.start_ticks + item_start - parent_timing.timeline_in_ticks
             )
-            offset_ticks = frame_boundary_ticks(raw_offset_ticks, timeline.frame_rate)
+            parent_origin_ticks = parent.source_timecode_origin_ticks
+            absolute_offset_ticks = frame_boundary_ticks(
+                parent_origin_ticks + raw_offset_ticks,
+                timeline.frame_rate,
+            )
+            if absolute_offset_ticks < parent_origin_ticks + parent_timing.start_ticks:
+                absolute_offset_ticks += timeline.frame_rate.ticks_per_frame
             ticks_to_exact_frame(
-                offset_ticks,
+                absolute_offset_ticks,
                 timeline.frame_rate,
                 field="connected child offset",
             )
+            offset_ticks = absolute_offset_ticks - parent_origin_ticks
+            if (
+                offset_ticks < parent_timing.start_ticks
+                or offset_ticks >= parent_timing.start_ticks + parent_timing.duration_ticks
+            ):
+                raise _clip_error(
+                    item,
+                    "connected child offset",
+                    absolute_offset_ticks,
+                    f"[{parent_origin_ticks + parent_timing.start_ticks}, "
+                    f"{parent_origin_ticks + parent_timing.start_ticks + parent_timing.duration_ticks})",
+                )
 
             canonical_main_at_child = (
                 parent.source_in_ticks + item.timeline_in_ticks - parent.timeline_in_ticks

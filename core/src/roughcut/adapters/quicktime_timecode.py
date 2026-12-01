@@ -181,6 +181,30 @@ def _inspect_quicktime(
         raise _invalid("movie has no verified audio/video tracks")
     if expected_media_types is not None and media_types != set(expected_media_types):
         raise _invalid("container audio/video tracks differ from verified source media types")
+    if tracks:
+        if len(tracks) != 1:
+            raise _invalid("multiple timecode tracks")
+        timecode_track, media = tracks[0]
+        _validate_edits(reader, timecode_track)
+        table = _local_sample_table(reader, media)
+        if source_rate is None:
+            raise _invalid("standard timecode requires a verified nominal source frame rate")
+        tmcd_origin = _sample_origin(reader, table, top, source_rate)
+        if rtmd_tracks:
+            if len(rtmd_tracks) != 1 or "video" not in media_types:
+                raise _invalid("ambiguous Sony RTMD track or missing video")
+            rtmd_track, rtmd_media = rtmd_tracks[0]
+            _validate_edits(reader, rtmd_track)
+            rtmd_origin = _rtmd_origin(
+                reader, _local_sample_table(reader, rtmd_media), top, source_rate
+            )
+            if rtmd_origin != tmcd_origin:
+                raise _invalid("conflicting tmcd and Sony RTMD origins")
+        return SourceTimecodeResolution(
+            "known_origin",
+            tmcd_origin,
+            "standard QuickTime tmcd sample",
+        )
     if rtmd_tracks:
         if len(rtmd_tracks) != 1 or "video" not in media_types:
             raise _invalid("ambiguous Sony RTMD track or missing video")
@@ -191,21 +215,8 @@ def _inspect_quicktime(
             _rtmd_origin(reader, _local_sample_table(reader, media), top, source_rate),
             "Sony RTMD first timed-metadata sample",
         )
-    if not tracks:
-        return SourceTimecodeResolution(
-            "confirmed_absent", 0, "QuickTime/ISO BMFF has no standard timecode track"
-        )
-    if len(tracks) != 1:
-        raise _invalid("multiple timecode tracks")
-    timecode_track, media = tracks[0]
-    _validate_edits(reader, timecode_track)
-    table = _local_sample_table(reader, media)
-    if source_rate is None:
-        raise _invalid("standard timecode requires a verified nominal source frame rate")
     return SourceTimecodeResolution(
-        "known_origin",
-        _sample_origin(reader, table, top, source_rate),
-        "standard QuickTime tmcd sample",
+        "confirmed_absent", 0, "QuickTime/ISO BMFF has no standard timecode track"
     )
 
 
@@ -441,5 +452,5 @@ def _rtmd_origin(
         header[:2] != b"\x00\x1c" or drop or hours >= 24 or minutes >= 60
         or seconds >= 60 or frame >= rate.numerator
     ):
-        raise _invalid("unsupported Sony RTMD header or non-drop-frame timecode")
+        raise _invalid("unsupported Sony RTMD header or drop-frame timecode")
     return ((hours * 60 + minutes) * 60 + seconds) * TICKS_PER_SECOND + frame * rate.ticks_per_frame

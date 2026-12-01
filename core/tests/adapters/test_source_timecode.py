@@ -392,3 +392,77 @@ def test_sony_rtmd_unsupported_timecode_never_defaults_to_zero(tmp_path, timecod
     result = inspect_source_timecode(path, RationalRate(50, 1), prefer_rtmd=True)
     assert result.status == "unsupported"
     assert result.origin_ticks is None
+    assert "drop-frame timecode" in result.reason
+    assert "non-drop-frame" not in result.reason
+
+
+def test_prefer_rtmd_validates_tmcd_first_and_rejects_conflicting_or_corrupt_tmcd(tmp_path: Path) -> None:
+    def rtmd_and_tmcd_movie(
+        *,
+        rtmd_tc: tuple[int, int, int, int, int],
+        tmcd_counter: int,
+        extra_tmcd: bool = False,
+    ) -> bytes:
+        ftyp = atom(b"ftyp", b"isom" + bytes(4) + b"isom")
+        packet = b"\x00\x1c" + bytes(11) + bytes(rtmd_tc) + bytes(10)
+        tmcd_sample = struct.pack(">I", tmcd_counter)
+        mdat_payload = packet + tmcd_sample
+        rtmd_offset = len(ftyp) + 8
+        tmcd_offset = rtmd_offset + len(packet)
+        rtmd_stsd = atom(b"stsd", struct.pack(">II", 0, 1) + atom(b"rtmd", bytes(6) + b"\x00\x01"))
+        rtmd_table = (
+            atom(b"stsc", struct.pack(">IIIII", 0, 1, 1, 1, 1))
+            + atom(b"stsz", struct.pack(">IIII", 0, 0, 1, len(packet)))
+            + atom(b"stco", struct.pack(">III", 0, 1, rtmd_offset))
+        )
+        rtmd_track = atom(
+            b"trak",
+            atom(
+                b"mdia",
+                atom(b"hdlr", bytes(8) + b"meta")
+                + atom(b"minf", local_dinf() + atom(b"stbl", rtmd_stsd + rtmd_table)),
+            ),
+        )
+        tmcd_entry = atom(
+            b"tmcd",
+            bytes(6) + struct.pack(">HIIIIB", 1, 0, 2, 50_000, 1000, 50) + bytes(3),
+        )
+        tmcd_stsd = atom(b"stsd", struct.pack(">II", 0, 1) + tmcd_entry)
+        tmcd_table = (
+            atom(b"stts", struct.pack(">IIII", 0, 1, 1, 5_000_000))
+            + atom(b"stsc", struct.pack(">IIIII", 0, 1, 1, 1, 1))
+            + atom(b"stsz", struct.pack(">III", 0, 4, 1))
+            + atom(b"stco", struct.pack(">III", 0, 1, tmcd_offset))
+        )
+        tmcd_track = atom(
+            b"trak",
+            atom(
+                b"mdia",
+                atom(b"hdlr", bytes(8) + b"tmcd")
+                + atom(b"minf", local_dinf() + atom(b"stbl", tmcd_stsd + tmcd_table)),
+            ),
+        )
+        tracks = media_track() + rtmd_track + tmcd_track + (tmcd_track if extra_tmcd else b"")
+        return ftyp + atom(b"mdat", mdat_payload) + atom(b"moov", tracks)
+
+    rate = RationalRate(50, 1)
+    matching = tmp_path / "matching.mp4"
+    matching.write_bytes(rtmd_and_tmcd_movie(rtmd_tc=(0, 0, 1, 0, 10), tmcd_counter=60))
+    ok = inspect_source_timecode(matching, rate, prefer_rtmd=True)
+    assert ok.status == "known_origin"
+    assert ok.origin_ticks == 60 * 2_400
+    assert ok.reason == "standard QuickTime tmcd sample"
+
+    conflicting = tmp_path / "conflicting.mp4"
+    conflicting.write_bytes(rtmd_and_tmcd_movie(rtmd_tc=(0, 0, 1, 0, 10), tmcd_counter=61))
+    conflict = inspect_source_timecode(conflicting, rate, prefer_rtmd=True)
+    assert conflict.status == "unsupported"
+    assert "conflicting tmcd and Sony RTMD origins" in conflict.reason
+
+    multi_tmcd = tmp_path / "multi-tmcd.mp4"
+    multi_tmcd.write_bytes(
+        rtmd_and_tmcd_movie(rtmd_tc=(0, 0, 1, 0, 10), tmcd_counter=60, extra_tmcd=True)
+    )
+    multi = inspect_source_timecode(multi_tmcd, rate, prefer_rtmd=True)
+    assert multi.status == "unsupported"
+    assert "multiple timecode tracks" in multi.reason
