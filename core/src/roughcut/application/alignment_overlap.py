@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from array import array
+from collections.abc import Callable
 from pathlib import Path
 
 from roughcut.adapters import audalign
@@ -24,6 +25,8 @@ def localize_overlap(
     alignment_python: Path,
     workspace: Path,
     budget: ChildBudget,
+    *,
+    recheck_workspace: Callable[[], None] | None = None,
 ) -> tuple[int | None, str]:
     worker = Path(audalign.__file__).with_name("overlap_worker.py")
     left = workspace / "coarse-main.f32"
@@ -49,8 +52,12 @@ def localize_overlap(
             return None, code
         raise AlignmentError("alignment_main_index_failed", "invalid overlap localization result")
     finally:
-        left.unlink(missing_ok=True)
-        right.unlink(missing_ok=True)
+        try:
+            if recheck_workspace is not None:
+                recheck_workspace()
+        finally:
+            left.unlink(missing_ok=True)
+            right.unlink(missing_ok=True)
 
 
 def active_overlap_windows(

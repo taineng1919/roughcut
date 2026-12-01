@@ -368,3 +368,230 @@ def test_fallback_keeps_unrelated_or_drifting_audio_off_the_timeline(tmp_path, m
         assert artifact.summary.uncertain_ticks == 75 * TICKS_PER_SECOND
     else:
         assert artifact.summary.missing_ticks == 75 * TICKS_PER_SECOND
+
+
+def test_v4_runtime_memory_budget_error_fails_closed_without_fallback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from roughcut.adapters.audalign import AudalignMemoryBudgetError
+    from roughcut.application import alignments
+
+    main_path = tmp_path / "main.wav"
+    aux_path = tmp_path / "aux.wav"
+    main_path.write_bytes(b"main")
+    aux_path.write_bytes(b"aux")
+    main_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=60 * TICKS_PER_SECOND))
+    aux_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=60 * TICKS_PER_SECOND))
+    pair = SimpleNamespace(main_source_id="src_main", auxiliary_source_id="src_aux")
+    camera = SimpleNamespace(camera_id="aux_cam", ordered_source_ids=("src_aux",), source_pairs=(pair,))
+    main_group = SimpleNamespace(ordered_source_ids=("src_main",))
+    pair_group = SimpleNamespace(camera=camera, pairs=(pair,))
+
+    monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_source else aux_path)
+    monkeypatch.setattr(alignments, "_assert_source_matches_frozen", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        alignments,
+        "_correlate_v1_pair",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AudalignMemoryBudgetError("oom")),
+    )
+
+    def forbidden_envelope(_source_id: str):
+        pytest.fail("runtime memory budget error must fail closed without entering v4 fallback")
+
+    with pytest.raises(AudalignMemoryBudgetError, match="oom"):
+        alignments._process_correlation_camera(
+            root=tmp_path,
+            sources={"src_main": main_source, "src_aux": aux_source},  # type: ignore[dict-item]
+            main_group=main_group,  # type: ignore[arg-type]
+            pair_group=pair_group,  # type: ignore[arg-type]
+            main_wavs={"src_main": tmp_path / "main.wav"},
+            alignment_python=tmp_path / "python",
+            ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+            workspace=tmp_path,
+            deadline=_Deadline(30),
+            child_budget=ChildBudget(_Deadline(30), 536_870_912),
+            workspace_budget=alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2),
+            frozen_identity={},
+            get_envelope=forbidden_envelope,
+        )
+
+
+def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from roughcut.application import alignments
+
+    main_path = tmp_path / "main.wav"
+    aux_path = tmp_path / "aux.wav"
+    main_path.write_bytes(b"main")
+    aux_path.write_bytes(b"aux")
+    main_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=60 * TICKS_PER_SECOND))
+    aux_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=60 * TICKS_PER_SECOND))
+    pair = SimpleNamespace(main_source_id="src_main", auxiliary_source_id="src_aux")
+    camera = SimpleNamespace(camera_id="aux_cam", ordered_source_ids=("src_aux",), source_pairs=(pair,))
+    main_group = SimpleNamespace(ordered_source_ids=("src_main",))
+    pair_group = SimpleNamespace(camera=camera, pairs=(pair,))
+
+    monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_source else aux_path)
+    monkeypatch.setattr(alignments, "_assert_source_matches_frozen", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        alignments,
+        "_correlate_v1_pair",
+        lambda *args, **kwargs: (
+            None,
+            alignments._build_correlation_evidence(
+                code="worker_failed",
+                probe_records=[
+                    {
+                        "percentage": 20,
+                        "auxiliary_start_ticks": 120_000,
+                        "auxiliary_end_ticks": 1_920_000,
+                        "native_offset_seconds": None,
+                        "derived_b_ticks": None,
+                    }
+                ],
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        alignments,
+        "localize_overlap",
+        lambda *args, **kwargs: (None, "no_candidate"),
+    )
+
+    envelope = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=60 * TICKS_PER_SECOND)
+    cam_result, intervals = alignments._process_correlation_camera(
+        root=tmp_path,
+        sources={"src_main": main_source, "src_aux": aux_source},  # type: ignore[dict-item]
+        main_group=main_group,  # type: ignore[arg-type]
+        pair_group=pair_group,  # type: ignore[arg-type]
+        main_wavs={"src_main": tmp_path / "main.wav"},
+        alignment_python=tmp_path / "python",
+        ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+        workspace=tmp_path,
+        deadline=_Deadline(30),
+        child_budget=ChildBudget(_Deadline(30), 536_870_912),
+        workspace_budget=alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2),
+        frozen_identity={},
+        get_envelope=lambda _source_id: envelope,
+    )
+    assert any(err.code == "auxiliary_recognition_failed" and err.source_id == "src_aux" for err in cam_result.errors)
+    assert [item.classification for item in intervals] == ["uncertain"]
+    assert intervals[0].evidence["code"] == "worker_failed"
+
+
+def test_verify_correlation_overlap_uses_input_seek_for_15s_aux_windows(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from roughcut.application import alignments
+    from roughcut.domain.alignment import (
+        AUDALIGN_CORRELATION_PROBE_TICKS,
+        AUDALIGN_FALLBACK_PADDING_TICKS,
+    )
+
+    recorded_commands: list[list[str]] = []
+
+    def fake_run_bounded_child(command, *args, **kwargs):
+        recorded_commands.append(list(command))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_wave_open(path, *args, **kwargs):
+        duration = (
+            AUDALIGN_CORRELATION_PROBE_TICKS + 2 * AUDALIGN_FALLBACK_PADDING_TICKS
+            if str(path).endswith("overlap-main.wav")
+            else AUDALIGN_CORRELATION_PROBE_TICKS
+        )
+        return _FakeWaveContext(duration)
+
+    monkeypatch.setattr(alignments, "run_bounded_child", fake_run_bounded_child)
+    monkeypatch.setattr(alignments.wave, "open", fake_wave_open)
+    monkeypatch.setattr(
+        alignments,
+        "run_audalign_correlation",
+        lambda *args, **kwargs: SimpleNamespace(
+            candidates=[SimpleNamespace(offset_seconds="0.25", peak_height=1.0)]
+        ),
+    )
+
+    alignments._verify_correlation_overlap(
+        main_path=tmp_path / "main.wav",
+        auxiliary_path=tmp_path / "aux.wav",
+        windows=(120_000, 2_400_000, 4_800_000),
+        window_ticks=AUDALIGN_CORRELATION_PROBE_TICKS,
+        coarse_b=0,
+        alignment_python=tmp_path / "python",
+        ffmpeg=SimpleNamespace(command="ffmpeg"),
+        workspace=tmp_path,
+        deadline=_Deadline(30),
+        child_budget=ChildBudget(_Deadline(30), 536_870_912),
+        workspace_budget=alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2),
+        check_sources=lambda: None,
+    )
+    assert len(recorded_commands) == 6
+    for command in recorded_commands:
+        assert command.index("-ss") < command.index("-i"), command
+
+
+class _FakeWaveContext:
+    def __init__(self, duration_ticks: int) -> None:
+        from roughcut.application.alignments import (
+            ALIGNMENT_TICKS_PER_SECOND,
+            ANALYSIS_SAMPLE_RATE_HZ,
+        )
+
+        self._rate = ANALYSIS_SAMPLE_RATE_HZ
+        self._frames = (duration_ticks * ANALYSIS_SAMPLE_RATE_HZ) // ALIGNMENT_TICKS_PER_SECOND
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def getnchannels(self) -> int:
+        return 1
+
+    def getsampwidth(self) -> int:
+        return 2
+
+    def getframerate(self) -> int:
+        return self._rate
+
+    def getnframes(self) -> int:
+        return self._frames
+
+
+def test_localize_overlap_rechecks_workspace_before_cleanup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from roughcut.application import alignment_overlap
+    from roughcut.domain.alignment import AlignmentError
+
+    seen_files_during_recheck: list[tuple[bool, bool]] = []
+
+    def fake_recheck() -> None:
+        seen_files_during_recheck.append((
+            (tmp_path / "coarse-main.f32").exists(),
+            (tmp_path / "coarse-auxiliary.f32").exists(),
+        ))
+        raise AlignmentError("alignment_disk_budget_exceeded", "disk budget exceeded")
+
+    monkeypatch.setattr(
+        alignment_overlap,
+        "run_bounded_child",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="[0, \"localized\"]", stderr=""),
+    )
+
+    envelope = WaveformEnvelope((0.5,) * 20, (), ())
+    with pytest.raises(AlignmentError, match="disk budget exceeded"):
+        localize_overlap(
+            envelope,
+            envelope,
+            tmp_path / "python",
+            tmp_path,
+            ChildBudget(_Deadline(30), 536_870_912),
+            recheck_workspace=fake_recheck,
+        )
+    assert seen_files_during_recheck == [(True, True)]
+    assert not (tmp_path / "coarse-main.f32").exists()
+    assert not (tmp_path / "coarse-auxiliary.f32").exists()

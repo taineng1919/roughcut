@@ -1621,6 +1621,7 @@ def _extract_aux_excerpt(
     workspace_budget: _WorkspaceBudget,
     *,
     window_ticks: int = AUDALIGN_CORRELATION_PROBE_TICKS,
+    input_seek: bool = False,
 ) -> None:
     # Direct decode of a 15 s auxiliary excerpt from the original source (no full aux WAV)
     duration_ticks = end_ticks - start_ticks
@@ -1647,18 +1648,12 @@ def _extract_aux_excerpt(
         "error",
         "-nostdin",
         "-y",
-        *(
-            ["-ss", start_seconds_text]
-            if window_ticks != AUDALIGN_CORRELATION_PROBE_TICKS else []
-        ),
+        *(["-ss", start_seconds_text] if input_seek else []),
         "-i",
         str(source_path),
         "-map",
         "0:a:0",
-        *(
-            ["-ss", start_seconds_text]
-            if window_ticks == AUDALIGN_CORRELATION_PROBE_TICKS else []
-        ),
+        *(["-ss", start_seconds_text] if not input_seek else []),
         "-t",
         duration_seconds_text,
         "-map_metadata",
@@ -1938,7 +1933,8 @@ def _verify_correlation_overlap(
             try:
                 _extract_aux_excerpt(
                     main_path, against, against_start, against_start + main_length,
-                    ffmpeg, child_budget, workspace_budget, window_ticks=main_length,
+                    ffmpeg, child_budget, workspace_budget,
+                    window_ticks=main_length, input_seek=True,
                 )
             except AlignmentError as error:
                 if error.code == "auxiliary_decode_failed":
@@ -1948,7 +1944,8 @@ def _verify_correlation_overlap(
                 raise
             _extract_aux_excerpt(
                 auxiliary_path, target, auxiliary_start, auxiliary_end,
-                ffmpeg, child_budget, workspace_budget, window_ticks=window_ticks,
+                ffmpeg, child_budget, workspace_budget,
+                window_ticks=window_ticks, input_seek=True,
             )
             workspace_budget.reserve_bytes(size_bytes=AUDALIGN_WORKER_MAX_OUTPUT_BYTES)
             result = run_audalign_correlation(
@@ -2059,28 +2056,34 @@ def _process_correlation_camera(
             representative = None
             evidence = empty_evidence("insufficient_probes")
             if main_wav is not None:
-                try:
-                    representative, evidence = _correlate_v1_pair(
-                        main_wav, aux_path, aux_duration, alignment_python, ffmpeg,
-                        workspace, f"pair-{main_source_id}-{aux_source_id}", deadline,
-                        child_budget, workspace_budget, check_sources,
-                    )
-                except AudalignMemoryBudgetError:
-                    if get_envelope is None:
-                        raise
-                    workspace_budget.recheck()
+                representative, evidence = _correlate_v1_pair(
+                    main_wav, aux_path, aux_duration, alignment_python, ffmpeg,
+                    workspace, f"pair-{main_source_id}-{aux_source_id}", deadline,
+                    child_budget, workspace_budget, check_sources,
+                )
             if representative is not None and max(0, representative) >= min(
                 main_duration, aux_duration + representative,
             ):
                 representative = None
                 evidence = empty_evidence("no_candidate")
 
+            v1_failure_evidence = (
+                evidence
+                if representative is None
+                and evidence["code"] in {"auxiliary_decode_failed", "worker_failed"}
+                else None
+            )
+
             if representative is None and get_envelope is not None:
                 main_envelope = get_envelope(main_source_id)
                 auxiliary_envelope = get_envelope(aux_source_id)
                 assert main_envelope is not None
                 if auxiliary_envelope is None:
-                    if not any(error.source_id == aux_source_id for error in errors):
+                    if not any(
+                        error.source_id == aux_source_id
+                        and error.code == "auxiliary_decode_failed"
+                        for error in errors
+                    ):
                         errors.append(AlignmentPerCameraError(
                             code="auxiliary_decode_failed", source_id=aux_source_id,
                         ))
@@ -2090,17 +2093,17 @@ def _process_correlation_camera(
                         size_bytes=4 * (len(main_envelope.mono) + len(auxiliary_envelope.mono)),
                     )
                     coarse_b, coarse_code = localize_overlap(
-                        main_envelope, auxiliary_envelope, alignment_python, workspace, child_budget,
+                        main_envelope, auxiliary_envelope, alignment_python, workspace,
+                        child_budget, recheck_workspace=workspace_budget.recheck,
                     )
                     if coarse_b is None:
-                        if coarse_code == "no_candidate":
+                        if coarse_code == "no_candidate" and v1_failure_evidence is None:
                             continue
-                        evidence = empty_evidence(coarse_code)
+                        evidence = v1_failure_evidence or empty_evidence(coarse_code)
                     else:
                         windows, window_ticks = active_overlap_windows(
                             main_envelope, auxiliary_envelope, main_duration, aux_duration, coarse_b,
                         )
-                        evidence = empty_evidence("insufficient_probes")
                         if windows:
                             representative, evidence = _verify_correlation_overlap(
                                 main_path=main_path, auxiliary_path=aux_path, windows=windows,
@@ -2109,12 +2112,28 @@ def _process_correlation_camera(
                                 deadline=deadline, child_budget=child_budget,
                                 workspace_budget=workspace_budget, check_sources=check_sources,
                             )
+                            if (
+                                representative is None
+                                and evidence["code"] not in {"auxiliary_decode_failed", "worker_failed"}
+                                and v1_failure_evidence is not None
+                            ):
+                                evidence = v1_failure_evidence
+                        else:
+                            evidence = v1_failure_evidence or empty_evidence("insufficient_probes")
             if representative is None:
                 if evidence["code"] in {"auxiliary_decode_failed", "worker_failed"}:
-                    errors.append(AlignmentPerCameraError(
-                        code="auxiliary_decode_failed" if evidence["code"] == "auxiliary_decode_failed"
-                        else "auxiliary_recognition_failed", source_id=aux_source_id,
-                    ))
+                    error_code = (
+                        "auxiliary_decode_failed"
+                        if evidence["code"] == "auxiliary_decode_failed"
+                        else "auxiliary_recognition_failed"
+                    )
+                    if not any(
+                        error.source_id == aux_source_id and error.code == error_code
+                        for error in errors
+                    ):
+                        errors.append(AlignmentPerCameraError(
+                            code=error_code, source_id=aux_source_id,
+                        ))
                 unverifiable_segments.append((0, main_duration, "uncertain", evidence))
                 continue
             mapped_start = max(0, representative)
