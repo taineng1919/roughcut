@@ -23,9 +23,9 @@ shasum -a 256 core/src/roughcut/review/static/index.html core/src/roughcut/revie
 
 | 审阅静态文件 | SHA-256 |
 | --- | --- |
-| `index.html` | `ba3d4117d63595fe364a032bb54f60c1a6c901d22e0b69148f92088ae1f16db4` |
+| `index.html` | `cbcd638e6b7556cd506bb4009554bbb0c0f392f32ad9af6bc4aa5870e4d595bd` |
 | `assets/index-ATHO8ei0.css` | `841927b2ab232f47d099bf3b77dcaa5c358d675e69ad6de9fe3ce337bc52b045` |
-| `assets/index-DcQd5N1c.js` | `47a84ec743fc32c8f5d5c7577c601666c8a432b9de3e9384268cb94f518954fa` |
+| `assets/index-W1S-YOvq.js` | `f40bbb7b68a2a1a8c97adcb6943434dee4e8b453309889ec9850a7adf428d52c` |
 
 从提交构建 wheel 和源码包，安装到单独运行环境。输出目录须为空。
 
@@ -47,6 +47,16 @@ FFprobe、Audalign 1.3.1 和 runtime 绑定后再进入素材验收。 [安装�
 
 ## 自动化复现
 
+Neon High 审查后在独立源码工作树重跑验证。环境使用 Python 3.11.15、Node 22.22.3、
+FFmpeg/FFprobe 8.1.1 和锁定的 Audalign 1.3.1。定向 Core 回归 286 项、Domain 343 项、
+打包 85 项、前端 198 项和 Chromium 交互 42 项均通过。Skill 契约镜像、Host 包、
+FCPXML DTD 和发布版 Review 静态字节一致性检查通过。
+
+定向回归包含 40 ms 停顿和纯停顿 trim 拒绝、50p H.264/AAC 主分卷音轨短 150 ms 时
+的三窗精配、主机位解码失败归因、历史 Correlation v1/v2 任务收尾，以及两种 XML 的
+50p 剪点、25 fps tmcd、新旧回执幂等和混帧音频读回。FCP7 和 FCPXML 合成读回的
+量化同步误差均卡在半个 50p 源帧以内，两个导出器的文件局部源帧位置一致。
+
 在已配置的 macOS 测试环境运行以下命令。第一组使用仓库锁定的 Audalign 运行环境，
 DTD 使用 FCPXML 1.14 版本。用于验证的 DTD SHA-256 为
 `33bb44530790be145d87ed2d5c347166aab945c90f1cfbc03c8be545aaf73cb5`。
@@ -67,24 +77,35 @@ export ROUGHCUT_TEST_FCPXML_DTD=/path/to/FCPXMLv1_14.dtd
   core/tests/adapters/test_nle_50p_fixture.py \
   core/tests/adapters/test_fcp7_xml.py \
   core/tests/adapters/test_fcpxml.py \
+  core/tests/adapters/test_fcpxml_source_origin.py \
   core/tests/adapters/test_nle_clip_organization.py \
-  core/tests/test_project_output_presets.py
+  core/tests/test_project_output_presets.py \
+  core/tests/test_nle_export_contract.py
 .venv/bin/python -m pytest -q core/tests/packaging
 .venv/bin/python scripts/validate_agent_skills.py --check
 .venv/bin/python scripts/build_host_package.py --check
+xmllint --noout --dtdvalid "$ROUGHCUT_TEST_FCPXML_DTD" fixtures/nle-50p/50p-synthetic.fcpxml
+npm --prefix review-ui exec -- playwright install chromium
+npm --prefix review-ui run test:real-drag
 ```
 
-全量 Core 收集时分开运行 `core/tests/domain/test_nle_handoff.py`，
-因为它与 application 测试同名。打包测试要求干净 Git 工作树。
+全量 Core 命令如下。Domain 与 Application 有同名的 `test_nle_handoff.py`，需分开收集。
+打包测试使用干净 Git 工作树与已安装 pip 的测试环境。
+
+```sh
+.venv/bin/python -m pytest -q core/tests --ignore=core/tests/domain --ignore=core/tests/packaging
+.venv/bin/python -m pytest -q core/tests/domain
+```
+
 既有 narration 集成样本从 `core/.venv/bin/roughcut` 启动 CLI，可在 `core/.venv/` 下将 `bin`
 链接到当前测试环境的 `bin`。所有生成媒体和应用工程都放在验收目录。
 
 | 序列／来源 | 自动化覆盖 |
 | --- | --- |
-| 50p／50p | 两种 XML，单机位和双机位，非整帧剪点，50p 视频配非 drop-frame 25 fps tmcd，双声道，音频尾长，连接段，源入出点及共享同步预算 |
+| 50p／50p | 两种 XML，单机位和双机位，非整帧剪点，50p 视频配非 drop-frame 25 fps tmcd，连接段，源入出点及共享同步预算。附纯音频非整帧尾长及同轨单声道、立体声路由用例 |
 | 25p／25p | 两种 XML 的现有单机位与辅助轨回归 |
 | 25p／50p | 两种 XML 的可表示单机位剪点，FCP7 的奇数源帧 residual 和 FCPXML 的混帧连接锚点回归 |
-| 50p／25p | 两种 XML 的源与目标范围均可表达的单机位小样 |
+| 50p／25p | 两种 XML 的源与目标范围均可表达的单机位小样，含同一 50p 序列混入 25p 视频及纯音频尾帧读回 |
 | 24p、23.976p、29.97p | 既有 FCP7 同帧率回归，另有 29.97p／59.94p 的精确 mixed-rate residual 用例 |
 
 两份 [50p 合成输出](../../fixtures/nle-50p) 共用
@@ -100,16 +121,19 @@ export ROUGHCUT_TEST_FCPXML_DTD=/path/to/FCPXMLv1_14.dtd
 引用，正式工程和既有交付只作对照。每次 XML 输出用新 action ID 和新路径。
 
 1. **原声切点。** 用 `project-create --frame-rate 50` 建项。在同一句跨转录行
-   的位置设一个明确的保留范围。从初稿试听听见自然停顿，核对停顿被计入总时长和
-   审批范围。修改、拆分或重排该句后重新试听，确认已删内容没有回来，保留真实
-   切口。两种 XML 导入后对照同一段原声，检查粗剪预览、导出及局部 trim。
+   的位置设一个明确的保留范围。分别整篇试听和框选该句试听，听见相同的自然停顿，
+   核对停顿被计入总时长和审批范围。选中局部文字时核对播放入出点。修改、拆分或重排
+   该句后重新试听，确认已删内容没有回来。两种 XML 导入后对照同一段原声，检查
+   粗剪预览和局部 trim。纯停顿范围应被拒绝，当前剪辑版本维持原样。
 2. **长副机位与主机位分卷。** 为同一副机位精确声明两对 `source_pairs`，采用
    初稿后查 `workflow_status` 的 Alignment 结果。对两条主分卷分别抽检头尾和分卷
    切换点，检查 50p 实际同步偏差至多一源帧，副机位真实未录位置保持空档。
+   另选一条音频短于画面的主分卷核对尾窗精配结果。
 3. **分别导入达芬奇。** 用两个独立 50p 时间线分别导入 Roughcut 的 FCP7 XML v5 与
    FCPXML 1.14。登记导入错误或成功状态，设置后读回时间线帧率、回放帧率、零起始
    时码、两轨源入出点和连接段位置。50p 同帧率两份 XML 读回帧位置应完全一致。
    分别试听主声 L/R、检查副画面与默认禁用的副声，并拉长一处有原片余量的剪辑。
+   用同轨混排的单声道、立体声片段核对声像，并检查带非整帧尾部的纯音频片段入出点。
    25/50 混帧对照单独记录，量化同步误差最多半个目标帧。
 4. **直接导入 Final Cut。** 导入 Roughcut FCPXML 1.14，对含 25 fps tmcd、Sony
    RTMD 容器和中途起始的连接段分别抽帧。检查已验证的源时码、源帧范围、立体声、
