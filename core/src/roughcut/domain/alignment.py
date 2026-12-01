@@ -2999,7 +2999,14 @@ class MulticamAlignmentArtifact:
                 self.algorithm.verification_profile.version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
                 and evidence_profile["name"] == AUDALIGN_CORRELATION_PROFILE_NAME
                 and evidence_profile["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
-                and interval.classification in {"mapped", "conflict"}
+                and (
+                    interval.classification in {"mapped", "conflict"}
+                    or (
+                        interval.classification == "uncertain"
+                        and interval.evidence["code"]
+                        in {"worker_failed", "auxiliary_decode_failed"}
+                    )
+                )
             )
             if evidence_profile != algorithm_profile and not primary_evidence:
                 raise _error(

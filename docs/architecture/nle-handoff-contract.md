@@ -120,10 +120,12 @@ clipitem ID 和 A/V links 保持不变。
   container start 推断 Final Cut 时间码。探测直接读取文件，不启动外部媒体程序；若未来
   采用外部工具，仍须通过现有 runtime binding，并有独立的 Final Cut 坐标证据。
 - 可选 `target_nle` 接受 `final_cut`（默认）和 `davinci_resolve`。Final Cut 沿用
-  既有源起点，包括无标准 tmcd 的 Sony RTMD 封装使用零起点。达芬奇目标识别受支持的
-  ISO BMFF `rtmd` 样本描述，从第一条本地样本读取内嵌时码，按已验证的整数源帧率
-  转换非 drop-frame 起点。两条导出路线使用同一起点。缺损或歧义的 RTMD 返回结构化错误。
-  无 RTMD 的来源继续使用标准 tmcd 或确认无时码后的零起点。
+  既有源起点，包括无标准 tmcd 的 Sony RTMD 封装使用零起点。达芬奇目标同样先校验
+  标准 `tmcd` 轨；若容器同时存在标准 `tmcd` 与 Sony `rtmd`，双方均须校验且起点必须一致
+  （否则返回结构化错误）；仅在无标准 `tmcd` 轨时识别受支持的 ISO BMFF `rtmd` 样本描述，
+  从第一条本地样本读取内嵌时码并按已验证的整数源帧率转换非 drop-frame 起点。两条导出
+  路线使用同一起点。缺损或歧义的 RTMD 返回结构化错误；既无标准 `tmcd` 又无 RTMD 的受支持
+  容器使用确认无时码后的零起点。
 - 达芬奇请求的 `request_hash` 另绑定 `target_nle` 和
   `source_origin_policy=sony_rtmd_first_sample_v1`。历史回执按默认目标读回。同一
   action 从一个目标改到另一个目标会报冲突，切换目标需使用新 action 和目标路径。

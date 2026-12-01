@@ -987,12 +987,12 @@ def _replace_cross_run_punctuation(
         + preserved_newlines
         + current_display_text[end_offset:]
     )
-    if next_display_text == current_display_text:
+    if replacement == selected.replace("\n", "") or next_display_text == current_display_text:
         raise ProjectError("content draft punctuation edit is unchanged")
     validated = validate_source_display_text(canonical_text, next_display_text)
     if validated is None:
         validated = canonical_text
-    if not validated.strip():
+    if not validated.strip() or any(not part.strip() for part in validated.split("\n")):
         raise ProjectError("content draft source display text cannot be empty")
     joined = next_display_text.replace("\n", "")
     joined_start = start_offset - current_display_text[:start_offset].count("\n")

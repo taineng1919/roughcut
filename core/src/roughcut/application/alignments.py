@@ -2087,7 +2087,7 @@ def _process_correlation_camera(
                         errors.append(AlignmentPerCameraError(
                             code="auxiliary_decode_failed", source_id=aux_source_id,
                         ))
-                    evidence = empty_evidence("insufficient_probes")
+                    evidence = v1_failure_evidence or empty_evidence("insufficient_probes")
                 else:
                     workspace_budget.reserve_bytes(
                         size_bytes=4 * (len(main_envelope.mono) + len(auxiliary_envelope.mono)),

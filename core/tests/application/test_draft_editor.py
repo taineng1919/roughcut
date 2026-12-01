@@ -4249,8 +4249,29 @@ def test_move_preserves_continuous_range_on_fine_unit_trimmed_block(tmp_path: Pa
     para = next(p for p in snapshot.paragraphs if "甲，“乙乙。" in str(p["text"]))
     tail = next(p for p in snapshot.paragraphs if "收尾段" in str(p["text"]))
 
-    # Minor-1: cross-run punctuation edit ("，“" -> "—") inside multi-ref continuous block.
+    # Minor-1: cross-run punctuation edit ("，“" -> "—") inside multi-ref continuous block,
+    # while visually unchanged cross-run replacement ("，“" -> "，“") is rejected.
+    from roughcut.application.draft_editor import _replace_cross_run_punctuation
+
     punc_start = str(para["text"]).index("，“")
+    with pytest.raises(ProjectError, match="unchanged"):
+        prepare_draft_punctuation(
+            snapshot,
+            paragraph_id=str(para["paragraph_id"]),
+            block_id="block_cont",
+            start_utf16_offset=punc_start,
+            end_utf16_offset=punc_start + 2,
+            replacement="，“",
+            child_id="draft_cross_run_punc_unchanged",
+        )
+    with pytest.raises(ProjectError, match="cannot be empty"):
+        _replace_cross_run_punctuation(
+            "甲，\n……\n“乙。",
+            "甲，\n……\n“乙。",
+            1,
+            7,
+            "—",
+        )
     punc_child = prepare_draft_punctuation(
         snapshot,
         paragraph_id=str(para["paragraph_id"]),

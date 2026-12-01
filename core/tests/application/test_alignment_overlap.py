@@ -416,20 +416,39 @@ def test_v4_runtime_memory_budget_error_fails_closed_without_fallback(tmp_path, 
         )
 
 
-def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("aux_envelope_missing", [False, True])
+def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(
+    tmp_path, monkeypatch, aux_envelope_missing: bool
+):
     from types import SimpleNamespace
 
     from roughcut.application import alignments
+    from roughcut.domain.alignment import (
+        ALIGNMENT_TICKS_PER_SECOND,
+        AUDALIGN_CORRELATION_ALGORITHM_NAME,
+        AUDALIGN_CORRELATION_PROFILE_NAME,
+        AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+        AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+        AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        AlignmentAlgorithm,
+        AlignmentCameraGroup,
+        AlignmentSourceBasis,
+        AlignmentSourceFingerprint,
+        AlignmentSummary,
+        AlignmentVerificationProfile,
+        MulticamAlignmentArtifact,
+    )
 
     main_path = tmp_path / "main.wav"
     aux_path = tmp_path / "aux.wav"
     main_path.write_bytes(b"main")
     aux_path.write_bytes(b"aux")
-    main_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=60 * TICKS_PER_SECOND))
-    aux_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=60 * TICKS_PER_SECOND))
+    duration = 60 * TICKS_PER_SECOND
+    main_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=duration))
+    aux_source = SimpleNamespace(probe=SimpleNamespace(duration_ticks=duration))
     pair = SimpleNamespace(main_source_id="src_main", auxiliary_source_id="src_aux")
     camera = SimpleNamespace(camera_id="aux_cam", ordered_source_ids=("src_aux",), source_pairs=(pair,))
-    main_group = SimpleNamespace(ordered_source_ids=("src_main",))
+    main_group = AlignmentCameraGroup(camera_id="main", ordered_source_ids=("src_main",))
     pair_group = SimpleNamespace(camera=camera, pairs=(pair,))
 
     monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_source else aux_path)
@@ -459,11 +478,11 @@ def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(tmp_path
         lambda *args, **kwargs: (None, "no_candidate"),
     )
 
-    envelope = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=60 * TICKS_PER_SECOND)
+    envelope = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=duration)
     cam_result, intervals = alignments._process_correlation_camera(
         root=tmp_path,
         sources={"src_main": main_source, "src_aux": aux_source},  # type: ignore[dict-item]
-        main_group=main_group,  # type: ignore[arg-type]
+        main_group=main_group,
         pair_group=pair_group,  # type: ignore[arg-type]
         main_wavs={"src_main": tmp_path / "main.wav"},
         alignment_python=tmp_path / "python",
@@ -473,11 +492,54 @@ def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(tmp_path
         child_budget=ChildBudget(_Deadline(30), 536_870_912),
         workspace_budget=alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2),
         frozen_identity={},
-        get_envelope=lambda _source_id: envelope,
+        get_envelope=lambda source_id: None if (aux_envelope_missing and source_id == "src_aux") else envelope,
     )
-    assert any(err.code == "auxiliary_recognition_failed" and err.source_id == "src_aux" for err in cam_result.errors)
+    error_codes = {err.code for err in cam_result.errors if err.source_id == "src_aux"}
+    assert "auxiliary_recognition_failed" in error_codes
+    if aux_envelope_missing:
+        assert "auxiliary_decode_failed" in error_codes
     assert [item.classification for item in intervals] == ["uncertain"]
     assert intervals[0].evidence["code"] == "worker_failed"
+
+    # Verify v4 MulticamAlignmentArtifact accepts and round-trips v1 failure evidence on uncertain intervals.
+    digest = "a" * 64
+    artifact = MulticamAlignmentArtifact(
+        alignment_id="aln_v4_worker_failed",
+        project_id="proj_test",
+        producer_operation_id="op_00000000000040008000000000000099",
+        created_at=alignments._now(),
+        request_hash=digest,
+        input_hash=digest,
+        algorithm=AlignmentAlgorithm(
+            name=AUDALIGN_CORRELATION_ALGORITHM_NAME,
+            version=AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+            upstream_commit=AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+            accuracy=None,
+            num_processors=None,
+            mapping_model="fixed_offset_equal_speed",
+            ticks_per_second=ALIGNMENT_TICKS_PER_SECOND,
+            verification_profile=AlignmentVerificationProfile(
+                name=AUDALIGN_CORRELATION_PROFILE_NAME,
+                version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+            ),
+        ),
+        main_camera=main_group,
+        auxiliary_cameras=(cam_result,),
+        source_basis=(
+            AlignmentSourceBasis("aux_cam", "src_aux", AlignmentSourceFingerprint(3, 1, digest), duration),
+            AlignmentSourceBasis("main", "src_main", AlignmentSourceFingerprint(4, 1, digest), duration),
+        ),
+        intervals=tuple(intervals),
+        summary=AlignmentSummary(
+            total_main_ticks=duration,
+            camera_count=1,
+            mapped_ticks=cam_result.mapped_ticks,
+            missing_ticks=cam_result.missing_ticks,
+            uncertain_ticks=cam_result.uncertain_ticks,
+            conflict_ticks=cam_result.conflict_ticks,
+        ),
+    )
+    assert MulticamAlignmentArtifact.from_dict(artifact.to_dict()) == artifact
 
 
 def test_verify_correlation_overlap_uses_input_seek_for_15s_aux_windows(tmp_path, monkeypatch):
