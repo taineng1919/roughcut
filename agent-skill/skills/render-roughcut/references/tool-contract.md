@@ -326,7 +326,7 @@ roughcut qwen-credential-clear --json
 roughcut workflow-start --project <path> --run-id <id> --ordered-source-ids-json <ordered-string-array> --json
 roughcut workflow-status --project <path> [--run-id <id>] --json
 roughcut media-operation-status --project <path> --operation-id <id> --json
-roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --edit-version-id <id> --expected-revision <revision> --route <fcpxml|fcp7_xml> --destination <path> [--alignment-artifact-id <id>] --json
+roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --edit-version-id <id> --expected-revision <revision> --route <fcpxml|fcp7_xml> --destination <path> [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] --json
 roughcut workflow-action --project <path> --run-id <id> --action-id <id> --action <approve_scope|confirm_brief|submit_outline|approve_outline|submit_draft|approve_draft|return_to_draft|adopt_roughcut|approve_export> --input-json <closed-action-object> --json
 roughcut workflow-cancel --project <path> --run-id <id> --action-id <id> --json
 roughcut fake-project-roundtrip --project-name <name> --json
@@ -396,7 +396,12 @@ supply a runtime/exporter override.
 
 The input is closed and contains `project_path`, `run_id`, `action_id`,
 `edit_version_id`, `expected_revision`, `route`, `destination` and
-`alignment_artifact_id` (string or null). `fcpxml` always means FCPXML 1.14 and
+`alignment_artifact_id` (string or null), plus optional `target_nle`. The default
+`final_cut` keeps zero origin for supported Sony RTMD sources without standard tmcd.
+`davinci_resolve` uses the verified embedded Sony RTMD source timecode in either
+format. Changing the target requires a fresh action ID and output path. The
+DaVinci source-origin policy is included in request identity.
+`fcpxml` always means FCPXML 1.14 and
 `fcp7_xml` always means FCP7 XML/xmeml v5. A single-camera call must pass null;
 a multicam call must pass the exact current Alignment ID. Current source
 snapshots and the exact Decision/Alignment identity are bound into the Core
@@ -492,7 +497,7 @@ The exposed tools are:
 - `workflow_start` with `{ "project_path": "path", "run_id": "id", "ordered_source_ids": ["source-id"] }`.
 - `workflow_status` with `{ "project_path": "path", "run_id": "optional id" }`.
 - `media_operation_status` with `{ "project_path": "path", "operation_id": "id" }`.
-- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam.
+- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam. Set optional `target_nle: "davinci_resolve"` for DaVinci Resolve or `"final_cut"` for Final Cut Pro. Omission keeps the Final Cut policy.
 - `workflow_action` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "action": "one frozen business action", "input": { "...": "the action-specific closed input" } }`.
 - `workflow_cancel` with `{ "project_path": "path", "run_id": "id", "action_id": "id" }`.
 - `fake_project_roundtrip` with `{ "project_name": "non-empty string" }`.
@@ -701,12 +706,12 @@ roughcut multicam-parallel-render-prepare --project <path> --edit-version-id <id
 roughcut multicam-parallel-render-start --project <path> --operation-id <id> --prepare-ref-json <closed-ref> --json
 ```
 
-`align_multicam` 保留公开请求形状。新版 writer 先按来源配对定位声音重叠，
-再由锁定的 `audalign==1.3.1` CorrelationRecognizer 验证重叠内三个短窗。
-合格的固定偏移以整数 ticks 输出，50p 验证残差最多 2,400 ticks。
-低信号、漂移和歧义保留覆盖空档。旧 Correlation v1/v2、BBC、Waveform
-及 Fingerprint 已有终态 operation/artifact 可按原 ID 和 hash 只读校验。
-历史 Correlation continuation 缺 operation 或失去写锁时，状态收敛为 `interrupted`。
+`align_multicam` 保留公开请求形状。新写入逐配对先用原版 Correlation v1 的
+15 秒 20/50/80% 取样；未验证的配对使用人声带通、连续分块包络 FFT 粗定位，并在实际
+重叠中选前、中、后活跃窗精配。两个阶段复用受管 `audalign==1.3.1`。兜底路径的
+验证残差最多 2,400 ticks，低信号、漂移和歧义留出覆盖空档。旧 Correlation v1/v2/v3、
+BBC、Waveform 与 Fingerprint 已有终态按原 ID 和 hash 校验。历史 Correlation
+continuation 缺 operation 或失去写锁时，状态收敛为 `interrupted`。
 
 - CLI `align-multicam` / MCP `align_multicam`: tracked long start with exactly
   `project_path`, Host-held `operation_id`, `alignment_id`,
@@ -1040,6 +1045,14 @@ view or artifact hash to exact Source, Transcript, segment and half-open tick
 references. Both files are deterministic and path-free, are published as one
 atomic pair, and are export-only: Markdown is never imported over the project.
 Content Draft export is not part of this tool schema.
+
+For the first schema-2 Draft, Core infers `continuous_ranges` when the field
+is omitted. Each group stays within one `source_excerpt` block and one original
+Transcript. Refs must be consecutive with a known matching speaker and a gap
+of 0–60,000 ticks (0.5 s) within playable media. An explicit empty list keeps
+cuts, and explicit non-empty ranges take precedence. Revisions inherit a
+matching block's existing ranges only for unchanged refs when the field is
+omitted. Stored drafts keep their original readback and approval identities.
 
 `content_draft_create` stores an immutable, unconfirmed schema-2 Content Draft
 between an active Brief and a Proposal. It freezes the current revision, Brief,
