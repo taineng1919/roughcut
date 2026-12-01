@@ -54,13 +54,16 @@ def test_nle_tool_schema_is_closed_and_fixed() -> None:
         "alignment_artifact_id",
     ]
     assert schema["additionalProperties"] is False
+    assert schema["properties"]["target_nle"]["enum"] == ["final_cut", "davinci_resolve"]
     assert roughcut.mcp.TOOL_SCHEMA_VERSION == 33
 
 
+@pytest.mark.parametrize("target", [None, "davinci_resolve"])
 def test_cli_and_mcp_route_the_same_explicit_nle_action(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    target: str | None,
 ) -> None:
     calls: list[dict[str, object]] = []
 
@@ -86,12 +89,14 @@ def test_cli_and_mcp_route_the_same_explicit_nle_action(
             "fcpxml",
             "--destination",
             str(tmp_path / "handoff.fcpxml"),
+            *(["--target-nle", target] if target else []),
             "--json",
         ]
     )
     cli_payload = json.loads(capsys.readouterr().out)
     assert cli_payload["nle_export"]["route"] == "fcpxml"
     assert calls[-1]["alignment_artifact_id"] is None
+    assert calls[-1]["target_nle"] == (target or "final_cut")
 
     monkeypatch.setattr(roughcut.mcp, "approve_nle_export", fake)
     mcp_payload = _mcp(
@@ -105,10 +110,12 @@ def test_cli_and_mcp_route_the_same_explicit_nle_action(
             "route": "fcpxml",
             "destination": str(tmp_path / "handoff.fcpxml"),
             "alignment_artifact_id": None,
+            **({"target_nle": target} if target else {}),
         },
     )
     assert mcp_payload["nle_export"]["exporter_profile"] == "roughcut_fcpxml_1_14"
     assert calls[-1]["alignment_artifact_id"] is None
+    assert calls[-1]["target_nle"] == (target or "final_cut")
 
 
 def test_mcp_requires_explicit_null_or_exact_alignment_id() -> None:

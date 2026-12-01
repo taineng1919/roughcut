@@ -480,6 +480,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--route", choices=["fcpxml", "fcp7_xml"])
     parser.add_argument("--destination")
     parser.add_argument("--alignment-artifact-id")
+    parser.add_argument("--target-nle", choices=("final_cut", "davinci_resolve"), default="final_cut")
     args = parser.parse_args(argument_tokens)
 
     if args.command == "review":
@@ -598,6 +599,7 @@ def main(argv: list[str] | None = None) -> None:
                 route=args.route,
                 destination=args.destination,
                 alignment_artifact_id=args.alignment_artifact_id,
+                target_nle=args.target_nle,
             )
             payload = health()
             payload.update(outcome.to_dict())
@@ -1776,6 +1778,7 @@ def _validate_nle_export_cli_options(arguments: list[str]) -> None:
         "--route",
         "--destination",
         "--alignment-artifact-id",
+        "--target-nle",
         "--json",
     }
     supplied = {

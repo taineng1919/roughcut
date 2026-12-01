@@ -2109,3 +2109,53 @@ def test_approved_50p_exports_probe_historical_media_record_and_retain_stereo(
         readback = approve_nle_export(root, **kwargs)
         assert readback.readback and readback.receipt == outcome.receipt
     assert ProjectStore(root).load().sources[0].to_dict() == historical_source
+
+
+@pytest.mark.parametrize("route", ["fcpxml", "fcp7_xml"])
+def test_sony_rtmd_export_target_isolated_from_legacy_receipts(tmp_path, monkeypatch, route):
+    import xml.etree.ElementTree as ET
+
+    from nle_synthetic_media import sony_rtmd_movie
+
+    from roughcut.adapters.source_timecode import inspect_source_timecode
+
+    root, edit_version_id, revision = _prepare_single_export(
+        tmp_path, media_payload=sony_rtmd_movie((1, 2, 3, 0, 47)), frame_rate=50,
+    )
+    project = ProjectStore(root).load()
+    source = project.sources[0]
+    probe = replace(
+        source.probe, nominal_frame_rate={"numerator": 50, "denominator": 1},
+        video_duration_ticks=600_000, audio_channels=2,
+    )
+    ProjectStore(root).save(
+        replace(project, sources=(replace(source, probe=probe),)), expected_revision=revision,
+    )
+    monkeypatch.setattr(nle_handoff, "inspect_source_timecode", inspect_source_timecode)
+    suffix = ".fcpxml" if route == "fcpxml" else ".xml"
+    kwargs = dict(
+        run_id="wfr_test", edit_version_id=edit_version_id, expected_revision=revision,
+        route=route, alignment_artifact_id=None,
+        action_id="legacy_target", destination=tmp_path / f"legacy{suffix}",
+    )
+    legacy = approve_nle_export(root, **kwargs)
+    assert approve_nle_export(root, **kwargs, target_nle="final_cut").receipt == legacy.receipt
+    with pytest.raises(NleHandoffError) as failure:
+        approve_nle_export(root, **kwargs, target_nle="davinci_resolve")
+    assert failure.value.code == "nle_export_action_conflict"
+    davinci_request = {**kwargs, "action_id": "resolve_target",
+                       "destination": tmp_path / f"resolve{suffix}", "target_nle": "davinci_resolve"}
+    davinci = approve_nle_export(root, **davinci_request)
+    assert approve_nle_export(root, **davinci_request).readback
+    with pytest.raises(NleHandoffError) as failure:
+        approve_nle_export(root, **{**davinci_request, "target_nle": "final_cut"})
+    assert failure.value.code == "nle_export_action_conflict"
+
+    legacy_xml = ET.parse(legacy.receipt.destination)
+    davinci_xml = ET.parse(davinci.receipt.destination)
+    if route == "fcpxml":
+        assert legacy_xml.find(".//resources/asset").get("start") == "0s"
+        assert davinci_xml.find(".//resources/asset").get("start") == "186197/50s"
+    else:
+        assert legacy_xml.findtext(".//file/timecode/frame") is None
+        assert davinci_xml.findtext(".//file/timecode/frame") == "186197"

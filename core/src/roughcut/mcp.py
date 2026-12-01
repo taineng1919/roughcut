@@ -1055,6 +1055,7 @@ TOOLS = (
                 "edit_version_id": _WORKFLOW_ID_SCHEMA,
                 "expected_revision": {"type": "integer", "minimum": 0},
                 "route": {"type": "string", "enum": ["fcpxml", "fcp7_xml"]},
+                "target_nle": {"type": "string", "enum": ["final_cut", "davinci_resolve"]},
                 "destination": {"type": "string", "minLength": 1},
                 "alignment_artifact_id": {
                     "oneOf": [{"type": "string", "minLength": 1}, {"type": "null"}]
@@ -2104,7 +2105,7 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
             _reject_unexpected_arguments(
                 arguments,
                 "project_path", "run_id", "action_id", "edit_version_id",
-                "expected_revision", "route", "destination", "alignment_artifact_id",
+                "expected_revision", "route", "destination", "alignment_artifact_id", "target_nle",
             )
             if "alignment_artifact_id" not in arguments:
                 raise ValueError("alignment_artifact_id is required")
@@ -2120,6 +2121,10 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
                 route=_string_argument(arguments, "route"),
                 destination=_string_argument(arguments, "destination"),
                 alignment_artifact_id=alignment_artifact_id,
+                target_nle=(
+                    _string_argument(arguments, "target_nle")
+                    if "target_nle" in arguments else "final_cut"
+                ),
             )
             payload = health()
             payload.update(outcome.to_dict())

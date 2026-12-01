@@ -32,3 +32,27 @@ def make_50p_movie(path: Path, *, auxiliary: bool = False) -> None:
     assert contents[counter:counter + 4] == struct.pack(">i", 180_002)
     contents[counter:counter + 4] = struct.pack(">i", 90_001)
     path.write_bytes(contents)
+
+
+def sony_rtmd_movie(timecode: tuple[int, int, int, int, int], *, co64: bool = False) -> bytes:
+    """Build an ISO BMFF fixture with its first timed-metadata sample in mdat."""
+    def atom(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I4s", len(body) + 8, kind) + body
+
+    def track(handler: bytes, sample: bytes, padding: int, table: bytes = b"") -> bytes:
+        stsd = atom(b"stsd", struct.pack(">II", 0, 1)
+                    + atom(sample, bytes(6) + b"\x00\x01" + bytes(padding)))
+        dref = atom(b"dref", struct.pack(">II", 0, 1) + atom(b"url ", struct.pack(">I", 1)))
+        info = atom(b"minf", atom(b"dinf", dref) + atom(b"stbl", stsd + table))
+        return atom(b"trak", atom(b"mdia", atom(b"hdlr", bytes(8) + handler) + info))
+
+    ftyp = atom(b"ftyp", b"isom" + bytes(4) + b"isom")
+    packet = b"\x00\x1c" + bytes(11) + bytes(timecode) + bytes(10)
+    width = 8 if co64 else 4
+    table = atom(b"stsc", struct.pack(">IIIII", 0, 1, 1, 2, 1))
+    table += atom(b"stsz", struct.pack(">IIIII", 0, 0, 2, len(packet), len(packet)))
+    table += atom(b"co64" if co64 else b"stco", struct.pack(">II", 0, 1)
+                  + (len(ftyp) + 8).to_bytes(width, "big"))
+    movie = track(b"vide", b"avc1", 70) + track(b"soun", b"mp4a", 20)
+    movie += track(b"meta", b"rtmd", 0, table)
+    return ftyp + atom(b"mdat", packet + packet) + atom(b"moov", movie)

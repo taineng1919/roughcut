@@ -369,3 +369,26 @@ def test_supported_self_contained_data_reference_forms(
     result = inspect_source_timecode(path, RationalRate(50, 1))
     assert result.status == ("known_origin" if handler == b"tmcd" else "confirmed_absent")
     assert result.require_origin() == (5_513_332_800 if handler == b"tmcd" else 0)
+
+
+@pytest.mark.parametrize("co64", [False, True])
+def test_sony_rtmd_origin_is_opt_in_and_uses_the_verified_frame_rate(tmp_path, co64):
+    from nle_synthetic_media import sony_rtmd_movie
+
+    path = tmp_path / "camera.mp4"
+    path.write_bytes(sony_rtmd_movie((1, 2, 3, 0, 47), co64=co64))
+    rate = RationalRate(50, 1)
+    assert inspect_source_timecode(path, rate).origin_ticks == 0
+    resolution = inspect_source_timecode(path, rate, prefer_rtmd=True)
+    assert resolution.origin_ticks == (3_723 * 50 + 47) * 2_400
+
+
+@pytest.mark.parametrize("timecode", [(0, 60, 0, 0, 0), (0, 1, 0, 1, 0), (0, 0, 0, 0, 50)])
+def test_sony_rtmd_unsupported_timecode_never_defaults_to_zero(tmp_path, timecode):
+    from nle_synthetic_media import sony_rtmd_movie
+
+    path = tmp_path / "camera.mp4"
+    path.write_bytes(sony_rtmd_movie(timecode))
+    result = inspect_source_timecode(path, RationalRate(50, 1), prefer_rtmd=True)
+    assert result.status == "unsupported"
+    assert result.origin_ticks is None

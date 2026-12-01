@@ -119,6 +119,14 @@ clipitem ID 和 A/V links 保持不变。
   占位媒体单独保持显式 0。不使用文件名、扩展名、厂商品牌、私有 RTMD、ffprobe tags 或
   container start 推断 Final Cut 时间码。探测直接读取文件，不启动外部媒体程序；若未来
   采用外部工具，仍须通过现有 runtime binding，并有独立的 Final Cut 坐标证据。
+- 可选 `target_nle` 接受 `final_cut`（默认）和 `davinci_resolve`。Final Cut 沿用
+  既有源起点，包括无标准 tmcd 的 Sony RTMD 封装使用零起点。达芬奇目标识别受支持的
+  ISO BMFF `rtmd` 样本描述，从第一条本地样本读取内嵌时码，按已验证的整数源帧率
+  转换非 drop-frame 起点。两条导出路线使用同一起点。缺损或歧义的 RTMD 返回结构化错误。
+  无 RTMD 的来源继续使用标准 tmcd 或确认无时码后的零起点。
+- 达芬奇请求的 `request_hash` 另绑定 `target_nle` 和
+  `source_origin_policy=sony_rtmd_first_sample_v1`。历史回执按默认目标读回。同一
+  action 从一个目标改到另一个目标会报冲突，切换目标需使用新 action 和目标路径。
 - 支持边界与失败行为见下表。这里的“支持”指安全的 origin 解析规则与合成回归，
   不扩展本文开头的 target-NLE/version 实机验收声明。任何 unknown/unsupported 会在
   发布 XML/receipt 前终止，错误码分别是 `nle_export_source_timecode_unknown` 与
@@ -265,8 +273,8 @@ only that representation projection; it does not alter the canonical truth.
 FCP7 的实际文件局部帧从 `in/out` 读回，FCPXML 从 `start` 减源时码 origin 再加
 `duration`。两者在同一已支持 50p 用例的读回帧位置相同。
 
-对轨残差是可信验证窗对代表偏移的实测最大偏差，Correlation v2/v3 上限为
-2,400 ticks。历史 Correlation 使用已有的聚类跨度作为保守估计。导出量化误差是
+对轨残差是可信验证窗对代表偏移的实测最大偏差，Correlation v2/v3 与 v4 兜底上限为
+2,400 ticks。Correlation v1 证据使用已有的聚类跨度作为保守估计。导出量化误差是
 实际序列化后主副源映射在同一序列位置的相对偏差，与已持久化的代表偏移相比较。
 FCP7/FCPXML 各自量化误差最多 1,200 ticks（半个 50p 源帧），且 50p 同帧率满足
 `对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25/50 已覆盖的混帧组合额外检查
@@ -329,11 +337,11 @@ roughcut approve-nle-export \
   --project <path> --run-id <id> --action-id <id> \
   --edit-version-id <id> --expected-revision <revision> \
   --route <fcpxml|fcp7_xml> --destination <path> \
-  [--alignment-artifact-id <id>] --json
+  [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] --json
 ```
 
-MCP 等价工具为 `approve_nle_export`，使用相同字段和 closed schema；省略
-`alignment_artifact_id` 等价于 JSON `null`，但多机位 run 必须提供非空 exact ID。入口
+MCP 等价工具为 `approve_nle_export`，显式传 `alignment_artifact_id`。单机位传 JSON
+`null`，多机位传非空 exact ID。CLI 可省略单机位的 `--alignment-artifact-id`。入口
 不接受版本选择、绝对 source locator、rendered MP4、ParallelRender ref、native
 multicam 或 vendor 私有字段。
 

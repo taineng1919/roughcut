@@ -108,6 +108,7 @@ class NlePreparedExport:
     exporter_profile: str
     request: dict[str, object]
     request_hash: str
+    target_nle: str = "final_cut"
     placeholder_deliveries: tuple[NlePlaceholderDelivery, ...] = ()
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...] = ()
 
@@ -295,10 +296,13 @@ def prepare_nle_export(
     route: str,
     destination: str | Path,
     alignment_artifact_id: str | None,
+    target_nle: str = "final_cut",
 ) -> NlePreparedExport:
     """Load and validate all Core truth, returning an unwritten export basis."""
 
     _validate_route(route)
+    if target_nle not in ("final_cut", "davinci_resolve"):
+        raise _error("nle_export_invalid_arguments", "target_nle is invalid")
     _validate_safe_action_id(action_id)
     _validate_safe_action_id(run_id)
     _validate_safe_action_id(edit_version_id)
@@ -387,6 +391,7 @@ def prepare_nle_export(
         alignment=alignment,
         placeholder_bindings=bindings,
         frame_rate=timeline.frame_rate,
+        target_nle=target_nle,
     )
     return NlePreparedExport(
         project=project,
@@ -401,6 +406,7 @@ def prepare_nle_export(
         exporter_profile=NLE_EXPORT_PROFILES[route],
         request=request,
         request_hash=nle_export_request_hash(request),
+        target_nle=target_nle,
         placeholder_deliveries=deliveries,
         placeholder_bindings=bindings,
     )
@@ -414,15 +420,19 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
         for clip in track.clips:
             if clip.source_id in evidence or clip.source_id not in source_ids:
                 continue
+            prefer_rtmd = prepared.target_nle == "davinci_resolve"
             resolution = inspect_source_timecode(
-                clip.source_locator, clip.source_nominal_frame_rate, clip.media_types
+                clip.source_locator, clip.source_nominal_frame_rate, clip.media_types,
+                **({"prefer_rtmd": True} if prefer_rtmd else {}),
             )
             same_50p_video = (
                 prepared.timeline.frame_rate.ticks_per_frame == 2400
                 and clip.source_nominal_frame_rate is not None
                 and clip.source_nominal_frame_rate.ticks_per_frame == 2400
             )
-            if resolution.origin_ticks is None and (prepared.route == "fcpxml" or same_50p_video):
+            if resolution.origin_ticks is None and (
+                prepared.route == "fcpxml" or same_50p_video or prefer_rtmd
+            ):
                 raise NleHandoffError(
                     f"nle_export_source_timecode_{resolution.status}",
                     f"Source {clip.source_display_name!r} ({clip.source_id!r}): {resolution.reason}",
@@ -502,6 +512,7 @@ def approve_nle_export(
     route: str,
     destination: str | Path,
     alignment_artifact_id: str | None,
+    target_nle: str = "final_cut",
 ) -> NleExportOutcome:
     """Approve and atomically publish one exact NLE handoff file."""
 
@@ -516,6 +527,7 @@ def approve_nle_export(
             route=route,
             destination=destination,
             alignment_artifact_id=alignment_artifact_id,
+            target_nle=target_nle,
         )
 
 
@@ -529,6 +541,7 @@ def _approve_nle_export_locked(
     route: str,
     destination: str | Path,
     alignment_artifact_id: str | None,
+    target_nle: str,
 ) -> NleExportOutcome:
     from roughcut.adapters.nle_export_store import NleExportStore
 
@@ -557,6 +570,7 @@ def _approve_nle_export_locked(
             route=route,
             destination=canonical_destination,
             alignment_artifact_id=alignment_artifact_id,
+            target_nle=target_nle,
         )
         legacy_request = dict(prepared.request)
         legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY
@@ -586,6 +600,7 @@ def _approve_nle_export_locked(
         route=route,
         destination=canonical_destination,
         alignment_artifact_id=alignment_artifact_id,
+        target_nle=target_nle,
     )
     if os.path.lexists(prepared.destination):
         raise _error(
@@ -1046,6 +1061,7 @@ def _request_projection(
     alignment: MulticamAlignmentArtifact | None,
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...],
     frame_rate: RationalRate,
+    target_nle: str = "final_cut",
 ) -> dict[str, object]:
     request: dict[str, object] = {
         "schema_version": NLE_EXPORT_SCHEMA_VERSION,
@@ -1076,6 +1092,9 @@ def _request_projection(
             }
         ),
     }
+    if target_nle == "davinci_resolve":
+        request["target_nle"] = target_nle
+        request["source_origin_policy"] = "sony_rtmd_first_sample_v1"
     if placeholder_bindings:
         # Placing-only addition when placeholder media really exists keeps the
         # request hash of projects without unrecorded narration unchanged.
