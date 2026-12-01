@@ -7,7 +7,7 @@ import platform
 from roughcut import __version__
 
 SCHEMA_VERSION = 1
-TOOL_SCHEMA_VERSION = 32
+TOOL_SCHEMA_VERSION = 33
 
 
 def source_commit() -> str | None:

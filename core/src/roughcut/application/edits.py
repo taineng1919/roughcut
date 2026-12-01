@@ -762,6 +762,7 @@ def _validate_changed_clips(
             clips,
             require_canonical_text=allow_editorial_display,
             allow_editorial_display=allow_editorial_display,
+            video_duration_ticks=source.probe.video_duration_ticks,
         )
         return
     sources = {
@@ -808,6 +809,7 @@ def _validate_changed_proposal_clips(
             clips,
             require_canonical_text=True,
             allow_editorial_display=allow_editorial_display,
+            video_duration_ticks=source.probe.video_duration_ticks,
         )
         return
     sources = {

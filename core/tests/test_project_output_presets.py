@@ -95,8 +95,9 @@ def test_project_create_rejects_any_preset_outside_the_public_pair(
         create_project(tmp_path / f"invalid-{preset or 'empty'}", "无效", output_preset=preset)
 
 
+@pytest.mark.parametrize("frame_rate", [None, 50])
 def test_cli_and_mcp_project_create_share_portrait_preset_and_current_schema(
-    tmp_path: Path,
+    tmp_path: Path, frame_rate: int | None,
 ) -> None:
     cli_path = tmp_path / "CLI 竖版"
     process = subprocess.run(
@@ -111,6 +112,7 @@ def test_cli_and_mcp_project_create_share_portrait_preset_and_current_schema(
             "CLI 竖版",
             "--output-preset",
             "portrait_1080p",
+            *(["--frame-rate", str(frame_rate)] if frame_rate is not None else []),
             "--json",
         ],
         check=False,
@@ -133,14 +135,18 @@ def test_cli_and_mcp_project_create_share_portrait_preset_and_current_schema(
                     "project_path": str(mcp_path),
                     "name": "MCP 竖版",
                     "output_preset": "portrait_1080p",
+                    **({"frame_rate": frame_rate} if frame_rate is not None else {}),
                 },
             },
         }
     )
     assert response is not None
     mcp_project = _project_payload(response)
-    assert cli_payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 32
+    assert cli_payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 33
     assert mcp_project["settings"] == cli_payload["project"]["settings"]
+    assert cli_payload["project"]["settings"]["frame_rate"] == {
+        "numerator": frame_rate or 25, "denominator": 1,
+    }
     project_tool = next(tool for tool in TOOLS if tool["name"] == "project_create")
     assert project_tool["inputSchema"]["properties"]["output_preset"] == {
         "type": "string",

@@ -144,7 +144,7 @@ def test_mcp_content_draft_block_union_matches_submit_draft_shape() -> None:
         for branch in branches
     }
     assert fields_by_kind == {
-        "source_excerpt": {"block_id", "kind", "refs", "canonical_text"},
+        "source_excerpt": {"block_id", "kind", "refs", "canonical_text", "continuous_ranges"},
         "narration": {
             "block_id",
             "kind",

@@ -1,3 +1,4 @@
+import { formatReviewTime } from "./roughcut-model";
 import { ticksToSeconds } from "./player";
 import { copyDraftAgentHandoff } from "./agent-handoff";
 import {
@@ -25,7 +26,7 @@ import {
   DraftSelectionGeneration,
   type DraftSelectionToken,
 } from "./draft-selection-generation";
-import { DraftPlaybackQueue } from "./draft-playback";
+import { DraftPlaybackQueue, formatPlaybackPause } from "./draft-playback";
 import {
   PuncSession,
   PUNCTUATION_NON_PUNCTUATION_MESSAGE,
@@ -493,6 +494,12 @@ export class WorkflowReviewController {
         this.degradedPromptOperation = null;
         this.renderInteractionState();
       }
+    });
+    document.getElementById("draft-player-sequence")?.addEventListener("click", () => {
+      this.playback.replaceDraft(this.requireSnapshot().blocks ?? []);
+      this.playerExpanded = true;
+      this.renderPlayer();
+      this.activateCurrentPlayback(true);
     });
     element<HTMLButtonElement>("draft-player-toggle").addEventListener(
       "click",
@@ -1915,7 +1922,8 @@ export class WorkflowReviewController {
         this.onStatus("正文拖放不能跨解说或章节标题。", true);
         return null;
       }
-      const blockIds = this.selectionBlockIds(selection.response);
+      const blockIds = [...new Set(this.selectedDraftBlockIds(selection.response))]
+        .filter((id) => id !== undefined);
       if (blockIds.length === 0) return null;
       return {
         generation,
@@ -2173,7 +2181,7 @@ export class WorkflowReviewController {
         this.correspondences = draftCorrespondences(resultSelection.response);
         this.correspondenceIndex = 0;
         this.renderCorrespondenceNavigation();
-        this.preparePlayback(resultSelection.response.resolution.refs);
+        this.preparePlayback(resultSelection.response);
       } else {
         this.correspondences = [];
         this.correspondenceIndex = 0;
@@ -2306,31 +2314,22 @@ export class WorkflowReviewController {
       : false;
   }
 
-  private selectionBlockIds(selection: DraftEditorSelectionResponse): string[] {
+  private selectedDraftBlockIds(selection: DraftEditorSelectionResponse): (string | undefined)[] {
     const paragraphs = this.requireSnapshot().paragraphs;
-    const order = paragraphs.map((paragraph) => paragraph.paragraph_id);
-    const anchor = selection.display_range.anchor;
-    const focus = selection.display_range.focus;
-    const anchorIndex = order.indexOf(anchor.paragraph_id);
-    const focusIndex = order.indexOf(focus.paragraph_id);
-    if (anchorIndex < 0 || focusIndex < 0) return [];
-    const [start, end] = anchorIndex < focusIndex
-      || (anchorIndex === focusIndex && anchor.character_offset <= focus.character_offset)
-      ? [anchor, focus]
-      : [focus, anchor];
-    const startIndex = order.indexOf(start.paragraph_id);
-    const endIndex = order.indexOf(end.paragraph_id);
-    const ids: string[] = [];
+    const { anchor, focus } = selection.display_range;
+    const [start, end] = selection.resolution.direction === "forward" ? [anchor, focus] : [focus, anchor];
+    const startIndex = paragraphs.findIndex((paragraph) => paragraph.paragraph_id === start.paragraph_id);
+    const endIndex = paragraphs.findIndex((paragraph) => paragraph.paragraph_id === end.paragraph_id);
+    if (startIndex < 0 || endIndex < 0) return [];
+    const ids: (string | undefined)[] = [];
     for (let index = startIndex; index <= endIndex; index += 1) {
       const paragraph = paragraphs[index]!;
       if (paragraph.kind !== SOURCE_EXCERPT_KIND) continue;
-      const from = paragraph.paragraph_id === start.paragraph_id ? start.character_offset : 0;
-      const to = paragraph.paragraph_id === end.paragraph_id
-        ? end.character_offset
-        : Array.from(paragraph.text).length;
+      const from = index === startIndex ? start.character_offset : 0;
+      const to = index === endIndex ? end.character_offset : Infinity;
       for (const run of paragraph.source_runs) {
-        if (run.block_id === undefined || run.end_offset <= from || to <= run.start_offset) continue;
-        if (ids[ids.length - 1] !== run.block_id) ids.push(run.block_id);
+        if (run.end_offset <= from || to <= run.start_offset) continue;
+        ids.push(run.block_id);
       }
     }
     return ids;
@@ -2922,7 +2921,7 @@ export class WorkflowReviewController {
         acceptedDegraded: !response.resolution.degraded,
       });
       window.getSelection()?.removeAllRanges();
-      this.preparePlayback(response.resolution.refs);
+      this.preparePlayback(response);
       this.patchParagraphs(DRAFT_SURFACE, previousDraftSelection);
       this.patchParagraphs(SOURCE_SURFACE, previousSourceSelection);
       this.patchParagraphs(surface, this.selectionParagraphIds(surface));
@@ -3049,8 +3048,12 @@ export class WorkflowReviewController {
     }
   }
 
-  private preparePlayback(refs: ResolvedSelectionRef[]): void {
-    this.playback.replace(refs);
+  private preparePlayback(selection: DraftEditorSelectionResponse): void {
+    const draft = selection.surface === DRAFT_SURFACE ? {
+      blockIds: this.selectedDraftBlockIds(selection),
+      blocks: this.requireSnapshot().blocks ?? [],
+    } : undefined;
+    this.playback.replace(selection.resolution.refs, draft);
     this.renderPlayer();
   }
 
@@ -3077,10 +3080,14 @@ export class WorkflowReviewController {
     toggle.setAttribute("aria-expanded", String(this.playerExpanded));
     toggle.textContent = this.playerExpanded ? "收起播放器" : "展开播放器";
     const segments = this.playback.all;
+    const sequence = document.getElementById("draft-player-sequence");
+    if (sequence !== null) sequence.hidden = !this.hasContinuousSpeech();
+    const includedGapTicks = segments.reduce((total, segment) => total + (segment.includedGapTicks ?? 0), 0);
+    const pause = formatPlaybackPause(includedGapTicks);
     const sourceCount = new Set(segments.map((segment) => segment.sourceId)).size;
     element<HTMLElement>(DRAFT_PLAYER_CAPTION_ID).textContent = segments.length === 0
       ? "选择有时码的文字后可播放"
-      : `${segments.length} 段 · ${sourceCount} 个素材 · 按初稿顺序试听`;
+      : `${segments.length} 段 · ${sourceCount} 个素材 · 按初稿顺序试听${pause}`;
   }
 
   private activateCurrentPlayback(autoplay: boolean): void {
@@ -3106,8 +3113,9 @@ export class WorkflowReviewController {
     } else {
       player.addEventListener(LOADED_METADATA_EVENT, seekAndMaybePlay, { once: true });
     }
+    const pause = formatPlaybackPause(segment.includedGapTicks ?? 0);
     element<HTMLElement>(DRAFT_PLAYER_CAPTION_ID).textContent =
-      `${this.playback.currentIndex + 1}/${this.playback.all.length} · ${source.display_name} · ${formatDuration(segment.startTicks)}–${formatDuration(segment.endTicks)}`;
+      `${this.playback.currentIndex + 1}/${this.playback.all.length} · ${source.display_name} · ${formatReviewTime(segment.startTicks)}–${formatReviewTime(segment.endTicks)}${pause}`;
     element<HTMLElement>("draft-media-error").hidden = true;
   }
 
@@ -3398,12 +3406,19 @@ export class WorkflowReviewController {
     }
   }
 
+  private hasContinuousSpeech(): boolean {
+    return (this.requireSnapshot().blocks ?? []).some(
+      (block) => block.kind === "source_excerpt" && (block.continuous_ranges?.length ?? 0) > 0,
+    );
+  }
+
   private renderConfirm(): void {
     const snapshot = this.requireSnapshot();
     const button = element<HTMLButtonElement>("draft-confirm");
     const confirmed = snapshot.candidate.confirmed_by_user;
     const unrecorded = snapshot.candidate.has_unrecorded_narration;
-    button.disabled = this.view.locked || this.busy;
+    const duration = this.hasContinuousSpeech() ? snapshot.duration_acceptance : undefined;
+    button.disabled = this.view.locked || this.busy || duration?.status === "over_target";
     button.textContent = this.proposalRetryRequired
       ? "重新生成粗剪预览"
       : confirmed
@@ -3417,6 +3432,9 @@ export class WorkflowReviewController {
       : confirmed
         ? "将从这版已确认初稿生成待审阅粗剪；不会自动采用或渲染。"
         : "确认后生成待审阅粗剪；不会自动采用、正式渲染或导出。";
+    if (duration !== undefined) {
+      copy.textContent += ` 初稿总时长 ${formatReviewTime(duration.actual_duration_ticks)}，上限 ${formatReviewTime(duration.accepted_upper_bound_ticks)}。`;
+    }
     const stale = element<HTMLElement>("draft-stale");
     stale.hidden = !this.view.locked;
     if (this.lockReason !== null) {

@@ -1,8 +1,4 @@
-"""Bounded, read-only extraction of a standard QuickTime tmcd source origin.
-
-Only a single, unshifted timecode sample is supported. Private camera metadata
-(e.g. RTMD), formatted timecode tags and container timestamps are not origins.
-"""
+"""Bounded QuickTime tmcd and opt-in Sony RTMD source-origin extraction."""
 
 from __future__ import annotations
 
@@ -144,6 +140,8 @@ def _inspect_quicktime(
     reader: _Reader,
     source_rate: RationalRate | None,
     expected_media_types: tuple[str, ...] | None = None,
+    *,
+    prefer_rtmd: bool = False,
 ) -> SourceTimecodeResolution:
     top = reader.atoms(0, reader.size)
     movies = [atom for atom in top if atom.kind == b"moov"]
@@ -156,6 +154,7 @@ def _inspect_quicktime(
     ):
         raise _invalid("fragmented QuickTime/ISO BMFF is not supported")
     tracks = []
+    rtmd_tracks = []
     media_types: set[str] = set()
     for track in movie_children:
         if track.kind != b"trak":
@@ -171,28 +170,53 @@ def _inspect_quicktime(
         if kind == b"tmcd":
             tracks.append((children, media))
         else:
-            _validate_non_timecode_descriptions(reader, media, kind)
+            descriptions = _validate_non_timecode_descriptions(reader, media, kind)
+            if prefer_rtmd and kind in {b"meta", b"mdta"} and b"rtmd" in descriptions:
+                if descriptions != [b"rtmd"]:
+                    raise _invalid("ambiguous Sony RTMD sample descriptions")
+                rtmd_tracks.append((children, media))
             if kind in {b"vide", b"soun"}:
                 media_types.add("video" if kind == b"vide" else "audio")
     if not media_types:
         raise _invalid("movie has no verified audio/video tracks")
     if expected_media_types is not None and media_types != set(expected_media_types):
         raise _invalid("container audio/video tracks differ from verified source media types")
-    if not tracks:
+    if tracks:
+        if len(tracks) != 1:
+            raise _invalid("multiple timecode tracks")
+        timecode_track, media = tracks[0]
+        _validate_edits(reader, timecode_track)
+        table = _local_sample_table(reader, media)
+        if source_rate is None:
+            raise _invalid("standard timecode requires a verified nominal source frame rate")
+        tmcd_origin = _sample_origin(reader, table, top, source_rate)
+        if rtmd_tracks:
+            if len(rtmd_tracks) != 1 or "video" not in media_types:
+                raise _invalid("ambiguous Sony RTMD track or missing video")
+            rtmd_track, rtmd_media = rtmd_tracks[0]
+            _validate_edits(reader, rtmd_track)
+            rtmd_origin = _rtmd_origin(
+                reader, _local_sample_table(reader, rtmd_media), top, source_rate
+            )
+            if rtmd_origin != tmcd_origin:
+                raise _invalid("conflicting tmcd and Sony RTMD origins")
         return SourceTimecodeResolution(
-            "confirmed_absent", 0, "QuickTime/ISO BMFF has no standard timecode track"
+            "known_origin",
+            tmcd_origin,
+            "standard QuickTime tmcd sample",
         )
-    if len(tracks) != 1:
-        raise _invalid("multiple timecode tracks")
-    timecode_track, media = tracks[0]
-    _validate_edits(reader, timecode_track)
-    table = _local_sample_table(reader, media)
-    if source_rate is None:
-        raise _invalid("standard timecode requires a verified nominal source frame rate")
+    if rtmd_tracks:
+        if len(rtmd_tracks) != 1 or "video" not in media_types:
+            raise _invalid("ambiguous Sony RTMD track or missing video")
+        rtmd_track, media = rtmd_tracks[0]
+        _validate_edits(reader, rtmd_track)
+        return SourceTimecodeResolution(
+            "known_origin",
+            _rtmd_origin(reader, _local_sample_table(reader, media), top, source_rate),
+            "Sony RTMD first timed-metadata sample",
+        )
     return SourceTimecodeResolution(
-        "known_origin",
-        _sample_origin(reader, table, top, source_rate),
-        "standard QuickTime tmcd sample",
+        "confirmed_absent", 0, "QuickTime/ISO BMFF has no standard timecode track"
     )
 
 
@@ -271,7 +295,9 @@ def _local_sample_table(reader: _Reader, media: list[_Atom]) -> list[_Atom]:
     return reader.children(_one(info, b"stbl"))
 
 
-def _validate_non_timecode_descriptions(reader: _Reader, media: list[_Atom], kind: bytes) -> None:
+def _validate_non_timecode_descriptions(
+    reader: _Reader, media: list[_Atom], kind: bytes,
+) -> list[bytes]:
     table = _local_sample_table(reader, media)
     stsd = _one(table, b"stsd")
     if stsd.end - stsd.payload < 8:
@@ -291,6 +317,7 @@ def _validate_non_timecode_descriptions(reader: _Reader, media: list[_Atom], kin
             raise _invalid("truncated audio/video or metadata sample description")
         if reader.read(entry.payload, 8) != bytes(6) + b"\x00\x01":
             raise _invalid("invalid or external sample description reference")
+    return [entry.kind for entry in entries]
 
 
 def _validate_edits(reader: _Reader, track: list[_Atom]) -> None:
@@ -325,7 +352,11 @@ def _sample_origin(
     if reserved or flags & ~0x7 or not scale or not duration or not frames:
         raise _invalid("unsupported timecode format flags or rate")
     rate = Fraction(scale, duration)
-    if rate != Fraction(source_rate.numerator, source_rate.denominator):
+    video_rate = Fraction(source_rate.numerator, source_rate.denominator)
+    if flags & 1 and video_rate == 50:
+        raise _invalid("drop-frame timecode is unsupported on 50p video")
+    half_rate_50p = video_rate == 50 and rate == 25
+    if rate != video_rate and not half_rate_50p:
         raise _invalid("timecode rate differs from source rate")
     if frames != (rate.numerator + rate.denominator - 1) // rate.denominator:
         raise _invalid("inconsistent timecode frame count")
@@ -360,3 +391,66 @@ def _sample_origin(
     if ticks.denominator != 1:
         raise _invalid("timecode origin is not representable in ticks")
     return ticks.numerator
+
+def _rtmd_origin(
+    reader: _Reader, table: list[_Atom], top: list[_Atom], rate: RationalRate | None,
+) -> int:
+    # ISO BMFF sample tables provide the first local packet. We only need their
+    # fixed headers and first entries, even for several hours of metadata.
+    if rate is None or rate.denominator != 1:
+        raise _invalid("Sony RTMD requires a verified integer source frame rate")
+
+    def first_fields(kind: bytes, header_size: int, entry_size: int) -> bytes:
+        atom = _one(table, kind)
+        if atom.end - atom.payload < header_size + entry_size:
+            raise _invalid("truncated Sony RTMD sample table")
+        data = reader.read(atom.payload, header_size + entry_size)
+        if data[:4] != bytes(4):
+            raise _invalid("unsupported Sony RTMD sample table version")
+        return data
+
+    mapping = first_fields(b"stsc", 8, 12)
+    count, first_chunk, samples_per_chunk, description = struct.unpack(">IIII", mapping[4:])
+    stsc = _one(table, b"stsc")
+    if (
+        not count or stsc.end - stsc.payload != 8 + count * 12
+        or first_chunk != 1 or not samples_per_chunk or description != 1
+    ):
+        raise _invalid("invalid Sony RTMD sample-to-chunk mapping")
+
+    size_table = _one(table, b"stsz")
+    if size_table.end - size_table.payload < 12:
+        raise _invalid("truncated Sony RTMD sample sizes")
+    flags, sample_size, count = struct.unpack(">III", reader.read(size_table.payload, 12))
+    if flags or count < samples_per_chunk:
+        raise _invalid("invalid Sony RTMD sample count")
+    if size_table.end - size_table.payload != 12 + (0 if sample_size else count * 4):
+        raise _invalid("invalid Sony RTMD sample size table")
+    if not sample_size:
+        sample_size = int.from_bytes(reader.read(size_table.payload + 12, 4), "big")
+
+    chunks = [atom for atom in table if atom.kind in {b"stco", b"co64"}]
+    if len(chunks) != 1:
+        raise _invalid("ambiguous Sony RTMD chunk offsets")
+    chunk = chunks[0]
+    width = 4 if chunk.kind == b"stco" else 8
+    data = first_fields(chunk.kind, 8, width)
+    count = int.from_bytes(data[4:8], "big")
+    if not count or chunk.end - chunk.payload != 8 + count * width:
+        raise _invalid("invalid Sony RTMD chunk offset table")
+    offset = int.from_bytes(data[8:], "big")
+    if sample_size < 28 or not any(
+        atom.kind == b"mdat" and atom.payload <= offset
+        and offset + sample_size <= atom.end for atom in top
+    ):
+        raise _invalid("Sony RTMD sample is outside media data")
+
+    # Same binary hour/minute/second/drop/frame fields as FFmpeg mov_read_rtmd_track.
+    header = reader.read(offset, 28)
+    hours, minutes, seconds, drop, frame = header[13:18]
+    if (
+        header[:2] != b"\x00\x1c" or drop or hours >= 24 or minutes >= 60
+        or seconds >= 60 or frame >= rate.numerator
+    ):
+        raise _invalid("unsupported Sony RTMD header or drop-frame timecode")
+    return ((hours * 60 + minutes) * 60 + seconds) * TICKS_PER_SECOND + frame * rate.ticks_per_frame

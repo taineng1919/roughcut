@@ -196,6 +196,7 @@ def _minimal_payload_from_raw(
     *,
     against_path: str,
     expected_sample_rate: int,
+    include_peak_heights: bool = False,
 ) -> dict[str, object]:
     """Validate the pinned recognize shape, then discard non-contract fields."""
     if result is None:
@@ -251,6 +252,7 @@ def _minimal_payload_from_raw(
                 for item in offsets
             ],
             "sample_rate": int(sample_rate),
+            **({"peak_heights": [float(value) for value in confidence]} if include_peak_heights else {}),
         }
     }
 
@@ -269,6 +271,7 @@ def main() -> int:
     )
     parser.add_argument("--max-raw-candidates", type=int)
     parser.add_argument("--expected-config", required=True)
+    parser.add_argument("--include-peak-heights", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -291,6 +294,7 @@ def main() -> int:
             result,
             against_path=args.against_wav,
             expected_sample_rate=expected_config["sample_rate"],
+            include_peak_heights=args.include_peak_heights,
         )
     output_bytes = _bounded_output_bytes(
         payload,

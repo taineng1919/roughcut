@@ -75,10 +75,13 @@ export function validateReviewTrim(
   clips: readonly Clip[],
 ): void {
   if (operation.type !== "trim") throw new Error("当前操作不是片段边界调整");
-  if (segment === undefined) throw new Error("无法读取当前片段的原话边界");
+  const approvedRefs = clip.source_refs?.refs;
+  const start = approvedRefs?.[0]?.start_ticks ?? segment?.start_ticks;
+  const end = approvedRefs?.at(-1)?.end_ticks ?? segment?.end_ticks;
+  if (start === undefined || end === undefined) throw new Error("无法读取当前片段的原话边界");
   if (
-    operation.source_in_ticks < segment.start_ticks
-    || operation.source_out_ticks > segment.end_ticks
+    operation.source_in_ticks < start
+    || operation.source_out_ticks > end
   ) {
     throw new Error("调整不能超出这段原话的可用范围");
   }

@@ -133,7 +133,7 @@ def _transcript(source_id: str, transcript_id: str, texts: tuple[str, ...]) -> T
     )
 
 
-def _fixture(tmp_path: Path) -> dict[str, object]:
+def _fixture(tmp_path: Path, *, playable_audio: bool = False) -> dict[str, object]:
     root = tmp_path / "content-draft-project"
     project = create_project(root, "Content Draft")
     media_dir = tmp_path / "fixture-media"
@@ -147,7 +147,18 @@ def _fixture(tmp_path: Path) -> dict[str, object]:
     for source_id, transcript in transcripts.items():
         media_path = media_dir / f"{source_id}.wav"
         _write_wav(media_path)
-        sources.append(_source(source_id, media_path))
+        source = _source(source_id, media_path)
+        if playable_audio:
+            from roughcut.application.sources import fingerprint_file
+
+            with wave.open(str(media_path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(16_000)
+                tone = b"\x20\x20" * 20 + b"\xe0\xdf" * 20
+                output.writeframes(tone * 400 + bytes(1_280) + tone * 1_584)
+            source = replace(source, fingerprint=fingerprint_file(media_path))
+        sources.append(source)
         write_new_json(
             root / "transcripts" / source_id / f"{transcript.transcript_version_id}.json",
             transcript.to_dict(),
@@ -157,6 +168,7 @@ def _fixture(tmp_path: Path) -> dict[str, object]:
     prepared = replace(
         project,
         revision=1,
+        settings={**project.settings, "width": 160, "height": 90} if playable_audio else project.settings,
         sources=tuple(sources),
         active_transcript_versions={
             source_id: transcript.transcript_version_id
@@ -3003,3 +3015,248 @@ def test_duration_acceptance_public_readback_rederives_for_ref_changes_and_is_de
     ).to_dict()
     assert stale_payload["status"] == "stale"
     assert stale_payload["duration_acceptance"] == initial_payload["duration_acceptance"]
+
+
+def test_explicit_continuous_speech_keeps_a_40ms_pause(tmp_path: Path) -> None:
+    from roughcut.application import draft_editor
+    from roughcut.application.content_drafts import prepare_confirmed_content_draft
+    from roughcut.application.preview import load_review_snapshot
+    from roughcut.application.renders import prepare_render_plan, render_roughcut
+
+    root = _fixture(tmp_path, playable_audio=True)["root"]
+    transcript_path = root / "transcripts/src_a/tr_a.json"
+    transcript = json.loads(transcript_path.read_text())
+    transcript["segments"][1]["start_ticks"] += 4_800
+    transcript_path.write_text(json.dumps(transcript))
+    first = _ref("src_a", "tr_a")
+    second = {**_ref("src_a", "tr_a", 2), "start_ticks": 124_800}
+    block = {
+        **_source_block(text="甲素材第一句。\n甲素材第二句。"),
+        "refs": [first, second],
+        "continuous_ranges": [
+            {"version": 1, "first_ref": 0, "ref_count": 2, "start_ticks": 0, "end_ticks": 240_000}
+        ],
+    }
+    draft = create_content_draft(
+        root,
+        parent_draft_id=None,
+        source_bindings=_bindings("src_a"),
+        brief_id="brief_content",
+        context_hash=_context_hash(root, 1, "src_a"),
+        blocks=[block],
+        expected_revision=1,
+    ).content_draft
+    snapshot = load_draft_editor_snapshot(
+        root, source_bindings=_bindings("src_a"), content_draft_id=draft.content_draft_id,
+    )
+    assert snapshot.to_dict()["duration_acceptance"]["actual_duration_ticks"] == 240_000
+    atoms = draft_editor._working_atoms(snapshot)
+    for operation, modified in (
+        ("delete", atoms[1:]),
+        ("move", tuple(reversed(atoms))),
+        ("split_section", (atoms[0], replace(atoms[1], paragraph_key=("source", "a" * 24)))),
+    ):
+        altered = draft_editor._prepare_candidate(
+            snapshot, modified, operation=operation, child_id=f"draft_test_{operation}",
+        ).child
+        assert all(not block.continuous_ranges for block in altered.blocks if isinstance(block, SourceExcerptBlock))
+        assert duration_acceptance_summary(altered)["actual_duration_ticks"] < 240_000
+    too_long = replace(draft, brief_snapshot=replace(draft.brief_snapshot, target_duration_ticks=215_000))
+    assert duration_acceptance_summary(too_long)["accepted_upper_bound_ticks"] == 236_500
+    with pytest.raises(ProjectError, match="Brief duration limit"):
+        prepare_confirmed_content_draft(
+            root, ProjectStore(root).load(), too_long,
+            child_id="draft_rejected", updated_at="fixture",
+        )
+    confirmed = confirm_content_draft(
+        root, draft.content_draft_id, expected_revision=1
+    ).content_draft
+    proposal = propose_content_draft(
+        root, confirmed.content_draft_id, expected_revision=2
+    ).proposal
+    assert proposal.total_duration_ticks == 240_000
+    assert len(proposal.clips) == 1
+    clip = proposal.clips[0]
+    assert (clip.source_in_ticks, clip.source_out_ticks) == (0, 240_000)
+    assert [ref.to_dict() for ref in clip.source_refs] == [first, second]
+    decision = confirm_edit_proposal(root, proposal.proposal_id, expected_revision=2).decision
+    assert load_review_snapshot(root, edit_version_id=decision.edit_version_id).timeline.total_duration_ticks == 240_000
+    plan = prepare_render_plan(root, edit_version_id=decision.edit_version_id, expected_revision=3)
+    assert [(item.source_in_ticks, item.source_out_ticks) for item in plan.clips] == [(0, 240_000)]
+    rendered = render_roughcut(root, edit_version_id=decision.edit_version_id, expected_revision=3)
+    assert all(rendered.acceptance.values())
+    import xml.etree.ElementTree as ET
+
+    from roughcut.adapters.fcp7_xml import write_fcp7_xml
+    from roughcut.adapters.fcpxml import write_fcpxml
+    from roughcut.application.nle_handoff import project_handoff_timeline
+
+    timeline = project_handoff_timeline(
+        ProjectStore(root).load(), decision,
+        {"src_a": tmp_path / "fixture-media/src_a.wav"}, None,
+    )
+    fcp7 = ET.fromstring(write_fcp7_xml(timeline)).findall(".//clipitem")
+    fcpxml = ET.fromstring(write_fcpxml(timeline)).findall(".//asset-clip")
+    assert len(fcp7) == len(fcpxml) == 1
+    assert fcp7[0].findtext("duration") == "50"
+    assert fcpxml[0].attrib["duration"] == "2s"
+
+    changed = change_edit(
+        root,
+        base_edit_version_id=decision.edit_version_id,
+        expected_revision=3,
+        operation={
+            "type": "trim", "clip_id": clip.clip_id,
+            "source_in_ticks": 12_000, "source_out_ticks": 228_000,
+        },
+    )
+    project_before = ProjectStore(root).load()
+    decisions_before = sorted((root / "edits").rglob("*.json"))
+    with pytest.raises(ProjectError, match="retain at least one transcript reference"):
+        change_edit(
+            root,
+            base_edit_version_id=changed.decision.edit_version_id,
+            expected_revision=4,
+            operation={
+                "type": "trim", "clip_id": clip.clip_id,
+                "source_in_ticks": 121_000, "source_out_ticks": 123_000,
+            },
+        )
+    assert ProjectStore(root).load() == project_before
+    assert sorted((root / "edits").rglob("*.json")) == decisions_before
+    assert changed.decision.proposal_snapshot.total_duration_ticks == 216_000
+    assert [ref.segment_id for ref in changed.decision.proposal_snapshot.clips[0].played_refs()] == [
+        "seg_src_a_1", "seg_src_a_2",
+    ]
+    with pytest.raises(ProjectError, match="approved continuous source range"):
+        change_edit(
+            root,
+            base_edit_version_id=changed.decision.edit_version_id,
+            expected_revision=4,
+            operation={
+                "type": "trim", "clip_id": clip.clip_id,
+                "source_in_ticks": 12_000, "source_out_ticks": 240_001,
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    ("speakers", "gap", "explicit_empty", "expected"),
+    [
+        (("speaker_a", "speaker_a"), 60_000, False, True),
+        (("speaker_a", "speaker_a"), 60_001, False, False),
+        (("speaker_a", "speaker_b"), 40, False, False),
+        ((None, None), 40, False, False),
+        (("speaker_a", "speaker_a"), 40, True, False),
+    ],
+)
+def test_new_draft_defaults_only_verified_short_same_speaker_pauses(
+    tmp_path: Path, speakers, gap, explicit_empty, expected,
+) -> None:
+    root = _fixture(tmp_path)["root"]
+    path = root / "transcripts/src_a/tr_a.json"
+    transcript = json.loads(path.read_text())
+    first, second = transcript["segments"][:2]
+    first["local_speaker_id"], second["local_speaker_id"] = speakers
+    second["start_ticks"] += gap
+    path.write_text(json.dumps(transcript))
+    block = {
+        **_source_block(text="甲素材第一句。\n甲素材第二句。"),
+        "refs": [_ref("src_a", "tr_a"), {**_ref("src_a", "tr_a", 2), "start_ticks": 120_000 + gap}],
+    }
+    if explicit_empty:
+        block["continuous_ranges"] = []
+    basis = {
+        "source_bindings": _bindings("src_a"), "brief_id": "brief_content",
+        "context_hash": _context_hash(root, 1, "src_a"), "expected_revision": 1,
+    }
+    first_draft = create_content_draft(root, parent_draft_id=None, blocks=[block], **basis).content_draft
+    source_block = first_draft.blocks[0]
+    assert isinstance(source_block, SourceExcerptBlock)
+    assert bool(source_block.continuous_ranges) is expected
+    if expected:
+        assert source_block.continuous_ranges[0].to_dict() == {
+            "version": 1, "first_ref": 0, "ref_count": 2, "start_ticks": 0, "end_ticks": 240_000,
+        }
+        assert read_content_draft(root, first_draft.content_draft_id).content_draft == first_draft
+        revision = create_content_draft(
+            root, parent_draft_id=first_draft.content_draft_id, blocks=[block], **basis,
+        ).content_draft
+        assert revision.blocks[0].continuous_ranges == source_block.continuous_ranges
+        cut = create_content_draft(
+            root, parent_draft_id=revision.content_draft_id,
+            blocks=[{**block, "continuous_ranges": []}], **basis,
+        ).content_draft
+        assert cut.blocks[0].continuous_ranges == ()
+
+
+def test_new_draft_continuity_requires_confirmed_speaker_map(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from roughcut.application.content_drafts import _short_same_speaker_ranges
+    from roughcut.application.people import confirm_speaker_map, create_person
+    from roughcut.domain.content_draft import ContentDraftRef
+    from roughcut.domain.transcript import TimedTranscript
+
+    root = _fixture(tmp_path)["root"]
+    path = root / "transcripts/src_a/tr_a.json"
+    transcript = json.loads(path.read_text())
+    transcript["segments"][0]["local_speaker_id"] = "spk_0"
+    transcript["segments"][1]["local_speaker_id"] = "spk_1"
+    transcript["segments"][1]["start_ticks"] += 40
+    path.write_text(json.dumps(transcript))
+
+    parsed_transcript = TimedTranscript.from_dict(transcript)
+    refs = (
+        ContentDraftRef("src_a", "tr_a", "seg_src_a_1", 0, 120_000),
+        ContentDraftRef("src_a", "tr_a", "seg_src_a_2", 120_040, 240_000),
+    )
+    unconfirmed_project = SimpleNamespace(
+        speaker_maps=(
+            SimpleNamespace(
+                source_id="src_a", transcript_version_id="tr_a",
+                local_speaker_id="spk_0", person_id="person_1", confirmed_by_user=False,
+            ),
+            SimpleNamespace(
+                source_id="src_a", transcript_version_id="tr_a",
+                local_speaker_id="spk_1", person_id="person_1", confirmed_by_user=False,
+            ),
+        )
+    )
+    assert _short_same_speaker_ranges(
+        unconfirmed_project,  # type: ignore[arg-type]
+        refs,
+        parsed_transcript.segments[:2],
+        360_000,
+    ) == ()
+
+    person = create_person(root, name="主持人", role="host", note="", expected_revision=1)
+    rev = person.state.project_revision
+    person_id = person.state.persons[-1].person_id
+    for local_id in ("spk_0", "spk_1"):
+        rev = confirm_speaker_map(
+            root,
+            source_id="src_a",
+            transcript_version_id="tr_a",
+            local_speaker_id=local_id,
+            person_id=person_id,
+            confirmed_by_user=True,
+            expected_revision=rev,
+        ).state.project_revision
+
+    block = {
+        **_source_block(text="甲素材第一句。\n甲素材第二句。"),
+        "refs": [_ref("src_a", "tr_a"), {**_ref("src_a", "tr_a", 2), "start_ticks": 120_040}],
+    }
+    draft = create_content_draft(
+        root,
+        parent_draft_id=None,
+        source_bindings=_bindings("src_a"),
+        brief_id="brief_content",
+        context_hash=_context_hash(root, rev, "src_a"),
+        blocks=[block],
+        expected_revision=rev,
+    ).content_draft
+    source_block = draft.blocks[0]
+    assert isinstance(source_block, SourceExcerptBlock)
+    assert len(source_block.continuous_ranges) == 1

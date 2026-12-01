@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -96,7 +97,31 @@ def parse_ffprobe_json(data: dict[str, Any]) -> MediaProbe:
         audio_codec=_optional_string(audio, "codec_name"),
         audio_sample_rate=_optional_int_string(audio, "sample_rate"),
         rotation_degrees=rotation,
+        video_duration_ticks=_video_frame_duration_ticks(video, nominal_rate)
+        if average_rate == real_rate or average_rate is None or real_rate is None else None,
+        audio_channels=_optional_int(audio, "channels"),
     )
+
+
+def _video_frame_duration_ticks(
+    stream: dict[str, Any] | None, rate: dict[str, int] | None
+) -> int | None:
+    if stream is None or rate is None:
+        return None
+    frame_ticks = Fraction(TICKS_PER_SECOND * rate["denominator"], rate["numerator"])
+    if frame_ticks.denominator != 1:
+        return None
+    frames = _optional_int_string(stream, "nb_frames")
+    time_base = _rate(stream.get("time_base"))
+    length = _optional_int(stream, "duration_ts")
+    if length and time_base:
+        ticks = Fraction(length * TICKS_PER_SECOND * time_base["numerator"], time_base["denominator"])
+        if ticks > 0 and ticks % frame_ticks == 0 and (not frames or ticks == frames * frame_ticks):
+            return int(ticks)
+        return None
+    if frames is not None and frames > 0:
+        return int(frames * frame_ticks)
+    return None
 
 
 def _seconds_to_ticks(value: Decimal) -> int:

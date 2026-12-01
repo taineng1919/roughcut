@@ -79,7 +79,7 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
             "name": clip.source_display_name,
             "uid": source_id,
             "start": fcpxml_time(clip.source_timecode_origin_ticks),
-            "duration": fcpxml_time(clip.source_duration_ticks),
+            "duration": fcpxml_time(clip.playable_source_duration_ticks),
             "hasVideo": "1" if "video" in media_types else "0",
             "hasAudio": "1" if "audio" in media_types else "0",
         }
@@ -89,6 +89,9 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
             attributes["format"] = FCPXML_AUDIO_ONLY_FORMAT_ID
         if "audio" in media_types and clip.source_audio_sample_rate is not None:
             attributes["audioRate"] = str(clip.source_audio_sample_rate)
+        if "audio" in media_types and clip.source_audio_channels is not None:
+            attributes["audioSources"] = "1"
+            attributes["audioChannels"] = str(clip.source_audio_channels)
         asset = ET.SubElement(resources, "asset", attributes)
         ET.SubElement(
             asset,
@@ -137,6 +140,7 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
                             logical_clip_ids=clip_members[auxiliary_clip.logical_clip_id],
                         )
                     )
+        _add_audio_channels(main_element, main_clip, mute=False)
 
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="utf-8", short_empty_elements=True)
@@ -172,7 +176,21 @@ def _asset_clip(
     element = ET.Element("asset-clip", attributes)
     note = ET.SubElement(element, "note")
     note.text = f"{','.join(logical_clip_ids)} | {clip.camera_id} | {clip.source_id}"
+    if include_lane:
+        _add_audio_channels(element, clip, mute=True)
     return element
+
+
+def _add_audio_channels(element: ET.Element, clip: NleHandoffClip, *, mute: bool) -> None:
+    if "audio" not in clip.media_types or (not mute and clip.source_audio_channels != 2):
+        return
+    count = clip.source_audio_channels or 1
+    attributes = {"srcCh": ", ".join(str(index) for index in range(1, count + 1))}
+    if count == 2:
+        attributes["outCh"] = "L, R"
+    if mute:
+        attributes["enabled"] = "0"
+    ET.SubElement(element, "audio-channel-source", attributes)
 
 
 def _source_catalog(timeline: NleHandoffTimeline) -> dict[str, NleHandoffClip]:

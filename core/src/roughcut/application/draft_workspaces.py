@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -41,6 +41,7 @@ from roughcut.domain.content_draft import (
     ContentDraft,
     ContentDraftBlock,
     ContentDraftRef,
+    ContinuousSourceRange,
     NarrationBlock,
     SectionTitleBlock,
     SourceExcerptBlock,
@@ -657,6 +658,7 @@ def _break_generated_paragraph_membership(
             canonical_text=block.canonical_text,
             section_title=block.section_title,
             display_text=block.display_text,
+            continuous_ranges=block.continuous_ranges,
         )
 
 
@@ -752,11 +754,17 @@ def _split_source_block_at_caret(
             return target_index
         left_refs = target_block.refs[:ref_index]
         right_refs = target_block.refs[ref_index:]
+        left_untouched_end = ref_index
+        right_untouched_start = ref_index
+        right_offset = ref_index
     elif local_offset >= end - start:
         if ref_index == len(target_block.refs) - 1:
             return target_index + 1
         left_refs = target_block.refs[: ref_index + 1]
         right_refs = target_block.refs[ref_index + 1 :]
+        left_untouched_end = ref_index + 1
+        right_untouched_start = ref_index + 1
+        right_offset = ref_index + 1
     else:
         source_caret = caret.source_caret
         if source_caret is None or source_caret.degraded:
@@ -792,7 +800,22 @@ def _split_source_block_at_caret(
         )
         left_refs = (*target_block.refs[:ref_index], left_ref)
         right_refs = (right_ref, *target_block.refs[ref_index + 1 :])
-    left_block = _source_block_with_refs(snapshot, target_block, left_refs)
+        left_untouched_end = ref_index
+        right_untouched_start = ref_index + 1
+        right_offset = ref_index
+    left_ranges = tuple(
+        decision
+        for decision in target_block.continuous_ranges
+        if decision.first_ref + decision.ref_count <= left_untouched_end
+    )
+    right_ranges = tuple(
+        replace(decision, first_ref=decision.first_ref - right_offset)
+        for decision in target_block.continuous_ranges
+        if decision.first_ref >= right_untouched_start
+    )
+    left_block = _source_block_with_refs(
+        snapshot, target_block, left_refs, continuous_ranges=left_ranges,
+    )
     paragraph_key = _persisted_source_paragraph_key(target_block.block_id)
     new_block_id = (
         f"block_split_{uuid4().hex}"
@@ -801,7 +824,10 @@ def _split_source_block_at_caret(
     )
     if any(getattr(item, "block_id", None) == new_block_id for item in blocks):
         raise ProjectError("section split generated a colliding block ID")
-    right_block = _source_block_with_refs(snapshot, target_block, right_refs, block_id=new_block_id)
+    right_block = _source_block_with_refs(
+        snapshot, target_block, right_refs,
+        block_id=new_block_id, continuous_ranges=right_ranges,
+    )
     blocks[target_index : target_index + 1] = [left_block, right_block]
     return target_index + 1
 
@@ -844,6 +870,7 @@ def _source_block_with_refs(
     refs: tuple[ContentDraftRef, ...],
     *,
     block_id: str | None = None,
+    continuous_ranges: tuple[ContinuousSourceRange, ...] = (),
 ) -> SourceExcerptBlock:
     if not refs:
         raise ProjectError("section split cannot create an empty source block")
@@ -868,6 +895,7 @@ def _source_block_with_refs(
         refs,
         canonical_text,
         display_text=selected_display,
+        continuous_ranges=continuous_ranges,
     )
 
 

@@ -173,10 +173,10 @@ def _write_json(payload: dict[str, object]) -> None:
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
 
 
-def _json_error(error: str) -> NoReturn:
+def _json_error(error: str, *, details: dict[str, object] | None = None) -> NoReturn:
     payload = health()
     payload["ok"] = False
-    payload["error"] = {"code": error}
+    payload["error"] = {"code": error, **(details or {})}
     _write_json(payload)
     raise SystemExit(2)
 
@@ -418,6 +418,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--project")
     parser.add_argument("--name")
     parser.add_argument("--output-preset", choices=["landscape_1080p", "portrait_1080p"])
+    parser.add_argument("--frame-rate", type=int, choices=[25, 50], default=25)
     parser.add_argument("--source")
     parser.add_argument("--import-mode", choices=[mode.value for mode in ImportMode])
     parser.add_argument("--expected-revision", type=int)
@@ -479,6 +480,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--route", choices=["fcpxml", "fcp7_xml"])
     parser.add_argument("--destination")
     parser.add_argument("--alignment-artifact-id")
+    parser.add_argument("--target-nle", choices=("final_cut", "davinci_resolve"), default="final_cut")
     args = parser.parse_args(argument_tokens)
 
     if args.command == "review":
@@ -597,13 +599,14 @@ def main(argv: list[str] | None = None) -> None:
                 route=args.route,
                 destination=args.destination,
                 alignment_artifact_id=args.alignment_artifact_id,
+                target_nle=args.target_nle,
             )
             payload = health()
             payload.update(outcome.to_dict())
             _write_json(payload)
             return
         except NleHandoffError as error:
-            _json_error(error.code)
+            _json_error(error.code, details=error.details)
         except (OSError, ProjectError, ValueError):
             _json_error("nle_export_integrity_error")
     if args.command == "media-operation-status":
@@ -1520,6 +1523,7 @@ def main(argv: list[str] | None = None) -> None:
                         Path(args.project),
                         args.name,
                         output_preset=args.output_preset,
+                        frame_rate=args.frame_rate,
                     )
                 )
             )
@@ -1774,6 +1778,7 @@ def _validate_nle_export_cli_options(arguments: list[str]) -> None:
         "--route",
         "--destination",
         "--alignment-artifact-id",
+        "--target-nle",
         "--json",
     }
     supplied = {

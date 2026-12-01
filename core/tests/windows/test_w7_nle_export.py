@@ -241,6 +241,7 @@ def _assert_fcpxml(
         assert asset.attrib["hasVideo"] == "1"
         assert asset.attrib["hasAudio"] == "1"
         assert asset.attrib["audioRate"] == "48000"
+        assert asset.attrib["audioChannels"] == "2"
         media_rep = asset.find("media-rep")
         assert media_rep is not None
         assert media_rep.attrib["kind"] == "original-media"
@@ -274,10 +275,17 @@ def _assert_fcp7_xml(
     video_tracks = sequence.findall("./media/video/track")
     audio_tracks = sequence.findall("./media/audio/track")
     assert len(video_tracks) == 1
-    assert len(audio_tracks) == 1
+    assert len(audio_tracks) == 2
+    assert sequence.findtext("./media/audio/numOutputChannels") == "2"
+    assert [track.findtext("outputchannelindex") for track in audio_tracks] == ["1", "2"]
     video_items = video_tracks[0].findall("clipitem")
-    audio_items = audio_tracks[0].findall("clipitem")
-    assert len(video_items) == len(audio_items) == 3
+    audio_track_items = [track.findall("clipitem") for track in audio_tracks]
+    assert len(video_items) == 3
+    assert all(len(items) == 3 for items in audio_track_items)
+    for channel_index, items in enumerate(audio_track_items, start=1):
+        assert [item.findtext("sourcetrack/trackindex") for item in items] == [
+            str(channel_index)
+        ] * 3
 
     expected_source_ids = [source.source_id for source in fixture.sources]
     expected_clip_source_ids = [
@@ -293,11 +301,13 @@ def _assert_fcp7_xml(
     assert [item.findtext("in") for item in video_items] == ["0", "0", "15"]
     assert [item.findtext("out") for item in video_items] == ["15", "15", "30"]
 
-    for video_item, audio_item in zip(video_items, audio_items, strict=True):
+    for index, video_item in enumerate(video_items):
         video_id = video_item.attrib["id"]
-        audio_id = audio_item.attrib["id"]
-        assert audio_id in {link.text for link in video_item.findall("link/linkclipref")}
-        assert video_id in {link.text for link in audio_item.findall("link/linkclipref")}
+        paired_audio = [items[index] for items in audio_track_items]
+        expected_links = {video_id, *(item.attrib["id"] for item in paired_audio)}
+        assert {link.text for link in video_item.findall("link/linkclipref")} == expected_links
+        for audio_item in paired_audio:
+            assert {link.text for link in audio_item.findall("link/linkclipref")} == expected_links
 
     path_urls = {
         path.text
@@ -329,6 +339,7 @@ def _assert_fcp7_xml(
         audio_characteristics = file.find("media/audio/samplecharacteristics")
         assert audio_characteristics is not None
         assert audio_characteristics.findtext("samplerate") == "48000"
+        assert file.findtext("media/audio/channelcount") == "2"
 
     file_durations = {
         source_id: int(file.findtext("duration", "0"))

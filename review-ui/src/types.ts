@@ -1,9 +1,12 @@
+import type { ContentDraftRef } from "./workflow-types";
+
 export interface Clip {
   clip_id: string;
   kind?: "source" | "narration_placeholder";
   source_id?: string;
   transcript_version_id?: string;
   segment_id?: string;
+  source_refs?: { version: 1; refs: ContentDraftRef[] };
   narration_block_id?: string;
   media_id?: string;
   media_version?: number;

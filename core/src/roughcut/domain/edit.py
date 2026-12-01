@@ -8,6 +8,7 @@ from typing import Any, TypeAlias
 
 from roughcut.domain.bindings import SourceTranscriptBinding, parse_source_bindings
 from roughcut.domain.brief import EditBrief
+from roughcut.domain.content_draft import ContentDraftRef, validate_continuous_refs
 from roughcut.domain.project import ProjectError
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -26,6 +27,7 @@ class EditClip:
     source_out_ticks: int
     reason: str
     display_text: str
+    source_refs: tuple[ContentDraftRef, ...] = ()
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -47,12 +49,37 @@ class EditClip:
         if not isinstance(self.display_text, str) or not self.display_text.strip():
             raise ProjectError("clip display_text is required")
 
+        if self.source_refs:
+            validate_continuous_refs(self.source_refs)
+            first, last = self.source_refs[0], self.source_refs[-1]
+            if (
+                (self.source_id, self.transcript_version_id, self.segment_id)
+                != (first.source_id, first.transcript_version_id, first.segment_id)
+                or not first.start_ticks <= self.source_in_ticks < self.source_out_ticks <= last.end_ticks
+            ):
+                raise ProjectError("clip is outside its approved continuous source range")
+
+    def played_refs(self) -> tuple[ContentDraftRef, ...]:
+        if not self.source_refs:
+            return (ContentDraftRef(
+                self.source_id, self.transcript_version_id, self.segment_id,
+                self.source_in_ticks, self.source_out_ticks,
+            ),)
+        return tuple(
+            ContentDraftRef(
+                ref.source_id, ref.transcript_version_id, ref.segment_id,
+                max(ref.start_ticks, self.source_in_ticks), min(ref.end_ticks, self.source_out_ticks),
+            )
+            for ref in self.source_refs
+            if ref.start_ticks < self.source_out_ticks and ref.end_ticks > self.source_in_ticks
+        )
+
     @property
     def duration_ticks(self) -> int:
         return self.source_out_ticks - self.source_in_ticks
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "clip_id": self.clip_id,
             "source_id": self.source_id,
             "transcript_version_id": self.transcript_version_id,
@@ -63,9 +90,25 @@ class EditClip:
             "display_text": self.display_text,
         }
 
+        if self.source_refs:
+            payload["source_refs"] = {"version": 1, "refs": [ref.to_dict() for ref in self.source_refs]}
+        return payload
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EditClip:
+        source_refs: tuple[ContentDraftRef, ...] = ()
+        if "source_refs" in data:
+            evidence = data["source_refs"]
+            if (
+                not isinstance(evidence, dict) or set(evidence) != {"version", "refs"}
+                or _integer(evidence, "version") != 1 or not isinstance(evidence["refs"], list)
+                or any(not isinstance(ref, dict) for ref in evidence["refs"])
+            ):
+                raise ProjectError("invalid continuous clip reference evidence")
+            source_refs = tuple(ContentDraftRef.from_dict(ref) for ref in evidence["refs"])
+            validate_continuous_refs(source_refs)
         return cls(
+            source_refs=source_refs,
             clip_id=_string(data, "clip_id"),
             source_id=_string(data, "source_id"),
             transcript_version_id=_string(data, "transcript_version_id"),

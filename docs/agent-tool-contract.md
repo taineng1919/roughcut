@@ -1,7 +1,7 @@
 # Agent tool contract
 
 Schema version: 1
-Tool schema version: 32
+Tool schema version: 33
 
 `roughcut` and the local `roughcut-mcp` server expose the same application
 services. Their successful payloads include `schema_version`,
@@ -9,11 +9,48 @@ services. Their successful payloads include `schema_version`,
 `source_commit` is the exact 40-character committed HEAD SHA injected by the
 release builder in staging (shared by wheel and source bundle); dev checkouts
 report `null`. It is an additive build-identity field and does not bump
-tool schema (still 32); bootstrap requires full identity equality
+the tool schema; bootstrap requires full identity equality
 (`schema_version` + `core_version` + `tool_schema_version` + `source_commit`)
 for REUSE, any difference → UPDATE.
 
-Tool schema 32 is the current production contract. It retains every schema-31
+Tool schema 33 adds optional `frame_rate` (`25` or `50`) to MCP
+`project_create` and `--frame-rate 25|50` to CLI `project-create`. Omission
+keeps 25 fps. Project settings are the export frame-rate basis.
+
+A schema-2 `source_excerpt` can carry `continuous_ranges` in
+`content_draft_create`, `content_draft_revise_scoped` and
+`workflow_action(submit_draft)`. Each range has exactly `version: 1`,
+zero-based `first_ref`, `ref_count` (at least two), `start_ticks` and
+`end_ticks`. Ranges are ordered, disjoint and bind an ordered slice of
+refs on one original. The first and last selected ref supply the half-open
+playback bounds. A range includes the pauses between refs. On the first Draft,
+an omitted field defaults to continuity for consecutive qualifying refs with
+the same known speaker and a gap through 0.5 s. Explicit ranges or an empty
+list take precedence. Use initial-draft audition to approve the interval and
+its duration. For drafts with a continuity decision, Draft approval and
+Proposal compilation enforce the same displayed Brief upper bound. When editing
+a range, explicitly replace or clear the affected decision before approval.
+
+A continuous source clip adds `source_refs: {"version": 1, "refs": [...]}`
+to the Proposal and Decision. It uses the first ref as its legacy
+`segment_id` and carries every ordered ref as evidence. Only the compiled
+approved Draft or trusted edit lineage can authorize those multi-ref bounds.
+`edit_change(trim)` may adjust the actual source range within the approved
+bounds and available media. Legacy serialized clips and Drafts keep their
+original hashes.
+
+NLE errors can include `source_id`, `clip_id`, `field`, `actual` and
+`expected` alongside the stable `code`. A video extent or channel layout
+that cannot be verified for same-rate 50p uses
+`nle_export_source_frame_extent_unknown` or
+`nle_export_source_audio_channels_unknown`. The file formats and required
+request arguments remain the same, while `approve_nle_export` adds optional
+`target_nle` (`final_cut` default or `davinci_resolve`). The request hash binds
+the new timing and organization policies, and exact historic approvals remain
+readable against their original output. New serialization uses a new action
+and destination.
+
+Tool schema 32 historically retained every schema-31
 entry byte-for-byte and adds exactly three closed Qwen credential tool entries:
 `qwen_credential_configure`, `qwen_credential_readiness`, and
 `qwen_credential_clear`. These are the minimal configuration/readiness public
@@ -48,7 +85,7 @@ may carry the durable workflow-scoped Multicam Setup described below, and
 Integrity/read failures from that surface use `decision_read_integrity`; no
 workflow action is added.
 
-## Multicam exact source pairs (introduced in tool schema 30; retained by 32)
+## Multicam exact source pairs (introduced in tool schema 30; retained by 33)
 
 Each `align_multicam` auxiliary camera object keeps its required
 `camera_id/ordered_source_ids` shape and may additionally carry exactly one
@@ -291,11 +328,11 @@ roughcut qwen-credential-clear --json
 roughcut workflow-start --project <path> --run-id <id> --ordered-source-ids-json <ordered-string-array> --json
 roughcut workflow-status --project <path> [--run-id <id>] --json
 roughcut media-operation-status --project <path> --operation-id <id> --json
-roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --edit-version-id <id> --expected-revision <revision> --route <fcpxml|fcp7_xml> --destination <path> [--alignment-artifact-id <id>] --json
+roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --edit-version-id <id> --expected-revision <revision> --route <fcpxml|fcp7_xml> --destination <path> [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] --json
 roughcut workflow-action --project <path> --run-id <id> --action-id <id> --action <approve_scope|confirm_brief|submit_outline|approve_outline|submit_draft|approve_draft|return_to_draft|adopt_roughcut|approve_export> --input-json <closed-action-object> --json
 roughcut workflow-cancel --project <path> --run-id <id> --action-id <id> --json
 roughcut fake-project-roundtrip --project-name <name> --json
-roughcut project-create --project <path> --name <name> [--output-preset <landscape_1080p|portrait_1080p>] --json
+roughcut project-create --project <path> --name <name> [--output-preset <landscape_1080p|portrait_1080p>] [--frame-rate <25|50>] --json
 roughcut project-open --project <path> --json
 roughcut source-add --project <path> --source <path> --import-mode <copied|linked> --expected-revision <revision> --json
 roughcut person-create --project <path> --name <name> --role <role> --note <text> --expected-revision <revision> --json
@@ -348,7 +385,7 @@ surface using its current exact bindings and artifact ref. Unsupported stages,
 completed/canceled runs, stale refs, and missing or corrupt artifacts fail closed;
 the legacy Proposal/Decision Review flags keep their existing behavior.
 
-## Current contract: approved NLE export (introduced in tool schema 30; retained by 32)
+## Current contract: approved NLE export (introduced in tool schema 30; retained by 33)
 
 `approve_nle_export` is the only public entry for writing an editable NLE
 handoff. It is independent from `workflow_action(approve_export)`, which remains
@@ -361,7 +398,12 @@ supply a runtime/exporter override.
 
 The input is closed and contains `project_path`, `run_id`, `action_id`,
 `edit_version_id`, `expected_revision`, `route`, `destination` and
-`alignment_artifact_id` (string or null). `fcpxml` always means FCPXML 1.14 and
+`alignment_artifact_id` (string or null), plus optional `target_nle`. The default
+`final_cut` keeps zero origin for supported Sony RTMD sources without standard tmcd.
+`davinci_resolve` uses the verified embedded Sony RTMD source timecode in either
+format. Changing the target requires a fresh action ID and output path. The
+DaVinci source-origin policy is included in request identity.
+`fcpxml` always means FCPXML 1.14 and
 `fcp7_xml` always means FCP7 XML/xmeml v5. A single-camera call must pass null;
 a multicam call must pass the exact current Alignment ID. Current source
 snapshots and the exact Decision/Alignment identity are bound into the Core
@@ -457,11 +499,11 @@ The exposed tools are:
 - `workflow_start` with `{ "project_path": "path", "run_id": "id", "ordered_source_ids": ["source-id"] }`.
 - `workflow_status` with `{ "project_path": "path", "run_id": "optional id" }`.
 - `media_operation_status` with `{ "project_path": "path", "operation_id": "id" }`.
-- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam.
+- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam. Set optional `target_nle: "davinci_resolve"` for DaVinci Resolve or `"final_cut"` for Final Cut Pro. Omission keeps the Final Cut policy.
 - `workflow_action` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "action": "one frozen business action", "input": { "...": "the action-specific closed input" } }`.
 - `workflow_cancel` with `{ "project_path": "path", "run_id": "id", "action_id": "id" }`.
 - `fake_project_roundtrip` with `{ "project_name": "non-empty string" }`.
-- `project_create` with `{ "project_path": "path", "name": "non-empty string", "output_preset": "optional landscape_1080p|portrait_1080p" }`. Omitting `output_preset` keeps the 1920×1080, 25 fps, 48 kHz landscape default; `portrait_1080p` creates 1080×1920 with the same frame rate and audio rate.
+- `project_create` with `{ "project_path": "path", "name": "non-empty string", "output_preset": "optional landscape_1080p|portrait_1080p", "frame_rate": "optional 25|50" }`. Omitting `output_preset` keeps the 1920×1080 landscape default, and omitting `frame_rate` keeps 25 fps (48 kHz audio); `portrait_1080p` creates 1080×1920 with the selected frame rate and audio rate.
 - `project_open` with `{ "project_path": "path" }`.
 - `source_add` with `{ "project_path": "path", "source_path": "path", "import_mode": "copied|linked", "expected_revision": 0 }`.
 - `person_create` with `{ "project_path": "path", "name": "name", "role": "role", "note": "", "expected_revision": 0 }`.
@@ -535,7 +577,7 @@ the Agent must not sleep, poll the invalid Host task, or invent progress.
 `operation_not_found` and the closed `operation_*` integrity/write errors are
 returned unchanged in the standard versioned error payload.
 
-## Current contract: tracked public media starts (schema-30 surface retained by 32)
+## Current contract: tracked public media starts (schema-30 surface retained by 33)
 
 This section is normative for the current implementation. It closes the public
 start path after the schema-24 pure-status phase; it retains the schema-28 media
@@ -647,7 +689,7 @@ The next WorkBuddy proof must be written to a new report file and separate:
 Neither proof may use user media, download FunASR, invoke real FFmpeg, or perform
 a formal Render.
 
-## Multicam surface (schema-30 feature retained by 32; Correlation production route)
+## Multicam surface (schema-30 feature retained by 33; Correlation production route)
 
 Tool schema 29 entries above remain unchanged; schema 30 adds the closed
 `source_pairs` input described at the top of this contract. The multicamera public surface is supported on the verified macOS scope. Windows M2.7 entries and automatic continuation fail closed, and natural real multi-file behavior is unverified. This section
@@ -666,13 +708,12 @@ roughcut multicam-parallel-render-prepare --project <path> --edit-version-id <id
 roughcut multicam-parallel-render-start --project <path> --operation-id <id> --prepare-ref-json <closed-ref> --json
 ```
 
-`align_multicam` 的公开请求形状不变。新写入只使用持久 runtime binding 中验证通过的
-`audalign==1.3.1` selection，并按 Audalign Correlation 的 44.1 kHz mono PCM16、15 秒
-20/50/80 bounded serial probes（`target=aux excerpt`、`against=full main`、至少 2/3 个
-non-chaining B cluster 且 diameter <=12000）执行；B 为
-`0 - auxiliary_probe_start + seconds_to_ticks(delta)`。不传入 finder overrides，不做
-L/R second pass、score/confidence admission、full-full Fingerprint、waveform 或 BBC fallback。
-旧 Audalign Fingerprint/profile2、waveform 和 BBC operation/artifact 仍按原 ID/hash 只读回读。
+`align_multicam` 保留公开请求形状。新写入逐配对先用原版 Correlation v1 的
+15 秒 20/50/80% 取样；未验证的配对使用人声带通、连续分块包络 FFT 粗定位，并在实际
+重叠中选前、中、后活跃窗精配。两个阶段复用受管 `audalign==1.3.1`。兜底路径的
+验证残差最多 2,400 ticks，低信号、漂移和歧义留出覆盖空档。旧 Correlation v1/v2/v3、
+BBC、Waveform 与 Fingerprint 已有终态按原 ID 和 hash 校验。历史 Correlation
+continuation 缺 operation 或失去写锁时，状态收敛为 `interrupted`。
 
 - CLI `align-multicam` / MCP `align_multicam`: tracked long start with exactly
   `project_path`, Host-held `operation_id`, `alignment_id`,
@@ -879,7 +920,7 @@ safe IDs. An artifact ref is exactly
   `display_title`, ordered `source_bindings`, exact `brief_ref`,
   `context_hash`, complete ordered schema-2 `blocks`, and
   `scoped_mutable_block_ids`. Source-excerpt blocks contain
-  `block_id/kind/refs`. Normal Agent schema-2 submissions MUST omit
+  `block_id/kind/refs` plus optional `continuous_ranges`. Normal Agent schema-2 submissions MUST omit
   `canonical_text` and Core derives it from the exact refs. An explicitly
   identified legacy caller may supply it only as a strict-equality check against
   that same Core-derived text. Narration blocks contain
@@ -1006,6 +1047,14 @@ view or artifact hash to exact Source, Transcript, segment and half-open tick
 references. Both files are deterministic and path-free, are published as one
 atomic pair, and are export-only: Markdown is never imported over the project.
 Content Draft export is not part of this tool schema.
+
+For the first schema-2 Draft, Core infers `continuous_ranges` when the field
+is omitted. Each group stays within one `source_excerpt` block and one original
+Transcript. Refs must be consecutive with a known matching speaker and a gap
+of 0–60,000 ticks (0.5 s) within playable media. An explicit empty list keeps
+cuts, and explicit non-empty ranges take precedence. Revisions inherit a
+matching block's existing ranges only for unchanged refs when the field is
+omitted. Stored drafts keep their original readback and approval identities.
 
 `content_draft_create` stores an immutable, unconfirmed schema-2 Content Draft
 between an active Brief and a Proposal. It freezes the current revision, Brief,

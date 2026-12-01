@@ -2794,6 +2794,13 @@ def test_profile2_vector_ids_owners_and_contract_executions_are_closed() -> None
     assert len(_PROFILE2_VECTOR_EXECUTORS) == 13
 
 
+@pytest.fixture(autouse=True)
+def frozen_correlation_v1_worker_faults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        alignments, "CURRENT_ALIGNMENT_WRITER_PROFILE", alignments.AUDALIGN_CORRELATION_WRITER_PROFILE
+    )
+
+
 @pytest.mark.parametrize("vector_id", PROFILE2_VECTOR_IDS)
 def test_profile2_vector_has_one_contract_execution(
     vector_id: str, tmp_path: Path, monkeypatch

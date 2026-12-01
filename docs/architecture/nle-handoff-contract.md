@@ -1,7 +1,7 @@
 # NLE Handoff 生产契约
 
 
-This contract defines the production handoff projection and export boundary. FCPXML 1.14 has been exercised with Final Cut Pro 12.3 on macOS; FCP7 XML/xmeml v5 has been exercised with Adobe Premiere Pro 14.1.0 Build 116 on Windows. Compatibility is limited to those exact combinations. Vendor XML is not Core timeline truth.
+This contract defines the production handoff projection and export boundary. FCPXML 1.14 has been exercised with Final Cut Pro 12.3 on macOS; FCP7 XML/xmeml v5 has been exercised with Adobe Premiere Pro 14.1.0 Build 116 on Windows. Those are historical application results. The 50p writer policy below is covered by synthetic XML readback and awaits the MacBook Pro application matrix. Vendor XML is not Core timeline truth.
 
 ## 1. 唯一生产数据流
 
@@ -49,27 +49,29 @@ canonical Project JSON、Timeline artifact 或 vendor-neutral 文件。它不是
 按整数 duration 累计。单机位保留每个 SourceAsset 原有 video/audio relationship。
 
 这条 1:1 规则继续适用于 canonical handoff projection。两个 writer 在序列化前另做
-瞬时片段组织（`contiguous_source_mapping_v1`），不回写 Decision、handoff 输入或
+瞬时片段组织（`contiguous_serialized_source_mapping_v2`），不回写 Decision、handoff 输入或
 preview/render：只消除同素材、源区间严格相接且所有播放属性兼容的冗余切点。每条
 auxiliary track 在切点两侧必须各有一个完整覆盖对应主片的兼容 clip；缺失、局部覆盖、
 映射变化或媒体能力变化均保留主副轨切点。不会跨越已跳过的源间隙，不做停顿或重说
 识别，也不推断段落边界；即使片段源于不同文字选段，完全连续的播放映射也可以合并。
 
 组织前先按各格式既有规则验证所有原片。FCPXML 比较源起点量化、绝对 timeline 边界
-和 connected offset 实际挂接后的播放区间；FCP7 比较 sequence frame 边界与 exact
-source-frame 坐标。只有候选重新投影后，各轨道所有原子区间的源素材、源播放映射和
+和 connected offset 实际挂接后的播放区间；FCP7 依据 writer 的 frame 字段与
+`mixedratesoffset` 读回实际源起点和 sequence frame。只有候选重新投影后，各轨道所有原子区间的源素材、源播放映射和
 实际输出范围均完全不变，才消除切点。canonical 零间隙但导出量化产生 gap/overlap 的
 切点保留。副轨重挂接不改变 source origin 或同步。合并块保留首个原片 ID 和 A/V link
 identity，全部原片 ID 按顺序以逗号分隔写入 note/lognote 的首字段。
 
-批准 request hash 包含 `clip_organization_policy`。旧 receipt 仍可读取，旧输出保持
-不可变；旧 action 的 request hash 不再匹配新组织规则时拒绝复用，需使用新的 action
-和目标文件。Receipt schema 与 frozen exporter profile 名称保持不变。
+批准 request hash 绑定 `clip_organization_policy`、
+`export_timing_policy=frame_projection_and_audio_v3` 和 Project 帧率快照。时序策略 v2、
+组织策略 v1 及此前未写策略字段的历史回执按各自的 hash 前像和既有输出校验。相同 action 的幂等读回校验源快照、已采用决定、
+对轨和字节哈希，跳过 writer。重新序列化用新的 action 和目标文件。Receipt schema
+和公开 exporter profile 名称保持原版本。
 
 多机位主轨仍完全来自 Decision；每个 auxiliary track 只把 Alignment 的 `mapped`
 interval 投影为 original-source clip。`missing`、`uncertain`、`conflict` 及其余未映射
 补集均生成 gap。不能可靠映射时不猜测、不插值、不自动补齐、不生成黑色视频或数字静音。
-auxiliary audio 本体保留；不生成 native multicam object，也不自动切机或混音。
+auxiliary audio 组件保留为可编辑参考声，默认禁用。副画面保持启用。
 
 未配音解说占位的唯一真相是已确认 Content Draft 编译出的 `narration_placeholder` clip：
 它在主轨和每个 auxiliary track 的相同 timeline 区间投影为同一个项目管理的生成媒体
@@ -117,6 +119,16 @@ clipitem ID 和 A/V links 保持不变。
   占位媒体单独保持显式 0。不使用文件名、扩展名、厂商品牌、私有 RTMD、ffprobe tags 或
   container start 推断 Final Cut 时间码。探测直接读取文件，不启动外部媒体程序；若未来
   采用外部工具，仍须通过现有 runtime binding，并有独立的 Final Cut 坐标证据。
+- 可选 `target_nle` 接受 `final_cut`（默认）和 `davinci_resolve`。Final Cut 沿用
+  既有源起点，包括无标准 tmcd 的 Sony RTMD 封装使用零起点。达芬奇目标同样先校验
+  标准 `tmcd` 轨；若容器同时存在标准 `tmcd` 与 Sony `rtmd`，双方均须校验且起点必须一致
+  （否则返回结构化错误）；仅在无标准 `tmcd` 轨时识别受支持的 ISO BMFF `rtmd` 样本描述，
+  从第一条本地样本读取内嵌时码并按已验证的整数源帧率转换非 drop-frame 起点。两条导出
+  路线使用同一起点。缺损或歧义的 RTMD 返回结构化错误；既无标准 `tmcd` 又无 RTMD 的受支持
+  容器使用确认无时码后的零起点。
+- 达芬奇请求的 `request_hash` 另绑定 `target_nle` 和
+  `source_origin_policy=sony_rtmd_first_sample_v1`。历史回执按默认目标读回。同一
+  action 从一个目标改到另一个目标会报冲突，切换目标需使用新 action 和目标路径。
 - 支持边界与失败行为见下表。这里的“支持”指安全的 origin 解析规则与合成回归，
   不扩展本文开头的 target-NLE/version 实机验收声明。任何 unknown/unsupported 会在
   发布 XML/receipt 前终止，错误码分别是 `nle_export_source_timecode_unknown` 与
@@ -126,7 +138,7 @@ clipitem ID 和 A/V links 保持不变。
 |---|---|---|
 | 非 fragmented QuickTime / ISO BMFF，包含 vide/soun track 与有效 stsd，无标准时间码 | `confirmed_absent`, 0 | 每条 track 均须为支持的 handler/description 和已验证 self-contained data reference；实际 A/V 类型匹配 SourceAsset probe；支持的 A/V sample codes 由 adapter 的明确集合限定，未知 entry 不充当无时间码证据 |
 | 同上，额外有私有 RTMD metadata track | `confirmed_absent`, 0 | RTMD 不作为 Final Cut origin；单独 metadata track 不能冒充正常 A/V movie |
-| 一个 `tmcd` handler、一个 32-bit `tmcd` sample、单个本地 chunk | `known_origin`, exact ticks | 一个 sample description（data_reference_index=1）；minf/dinf/dref 恰好一个本地引用；stco/co64；非负计数；缺省或单项恒等 edit list；rate 精确等于源 nominal rate；ticks 必须精确可表示 |
+| 一个 `tmcd` handler、一个 32-bit `tmcd` sample、单个本地 chunk | `known_origin`, exact ticks | 一个 sample description（data_reference_index=1）；minf/dinf/dref 恰好一个本地引用；stco/co64；非负计数；缺省或单项恒等 edit list；rate 精确等于源 nominal rate，或非 drop-frame 50p 视频搭配 25 fps tmcd；ticks 精确可表示 |
 | `tc64` sample、多个 TC tracks/samples、移位 edits、外部引用、复杂 mapping、未知 handler/sample code、fragmented movie 或损坏 atom | `unsupported` | 正式 tc64 格式尚未实现；绝不能因缺少 tmcd sample 而判为 confirmed_absent |
 | audio-only QuickTime / MP4，无标准时间码 | `confirmed_absent`, 0 | 与 video 使用同一结构规则，支持常规 mp4a/lpcm 等明确 sample codes |
 | audio-only QuickTime / MP4，含标准 tmcd，但 SourceAsset 无 nominal frame rate | `unsupported` | 不从文本标签/项目 rate 补造 source rate |
@@ -135,7 +147,7 @@ clipitem ID 和 A/V links 保持不变。
 | 可识别 MXF/KLV signature | `unsupported` | 本轮没有实现 MXF 时间码 adapter，也没有证明其与 Final Cut origin 相同 |
 | 短文件、未识别结构（包括尚未支持的 MP3、ADTS AAC、AIFF、AVI、Matroska 等） | `unknown` | 不静默默认零；codec 字符串/扩展名不足以确认封装的时间码语义 |
 | 应用生成的解说占位媒体 | 显式 0 | 延用应用对内容、fingerprint、时长及 companion delivery 的独立验证 |
-| FCP7 XML，所有既有 source types | 不调用新探测 | 既有 FCP7 接受/拒绝规则及坐标语义完全不变 |
+| FCP7 XML | 检查同一 source origin 证据 | 50p 同帧率用例需要可核实 origin。旧帧率组合对尚无可用时码适配器的封装保留既有坐标。整数帧率的已知标准时码写入 file timecode。 |
 
 此前 audio-only 与未知封装的宽泛接受来自未检查的默认零，并不是这些封装已通过 origin
 验收。此次收窄仅适用于新 FCPXML 正式批准；普通 WAVE 与无时间码的受支持 QuickTime/MP4
@@ -159,7 +171,7 @@ mdat 内不能替代 data-reference locality 证据；外部 offset 即使数值
 
 - 时间码 origin 不进入持久 Project/MediaProbe、request hash 或 receipt schema。旧 receipt
   仍校验当前 truth、源指纹及原输出后幂等回读，不重新解析时间码或覆盖旧输出；需修复旧
-  文件时使用新的 action 和目标。FCP7 坐标语义保持不变。
+  文件时使用新的 action 和目标。
 - FCPXML 最后序列化时，`asset@start` 使用自身 origin，`asset-clip@start` 在已投影的
   文件局部源坐标上加自身 origin；connected child 的 `offset` 加其父 clip 的 origin。
   主轨全局 `offset`、剪点、时长、target-grid 投影与同步误差计算不受 origin 影响。
@@ -171,9 +183,9 @@ mdat 内不能替代 data-reference locality 证据；外部 offset 即使数值
   `start` 使用该 clip 的 source/local frame grid，`duration` 使用其 parent timeline 的
   projected project-grid extent，`offset` 使用 Apple 定义的 parent/base-element coordinate。
   这些值都以 rational seconds 输出，不把 source frame rate 重解释成 Project truth。
-- 未知的 `audioChannels`、`audioSources`、`videoSources` 不输出；仅输出 probe 已知的
-  `hasAudio`/`hasVideo` 和 `audioRate`。audio-only asset 使用官方 `FFFrameRateUndefined`
-  format；未知值不以默认声道或 source count 填充。
+- 已核实的音轨输出 `audioSources` 和 `audioChannels`。主声立体声组件映射到
+  `L, R`。连接片段用 `audio-channel-source enabled="0"` 禁用副声，保留画面和可编辑音频。
+  audio-only asset 使用 `FFFrameRateUndefined`。
 - VFR video、缺失 fixed source rate/尺寸或不能安全表达的 source metadata fail closed，
   不把 nominal CFR 写成 VFR 的事实。
 - main clips 是 primary storyline spine 的直接 `asset-clip`。
@@ -246,15 +258,32 @@ only that representation projection; it does not alter the canonical truth.
 - Apple archived xmeml 语义规定 sequence 中的 `in`/`out` 按 sequence rate 表达；mixed-rate
   source 的 source-frame residual 通过 `mixedratesoffset` 保留。实现以 source exact frame
   为真相，按 sequence grid 取基准 `in/out`，不把所有字段 blanket 替换成 source rate。
-- source boundaries 必须 exact source-frame aligned；source duration 必须能表达为 source
-  frames，clip duration 必须能精确落在 sequence grid。不能表达、量化为零帧或 VFR 的 clip
-  fail closed。
+- 50p 同帧率复用 FCPXML 的源起点投影和序列边界。其他组合保留 exact-source
+  规则，包括可表示的 mixed-rate residual。所有输出要求 `out - in == end - start`。
+  量化为零帧、源有效帧越界或无法表达的 clip 返回结构化诊断。
 - timeline `start/end` 使用全局绝对 ticks 的 half-up boundary quantization，不逐 clip
   累积 rounding；gap 由辅助 track 缺少 clipitem 表达，不生成 generator/black clip。
 - 同一 logical clip 的 video/audio clipitems 使用 reciprocal `link` 与稳定 group identity，
   保留原有 A/V relationship。
 - `25/1`、`24/1` 使用 integer timebase + `ntsc=FALSE`；`30000/1001`、`24000/1001`
   使用 `30/24` + `ntsc=TRUE`；source rate 按同一规则独立编码。
+
+### 3.3 50p 共同预算
+
+两种格式都按最近帧量化累计序列边界，恰好半帧向上，复用共享边界。50p 同帧率的
+输出序列边界相对计划最多 1,200 ticks，源入点和源出点各最多偏 2,400 ticks。
+FCP7 的实际文件局部帧从 `in/out` 读回，FCPXML 从 `start` 减源时码 origin 再加
+`duration`。两者在同一已支持 50p 用例的读回帧位置相同。
+
+对轨残差是可信验证窗对代表偏移的实测最大偏差，Correlation v2/v3 与 v4 兜底上限为
+2,400 ticks。Correlation v1 证据使用已有的聚类跨度作为保守估计。导出量化误差是
+实际序列化后主副源映射在同一序列位置的相对偏差，与已持久化的代表偏移相比较。
+FCP7/FCPXML 各自量化误差最多 1,200 ticks（半个 50p 源帧），且 50p 同帧率满足
+`对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25/50 已覆盖的混帧组合额外检查
+导出相对误差不超过半个目标帧。50p 视频有效边界用 CFR 源帧数或精确 video stream
+duration 证据，长音轨尾部不能当成可剪视频。50p 工程中 FCP7 纯音频文件长度仅计完整帧，
+可播放的剪点继续遵循共享量化规则。FCP7 同一逻辑轨混排单声道和立体声时，已知
+单声道的源通道 1 同时送入输出 L 和 R。容器时长与源指纹照旧用于身份与回执校验。
 
 ## 4. 独立 Core-owned NLE approval boundary
 
@@ -310,11 +339,11 @@ roughcut approve-nle-export \
   --project <path> --run-id <id> --action-id <id> \
   --edit-version-id <id> --expected-revision <revision> \
   --route <fcpxml|fcp7_xml> --destination <path> \
-  [--alignment-artifact-id <id>] --json
+  [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] --json
 ```
 
-MCP 等价工具为 `approve_nle_export`，使用相同字段和 closed schema；省略
-`alignment_artifact_id` 等价于 JSON `null`，但多机位 run 必须提供非空 exact ID。入口
+MCP 等价工具为 `approve_nle_export`，显式传 `alignment_artifact_id`。单机位传 JSON
+`null`，多机位传非空 exact ID。CLI 可省略单机位的 `--alignment-artifact-id`。入口
 不接受版本选择、绝对 source locator、rendered MP4、ParallelRender ref、native
 multicam 或 vendor 私有字段。
 

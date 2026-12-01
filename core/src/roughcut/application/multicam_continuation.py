@@ -25,6 +25,23 @@ from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
     AUDALIGN_CORRELATION_WRITER_PROFILE,
     AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+    AUDALIGN_OVERLAP_ALGORITHM_VERSION,
+    AUDALIGN_OVERLAP_PROFILE_VERSION,
+    AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION,
+    AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+    AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
+    AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256,
+    AUDALIGN_OVERLAP_WRITER_PROFILE,
+    AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256,
+    AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+    AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION,
+    AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE,
+    AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256,
+    AUDALIGN_TWO_STAGE_WRITER_PROFILE,
+    AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
+    BBC_ALGORITHM_NAME,
     BBC_PROFILE_NAME,
     BBC_PROFILE_VERSION,
     BBC_WRITER_PROFILE,
@@ -277,14 +294,14 @@ def build_multicam_alignment_continuation(
         )
 
     setup_hash = canonical_sha256_v1(setup.to_dict())
-    writer_profile_hash = AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256
+    writer_profile_hash = AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256
     operation_id, alignment_id = _continuation_ids(
         run,
         decision_ref,
         setup,
         setup_hash,
         writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-        writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         writer_profile_hash=writer_profile_hash,
     )
     provisional = MulticamAlignmentContinuation(
@@ -299,7 +316,7 @@ def build_multicam_alignment_continuation(
         alignment_id=alignment_id,
         request_hash="0" * 64,
         writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-        writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         writer_profile_hash=writer_profile_hash,
     )
     _request, request_hash = _request_facts(
@@ -307,7 +324,7 @@ def build_multicam_alignment_continuation(
         run,
         provisional,
         setup,
-        AUDALIGN_CORRELATION_WRITER_PROFILE,
+        AUDALIGN_TWO_STAGE_WRITER_PROFILE,
         validate_project_revision=False,
     )
     return MulticamAlignmentContinuation(
@@ -322,7 +339,7 @@ def build_multicam_alignment_continuation(
         alignment_id=alignment_id,
         request_hash=request_hash,
         writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-        writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         writer_profile_hash=writer_profile_hash,
     )
 
@@ -377,11 +394,20 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
         return
     if not _alignment_runtime_is_released():
         return
+    if continuation.writer_profile_hash in {
+        BBC_WRITER_PROFILE_SHA256,
+        AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+        AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256,
+        AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256,
+        AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256,
+    }:
+        # Existing continuations keep their original identity and are read-only.
+        return
     _require_continuation_profile(
         continuation,
         writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-        writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
-        writer_profile_hash=AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        writer_profile_hash=AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
         description="continuation writer profile is not the current Correlation profile",
     )
     _validate_continuation_identity(
@@ -390,8 +416,8 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
         continuation,
         setup,
         writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-        writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
-        writer_profile_hash=AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        writer_profile_hash=AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
     )
     try:
         request, _request_hash = _request_facts(
@@ -399,7 +425,7 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
             run,
             continuation,
             setup,
-            AUDALIGN_CORRELATION_WRITER_PROFILE,
+            AUDALIGN_TWO_STAGE_WRITER_PROFILE,
             expected_request_hash=continuation.request_hash,
         )
         existing = _existing_record(project_path, continuation)
@@ -495,14 +521,39 @@ def _validate_terminal_alignment(
     if artifact is None:
         raise _workflow_error("succeeded alignment operation has no published artifact")
     algorithm = artifact.algorithm
-    if (
+    algorithm_version, profile_version = {
+        AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256: (
+            AUDALIGN_TWO_STAGE_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        ),
+        AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256: (
+            AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+        ),
+        AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256: (
+            AUDALIGN_OVERLAP_ALGORITHM_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION,
+        ),
+        AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256: (
+            AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION, AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+        ),
+    }.get(
+        continuation.writer_profile_hash or "",
+        (AUDALIGN_CORRELATION_ALGORITHM_VERSION, AUDALIGN_CORRELATION_PROFILE_VERSION),
+    )
+    is_exact_bbc_record = (
+        continuation.writer_profile_hash == BBC_WRITER_PROFILE_SHA256
+        and record.request_hash == continuation.request_hash
+    )
+    if is_exact_bbc_record:
+        # AlignmentStore validates the complete frozen BBC algorithm and evidence.
+        if algorithm.name != BBC_ALGORITHM_NAME:
+            raise _workflow_error("published alignment artifact is not the BBC result")
+    elif (
         algorithm.name != AUDALIGN_CORRELATION_ALGORITHM_NAME
-        or algorithm.version != AUDALIGN_CORRELATION_ALGORITHM_VERSION
+        or algorithm.version != algorithm_version
         or algorithm.upstream_commit != AUDALIGN_CORRELATION_UPSTREAM_COMMIT
         or algorithm.accuracy is not None
         or algorithm.num_processors is not None
         or algorithm.verification_profile.name != AUDALIGN_CORRELATION_PROFILE_NAME
-        or algorithm.verification_profile.version != AUDALIGN_CORRELATION_PROFILE_VERSION
+        or algorithm.verification_profile.version != profile_version
     ):
         raise _workflow_error("published alignment artifact is not the Correlation result")
     if (
@@ -525,7 +576,7 @@ def _legacy_bbc_continuation_compatibility(
     record: MediaOperationRecord | None,
     store: MediaOperationStore,
 ) -> str:
-    """Read-only compatibility for the exact 0.2.6 BBC-to-Correlation pair."""
+    """Validate a BBC recording or the historical BBC-to-Correlation pair."""
     _require_continuation_profile(
         continuation,
         writer_profile_name=BBC_PROFILE_NAME,
@@ -542,7 +593,7 @@ def _legacy_bbc_continuation_compatibility(
         writer_profile_version=BBC_PROFILE_VERSION,
         writer_profile_hash=BBC_WRITER_PROFILE_SHA256,
     )
-    legacy_request, _legacy_hash = _request_facts(
+    legacy_request, legacy_hash = _request_facts(
         project_path,
         run,
         continuation,
@@ -563,8 +614,9 @@ def _legacy_bbc_continuation_compatibility(
         raise _workflow_error("legacy continuation request facts are not stable")
     if record is None:
         raise _workflow_error("legacy continuation has no paired Correlation operation")
-    _validate_operation_identity(record, store, continuation, current_hash)
-    return current_hash
+    request_hash = legacy_hash if record.request_hash == legacy_hash else current_hash
+    _validate_operation_identity(record, store, continuation, request_hash)
+    return request_hash
 
 
 def multicam_alignment_status(
@@ -598,17 +650,27 @@ def multicam_alignment_status(
         raise _workflow_error("required continuation has no durable setup")
     if not _alignment_runtime_is_released():
         return _deferred_alignment_status(continuation)
-    profile_is_current = (
-        continuation.writer_profile_name == AUDALIGN_CORRELATION_PROFILE_NAME
-        and continuation.writer_profile_version == AUDALIGN_CORRELATION_PROFILE_VERSION
-        and continuation.writer_profile_hash == AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256
-    )
-    profile_is_legacy = (
+    profile_is_bbc = (
         continuation.writer_profile_name == BBC_PROFILE_NAME
         and continuation.writer_profile_version == BBC_PROFILE_VERSION
         and continuation.writer_profile_hash == BBC_WRITER_PROFILE_SHA256
     )
-    if not profile_is_current and not profile_is_legacy:
+    correlation_profiles: dict[tuple[int | None, str | None], dict[str, object]] = {
+        (AUDALIGN_TWO_STAGE_PROFILE_VERSION, AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256):
+            AUDALIGN_TWO_STAGE_WRITER_PROFILE,
+        (AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION, AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256):
+            AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE,
+        (AUDALIGN_OVERLAP_PROFILE_VERSION, AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256):
+            AUDALIGN_OVERLAP_WRITER_PROFILE,
+        (AUDALIGN_OVERLAP_V2_PROFILE_VERSION, AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256):
+            AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
+        (AUDALIGN_CORRELATION_PROFILE_VERSION, AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256):
+            AUDALIGN_CORRELATION_WRITER_PROFILE,
+    }
+    correlation_profile = correlation_profiles.get((
+        continuation.writer_profile_version, continuation.writer_profile_hash,
+    )) if continuation.writer_profile_name == AUDALIGN_CORRELATION_PROFILE_NAME else None
+    if correlation_profile is None and not profile_is_bbc:
         raise _workflow_error("continuation writer profile is not a supported frozen identity")
     assert continuation.operation_id is not None
     assert continuation.alignment_id is not None
@@ -618,7 +680,7 @@ def multicam_alignment_status(
         record = store.read(continuation.operation_id, allow_writer_temp=True)
     except Exception as error:
         raise _workflow_error("media operation record is unreadable") from error
-    if profile_is_legacy:
+    if profile_is_bbc:
         request_hash = _legacy_bbc_continuation_compatibility(
             project_path,
             run,
@@ -627,23 +689,19 @@ def multicam_alignment_status(
             record,
             store,
         )
-        read_only_compatibility = True
+        historical_correlation = False
     else:
-        _require_continuation_profile(
-            continuation,
-            writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-            writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
-            writer_profile_hash=AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
-            description="continuation writer profile is not the current Correlation profile",
-        )
+        assert correlation_profile is not None
+        assert continuation.writer_profile_version is not None
+        assert continuation.writer_profile_hash is not None
         _validate_continuation_identity(
             project_path,
             run,
             continuation,
             run.multicam_setup,
             writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
-            writer_profile_version=AUDALIGN_CORRELATION_PROFILE_VERSION,
-            writer_profile_hash=AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+            writer_profile_version=continuation.writer_profile_version,
+            writer_profile_hash=continuation.writer_profile_hash,
         )
         try:
             _request, request_hash = _request_facts(
@@ -651,16 +709,28 @@ def multicam_alignment_status(
                 run,
                 continuation,
                 run.multicam_setup,
-                AUDALIGN_CORRELATION_WRITER_PROFILE,
+                correlation_profile,
                 expected_request_hash=continuation.request_hash,
             )
         except WorkflowError:
             raise
         except Exception as error:
             raise _workflow_error("automatic alignment request could not be revalidated") from error
-        read_only_compatibility = False
+        historical_correlation = correlation_profile != AUDALIGN_TWO_STAGE_WRITER_PROFILE
     if record is None:
-        assert not read_only_compatibility
+        if historical_correlation:
+            return {
+                "schema_version": 1,
+                "status": "interrupted",
+                "operation_id": continuation.operation_id,
+                "alignment_ref": None,
+                "failure": MediaOperationFailure(
+                    code="alignment_interrupted",
+                    responsibility="roughcut_core",
+                    action="recover_abandoned_media_operation",
+                    message_code="alignment_interrupted",
+                ).to_dict(),
+            }
         return {
             "schema_version": 1,
             "status": "pending",
@@ -669,7 +739,7 @@ def multicam_alignment_status(
             "failure": None,
         }
     _validate_operation_identity(record, store, continuation, request_hash)
-    if not read_only_compatibility:
+    if not profile_is_bbc and record.status in {"pending", "running"}:
         try:
             record = media_operation_status(project_path, continuation.operation_id)
         except Exception as error:

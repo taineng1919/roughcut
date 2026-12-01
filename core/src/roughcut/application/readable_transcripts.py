@@ -783,17 +783,14 @@ def _adoption_by_segment(
     for clip in overlay.clips:
         if isinstance(clip, NarrationPlaceholderClip):
             continue
-        key = (clip.source_id, clip.transcript_version_id, clip.segment_id)
-        segment = segments.get(key)
-        if segment is None:
-            raise ProjectError("overlay clip is outside readable transcript")
-        if (
-            clip.source_in_ticks < segment.start_ticks
-            or clip.source_out_ticks > segment.end_ticks
-            or clip.source_out_ticks <= clip.source_in_ticks
-        ):
-            raise ProjectError("overlay clip range is invalid")
-        ranges.setdefault(key, []).append((clip.source_in_ticks, clip.source_out_ticks))
+        for ref in clip.played_refs():
+            key = (ref.source_id, ref.transcript_version_id, ref.segment_id)
+            segment = segments.get(key)
+            if segment is None:
+                raise ProjectError("overlay clip is outside readable transcript")
+            if ref.start_ticks < segment.start_ticks or ref.end_ticks > segment.end_ticks:
+                raise ProjectError("overlay clip range is invalid")
+            ranges.setdefault(key, []).append((ref.start_ticks, ref.end_ticks))
     result: dict[tuple[str, str, str], str] = {}
     for key, segment in segments.items():
         intervals = sorted(ranges.get(key, []))
@@ -1672,15 +1669,7 @@ def _artifact_markdown(
             {
                 "clip_id": clip.clip_id,
                 "display_number": number,
-                "refs": [
-                    {
-                        "source_id": clip.source_id,
-                        "transcript_version_id": clip.transcript_version_id,
-                        "segment_id": clip.segment_id,
-                        "start_ticks": clip.source_in_ticks,
-                        "end_ticks": clip.source_out_ticks,
-                    }
-                ],
+                "refs": [ref.to_dict() for ref in clip.played_refs()],
             }
         )
     mapping: dict[str, object] = {

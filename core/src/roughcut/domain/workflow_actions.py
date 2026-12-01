@@ -6,7 +6,8 @@ import re
 import unicodedata
 from typing import Any, cast
 
-from roughcut.domain.errors import WorkflowError
+from roughcut.domain.content_draft import ContinuousSourceRange
+from roughcut.domain.errors import ProjectError, WorkflowError
 from roughcut.domain.workflow import (
     WORKFLOW_ACTIONS,
     MulticamSetupDeclaration,
@@ -430,7 +431,7 @@ def _submit_draft(value: object) -> dict[str, object]:
             raise _invalid(f"blocks[{index}] must be an object")
         kind = block.get("kind")
         if kind == "source_excerpt":
-            allowed = {"block_id", "kind", "refs", "canonical_text"}
+            allowed = {"block_id", "kind", "refs", "canonical_text", "continuous_ranges"}
             if set(block) - allowed or not {"block_id", "kind", "refs"}.issubset(block):
                 raise _invalid(f"blocks[{index}] fields are invalid")
             current = cast(dict[str, Any], block)
@@ -449,6 +450,16 @@ def _submit_draft(value: object) -> dict[str, object]:
                 parsed["canonical_text"] = _text(
                     current["canonical_text"], f"blocks[{index}].canonical_text"
                 )
+            if "continuous_ranges" in current:
+                ranges = current["continuous_ranges"]
+                if not isinstance(ranges, list):
+                    raise _invalid(f"blocks[{index}].continuous_ranges must be an array")
+                try:
+                    parsed["continuous_ranges"] = [
+                        ContinuousSourceRange.from_dict(decision).to_dict() for decision in ranges
+                    ]
+                except ProjectError as error:
+                    raise _invalid(f"blocks[{index}].continuous_ranges is invalid") from error
         elif kind == "narration":
             current = _closed(
                 block,

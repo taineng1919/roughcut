@@ -551,5 +551,5 @@ def test_isolated_offline_e2e_updates_controlled_old_wheel_without_large_compone
     assert health.returncode == 0, health.stderr
     assert diagnostics.returncode == 0, diagnostics.stderr
     assert json.loads(health.stdout)["core_version"] == CORE_VERSION
-    assert json.loads(health.stdout)["tool_schema_version"] == 32
+    assert json.loads(health.stdout)["tool_schema_version"] == 33
     assert json.loads(diagnostics.stdout)["ok"] is True

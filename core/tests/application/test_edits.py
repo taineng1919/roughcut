@@ -1087,7 +1087,7 @@ def test_actual_cli_and_stdio_mcp_edit_change_payloads_are_equivalent(tmp_path: 
     assert _normalized_change_payload(json.loads(cli.stdout)) == _normalized_change_payload(
         mcp_payload
     )
-    assert TOOL_SCHEMA_VERSION == 32
+    assert TOOL_SCHEMA_VERSION == 33
 
 
 def test_cli_and_mcp_edit_failures_use_the_same_versioned_error(tmp_path: Path) -> None:
@@ -1126,7 +1126,7 @@ def test_cli_and_mcp_edit_failures_use_the_same_versioned_error(tmp_path: Path) 
     )
     mcp_payload = json.loads(mcp.stdout)["result"]["structuredContent"]
     assert cli_payload["error"] == mcp_payload["error"] == {"code": "invalid_arguments"}
-    assert cli_payload["tool_schema_version"] == mcp_payload["tool_schema_version"] == 32
+    assert cli_payload["tool_schema_version"] == mcp_payload["tool_schema_version"] == 33
 
     state = _single_project(tmp_path / "domain")
     domain_cli = subprocess.run(

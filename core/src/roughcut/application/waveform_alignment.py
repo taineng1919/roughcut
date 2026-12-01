@@ -71,6 +71,7 @@ class WaveformEnvelope:
     mono: tuple[float, ...]
     left: tuple[float, ...]
     right: tuple[float, ...]
+    decoded_duration_ticks: int | None = None
 
     def channel(self, name: str) -> tuple[float, ...]:
         if name == "mono":
@@ -159,7 +160,8 @@ class _EnvelopeAccumulator:
     ever resident or written.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, bin_samples: int = WAVEFORM_COARSE_BIN_SAMPLES) -> None:
+        self._bin_samples = bin_samples
         self._buffer = bytearray()
         # interleaved stereo floats awaiting a complete coarse bin
         self._tail: array[Any] = array("f")
@@ -175,7 +177,7 @@ class _EnvelopeAccumulator:
         values = _float_values(bytes(self._buffer[:usable]))
         del self._buffer[:usable]
         self._tail.extend(values)
-        bin_samples = 2 * WAVEFORM_COARSE_BIN_SAMPLES
+        bin_samples = 2 * self._bin_samples
         while len(self._tail) >= bin_samples:
             block = self._tail[:bin_samples]
             del self._tail[:bin_samples]
@@ -198,18 +200,21 @@ class _EnvelopeAccumulator:
             # A complete FFmpeg f32le sample is required. The stream runner
             # has already drained the child, so this is a closed decode error.
             raise WaveformDecodeError("FFmpeg returned a partial stereo frame")
-        if len(self._tail) >= 2:
-            # The final partial second still contributes its own RMS bin,
-            # matching the historical ceil(duration) bin count.
-            self._append_bin(self._tail)
-        elif self._tail:
+        if len(self._tail) % 2:
             raise WaveformDecodeError("FFmpeg returned a partial stereo frame")
+        decoded_samples = len(self._mono) * self._bin_samples + len(self._tail) // 2
+        if self._tail:
+            # Preserve the trailing partial RMS bin.
+            self._append_bin(self._tail)
         if not self._mono:
             raise WaveformDecodeError("FFmpeg returned no audio envelope")
         return WaveformEnvelope(
             mono=tuple(self._mono),
             left=tuple(self._left),
             right=tuple(self._right),
+            decoded_duration_ticks=_samples_to_ticks(
+                decoded_samples, WAVEFORM_COARSE_DECODE_SAMPLE_RATE_HZ
+            ),
         )
 
 
@@ -266,9 +271,13 @@ def stream_source_envelope(
     *,
     ffmpeg_command: str,
     budget: ChildBudget,
+    bin_ticks: int = WAVEFORM_COARSE_BIN_TICKS,
+    speech_band: bool = False,
 ) -> WaveformEnvelope:
     """Stream one Source once as a full-speech-band stereo envelope."""
-    accumulator = _EnvelopeAccumulator()
+    accumulator = _EnvelopeAccumulator(
+        bin_ticks * WAVEFORM_COARSE_DECODE_SAMPLE_RATE_HZ // ALIGNMENT_TICKS_PER_SECOND
+    )
     command = [
         ffmpeg_command,
         "-hide_banner",
@@ -282,6 +291,7 @@ def stream_source_envelope(
         "-map_metadata",
         "-1",
         "-vn",
+        *(["-af", "highpass=f=300,lowpass=f=3400"] if speech_band else []),
         "-ac",
         "2",
         "-ar",

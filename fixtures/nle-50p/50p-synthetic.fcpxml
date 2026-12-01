@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.14">
+  <resources>
+    <format id="format-1920x1080-50-1" name="RoughcutFormat1920x1080-50_1" frameDuration="1/50s" width="1920" height="1080" colorSpace="1-1-1 (Rec. 709)" />
+    <format id="format-source-160x90-50-1" name="RoughcutSourceFormat160x90-50_1" frameDuration="1/50s" width="160" height="90" />
+    <asset id="asset-case_1_illegal_connected_offset_aux_source" name="auxiliary" uid="case_1_illegal_connected_offset_aux_source" start="90001/25s" duration="5s" hasVideo="1" hasAudio="1" format="format-source-160x90-50-1" audioRate="48000" audioSources="1" audioChannels="2">
+      <media-rep kind="original-media" src="file:///roughcut-synthetic-fixture/auxiliary.mov" />
+    </asset>
+    <asset id="asset-case_1_illegal_connected_offset_main_source" name="main" uid="case_1_illegal_connected_offset_main_source" start="90001/25s" duration="5s" hasVideo="1" hasAudio="1" format="format-source-160x90-50-1" audioRate="48000" audioSources="1" audioChannels="2">
+      <media-rep kind="original-media" src="file:///roughcut-synthetic-fixture/main.mov" />
+    </asset>
+  </resources>
+  <library>
+    <event name="Roughcut NLE handoff">
+      <project name="Roughcut editable handoff">
+        <sequence format="format-1920x1080-50-1" duration="2s" tcStart="0s" tcFormat="NDF">
+          <spine>
+            <asset-clip name="main" ref="asset-case_1_illegal_connected_offset_main_source" format="format-source-160x90-50-1" offset="0s" start="180013/50s" duration="2s" audioRole="dialogue">
+              <note>case_1_illegal_connected_offset_main | main | case_1_illegal_connected_offset_main_source</note>
+              <asset-clip name="auxiliary" ref="asset-case_1_illegal_connected_offset_aux_source" format="format-source-160x90-50-1" offset="180033/50s" start="90047/25s" duration="6/5s" lane="1" audioRole="dialogue">
+                <note>case_1_illegal_connected_offset_aux | aux1 | case_1_illegal_connected_offset_aux_source</note>
+                <audio-channel-source srcCh="1, 2" outCh="L, R" enabled="0" />
+              </asset-clip>
+              <audio-channel-source srcCh="1, 2" outCh="L, R" />
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>

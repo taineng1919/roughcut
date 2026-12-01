@@ -773,18 +773,17 @@ def _proposal_matches_draft(
                 ("narration_placeholder", block.block_id, block.text)
             )
             continue
-        refs = block.refs if isinstance(block, SourceExcerptBlock) else block.recorded_refs
-        expected.extend(
-            (
-                "ref",
-                ref.source_id,
-                ref.transcript_version_id,
-                ref.segment_id,
-                ref.start_ticks,
-                ref.end_ticks,
-            )
-            for ref in refs
+        groups = (
+            block.playback_groups()
+            if isinstance(block, SourceExcerptBlock)
+            else tuple((ref,) for ref in block.recorded_refs)
         )
+        for refs in groups:
+            first = refs[0]
+            expected.append((
+                "ref", first.source_id, first.transcript_version_id, first.segment_id,
+                first.start_ticks, refs[-1].end_ticks, refs if len(refs) > 1 else (),
+            ))
     actual: list[tuple[object, ...]] = []
     for clip in proposal.clips:
         if isinstance(clip, NarrationPlaceholderClip):
@@ -800,6 +799,7 @@ def _proposal_matches_draft(
                     clip.segment_id,
                     clip.source_in_ticks,
                     clip.source_out_ticks,
+                    clip.source_refs,
                 )
             )
     return actual == expected

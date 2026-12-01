@@ -159,13 +159,52 @@ def _integrity_error(message: str) -> NleHandoffError:
     return NleHandoffError("nle_export_integrity_error", f"Roughcut NLE time {message}")
 
 
+def _clip_error(
+    clip: NleHandoffClip, field: str, actual: object, expected: object, *,
+    code: str = "nle_export_rate_unsupported", message: str | None = None,
+) -> NleHandoffError:
+    return NleHandoffError(
+        code,
+        f"Roughcut NLE clip {clip.logical_clip_id!r} ({clip.source_id!r}) {message or field}: "
+        f"got {actual}, expected {expected}",
+        details={
+            "source_id": clip.source_id, "clip_id": clip.logical_clip_id,
+            "field": field, "actual": actual, "expected": expected,
+        },
+    )
+
+
+def _validate_sync(
+    clip: NleHandoffClip,
+    sync_error: int,
+    *,
+    project_rate: RationalRate,
+    source_rate: RationalRate | None,
+    parent_rate: RationalRate | None,
+) -> None:
+    if source_rate is None:
+        return
+    same_50p = project_rate.ticks_per_frame == source_rate.ticks_per_frame == 2400 and (
+        parent_rate is None or parent_rate.ticks_per_frame == 2400
+    )
+    limit = source_rate.ticks_per_frame // 2
+    if not same_50p and {project_rate.ticks_per_frame, source_rate.ticks_per_frame} == {2400, 4800}:
+        limit = min(limit, project_rate.ticks_per_frame // 2)
+    if abs(sync_error) > limit:
+        raise _clip_error(clip, "quantization_sync_error_ticks", abs(sync_error), limit)
+    if same_50p and clip.alignment_residual_ticks + abs(sync_error) > 2400:
+        raise _clip_error(
+            clip, "combined_sync_error_ticks", clip.alignment_residual_ticks + abs(sync_error), 2400
+        )
+
+
 def _source_rate_for_fcpxml(clip: NleHandoffClip) -> RationalRate | None:
     if "video" not in clip.media_types:
         return None
     if clip.source_is_vfr:
-        raise _error("variable-frame-rate video Source is unsupported")
+        raise _clip_error(clip, "source_is_vfr", True, False, message="variable-frame-rate video Source is unsupported")
     if clip.source_nominal_frame_rate is None:
-        raise _error("video Source nominal frame rate is unavailable")
+        raise _clip_error(clip, "source_nominal_frame_rate", None, "verified CFR rate")
     try:
         source_ticks_per_frame = clip.source_nominal_frame_rate.ticks_per_frame
     except ValueError as error:
@@ -179,11 +218,15 @@ def _serialize_source_start(
     clip: NleHandoffClip,
     *,
     desired_start_ticks: int | None = None,
+    audio_grid: RationalRate | None = None,
 ) -> tuple[int, int, RationalRate | None]:
     desired = clip.source_in_ticks if desired_start_ticks is None else desired_start_ticks
     if isinstance(desired, bool) or not isinstance(desired, int) or desired < 0:
-        raise _error("desired serialized source start must be a non-negative integer tick value")
-    source_rate = _source_rate_for_fcpxml(clip)
+        raise _clip_error(
+            clip, "source_in_ticks", desired, "non-negative integer ticks",
+            message="desired serialized source start must be a non-negative integer tick value",
+        )
+    source_rate = _source_rate_for_fcpxml(clip) or audio_grid
     if source_rate is None:
         return desired, 0, None
     serialized = frame_boundary_ticks(desired, source_rate)
@@ -200,9 +243,11 @@ def _validate_serialized_source_range(
     if source_start_ticks < 0:
         raise _integrity_error("serialized source start is negative")
     source_end_ticks = source_start_ticks + duration_ticks
-    if source_end_ticks > clip.source_duration_ticks:
-        raise _integrity_error(
-            f"serialized source range exceeds original Source {clip.source_id!r} duration"
+    if source_end_ticks > clip.playable_source_duration_ticks:
+        raise _clip_error(
+            clip, "source_out_ticks", source_end_ticks,
+            clip.playable_source_duration_ticks, code="nle_export_integrity_error",
+            message="serialized range exceeds original Source duration",
         )
     if source_rate is not None:
         ticks_per_frame = source_rate.ticks_per_frame
@@ -220,10 +265,11 @@ def _make_fcpxml_clip_timing(
     canonical_alignment_delta_ticks: int | None = None,
     serialized_alignment_delta_ticks: int | None = None,
     sync_error_ticks: int | None = None,
+    enforce_50p_source_budget: bool = False,
 ) -> FcpxmlClipTiming:
     duration_ticks = timeline_out_ticks - timeline_in_ticks
     if duration_ticks <= 0:
-        raise _error("a timeline clip quantizes to zero frames")
+        raise _clip_error(clip, "timeline_duration_ticks", duration_ticks, "> 0 ticks", message="timeline clip quantizes to zero frames")
     source_start_ticks, source_delta_ticks, source_rate = (
         _serialize_source_start(clip) if serialized_source is None else serialized_source
     )
@@ -233,6 +279,13 @@ def _make_fcpxml_clip_timing(
         duration_ticks=duration_ticks,
         source_rate=source_rate,
     )
+    if enforce_50p_source_budget and source_rate is not None and source_rate.ticks_per_frame == 2400:
+        for field, actual, selected in (
+            ("source_in_ticks", source_start_ticks, clip.source_in_ticks),
+            ("source_out_ticks", source_start_ticks + duration_ticks, clip.source_out_ticks),
+        ):
+            if abs(actual - selected) > 2400:
+                raise _clip_error(clip, field, actual, f"{selected} ± 2400 ticks")
     return FcpxmlClipTiming(
         track_id=clip.track_id,
         logical_clip_id=clip.logical_clip_id,
@@ -276,8 +329,9 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
     )
     if projected_boundaries[0] != 0:
         raise _integrity_error("the projected sequence does not start at zero")
-    if any(end <= start for start, end in pairwise(projected_boundaries)):
-        raise _error("a timeline clip quantizes to zero frames")
+    for clip, (start, end) in zip(main_clips, pairwise(projected_boundaries), strict=True):
+        if end <= start:
+            raise _clip_error(clip, "timeline_duration_ticks", end - start, "> 0 ticks", message="timeline clip quantizes to zero frames")
     sequence_duration_ticks = projected_boundaries[-1]
     if sequence_duration_ticks <= 0:
         raise _error("the projected sequence duration is not positive")
@@ -291,6 +345,7 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             boundary_cache[ticks] = value
         return value
 
+    audio_grid = timeline.frame_rate if timeline.frame_rate.ticks_per_frame == 2400 else None
     timings: list[FcpxmlClipTiming] = []
     main_timing_by_key: dict[tuple[str, str], FcpxmlClipTiming] = {}
     for index, clip in enumerate(main_clips):
@@ -299,6 +354,8 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             timeline_in_ticks=projected_boundaries[index],
             timeline_out_ticks=projected_boundaries[index + 1],
             offset_ticks=projected_boundaries[index],
+            enforce_50p_source_budget=timeline.frame_rate.ticks_per_frame == 2400,
+            serialized_source=_serialize_source_start(clip, audio_grid=audio_grid),
         )
         timings.append(timing)
         main_timing_by_key[(clip.track_id, clip.logical_clip_id)] = timing
@@ -315,7 +372,7 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             if item_end < item_start:
                 raise _error("an auxiliary timeline item has an inverted target range")
             if isinstance(item, NleHandoffClip) and item_end == item_start:
-                raise _error("a timeline clip quantizes to zero frames")
+                raise _clip_error(item, "timeline_duration_ticks", 0, "> 0 ticks", message="timeline clip quantizes to zero frames")
             previous_projected_end = item_end
             if not isinstance(item, NleHandoffClip):
                 continue
@@ -345,12 +402,30 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             raw_offset_ticks = (
                 parent_timing.start_ticks + item_start - parent_timing.timeline_in_ticks
             )
-            offset_ticks = frame_boundary_ticks(raw_offset_ticks, timeline.frame_rate)
+            parent_origin_ticks = parent.source_timecode_origin_ticks
+            absolute_offset_ticks = frame_boundary_ticks(
+                parent_origin_ticks + raw_offset_ticks,
+                timeline.frame_rate,
+            )
+            if absolute_offset_ticks < parent_origin_ticks + parent_timing.start_ticks:
+                absolute_offset_ticks += timeline.frame_rate.ticks_per_frame
             ticks_to_exact_frame(
-                offset_ticks,
+                absolute_offset_ticks,
                 timeline.frame_rate,
                 field="connected child offset",
             )
+            offset_ticks = absolute_offset_ticks - parent_origin_ticks
+            if (
+                offset_ticks < parent_timing.start_ticks
+                or offset_ticks >= parent_timing.start_ticks + parent_timing.duration_ticks
+            ):
+                raise _clip_error(
+                    item,
+                    "connected child offset",
+                    absolute_offset_ticks,
+                    f"[{parent_origin_ticks + parent_timing.start_ticks}, "
+                    f"{parent_origin_ticks + parent_timing.start_ticks + parent_timing.duration_ticks})",
+                )
 
             canonical_main_at_child = (
                 parent.source_in_ticks + item.timeline_in_ticks - parent.timeline_in_ticks
@@ -362,12 +437,15 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             serialized_source = _serialize_source_start(
                 item,
                 desired_start_ticks=desired_child_start,
+                audio_grid=audio_grid,
             )
             serialized_delta = serialized_source[0] - offset_ticks
             sync_error = serialized_delta - canonical_delta
             source_rate = serialized_source[2]
-            if source_rate is not None and abs(sync_error) * 2 > source_rate.ticks_per_frame:
-                raise _error("connected child alignment error exceeds half a source frame")
+            _validate_sync(
+                item, sync_error, project_rate=timeline.frame_rate, source_rate=source_rate,
+                parent_rate=parent.source_nominal_frame_rate,
+            )
             timing = _make_fcpxml_clip_timing(
                 item,
                 timeline_in_ticks=item_start,
@@ -377,6 +455,7 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
                 canonical_alignment_delta_ticks=canonical_delta,
                 serialized_alignment_delta_ticks=serialized_delta,
                 sync_error_ticks=sync_error,
+                enforce_50p_source_budget=timeline.frame_rate.ticks_per_frame == 2400,
             )
             timings.append(timing)
 
@@ -402,6 +481,80 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             default=0,
         ),
     )
+
+
+def fcp7_source_duration_ticks(clip: NleHandoffClip, rate: RationalRate) -> int:
+    """Use only complete frames when expressing a 50p audio-only file extent."""
+    duration = clip.playable_source_duration_ticks
+    if rate.ticks_per_frame == 2_400 and "video" not in clip.media_types:
+        return duration - duration % rate.ticks_per_frame
+    return duration
+
+
+def project_fcp7_timing(timeline: NleHandoffTimeline) -> dict[str, Fcp7FrameRange]:
+    """Project the exact frame fields both the FCP7 writer and merge guard use."""
+    rate = timeline.frame_rate
+    project_step = rate.ticks_per_frame
+    shared = (
+        project_fcpxml_timing(timeline)
+        if project_step == 2400 and all(
+            clip.source_nominal_frame_rate is None
+            or clip.source_nominal_frame_rate.ticks_per_frame == project_step
+            for track in timeline.tracks for clip in track.clips
+        )
+        else None
+    )
+    result = {}
+    for track in timeline.tracks:
+        for clip in track.clips:
+            source_rate = _source_rate_for_fcpxml(clip) or rate
+            if shared is not None:
+                timing = shared.for_clip(clip)
+                start = timing.start_ticks // project_step
+                result[clip.logical_clip_id] = Fcp7FrameRange(
+                    start, start + timing.duration_ticks // project_step,
+                    timing.timeline_in_ticks // project_step,
+                    timing.timeline_out_ticks // project_step, None,
+                )
+                continue
+            try:
+                result[clip.logical_clip_id] = fcp7_frame_range(
+                    source_in_ticks=clip.source_in_ticks, source_out_ticks=clip.source_out_ticks,
+                    timeline_in_ticks=clip.timeline_in_ticks, timeline_out_ticks=clip.timeline_out_ticks,
+                    source_duration_ticks=fcp7_source_duration_ticks(clip, source_rate),
+                    sequence_rate=rate, source_rate=source_rate,
+                )
+            except NleHandoffError as error:
+                raise _clip_error(
+                    clip, "frame_range", [clip.source_in_ticks, clip.source_out_ticks], str(error)
+                ) from error
+    if shared is None:
+        for track in timeline.auxiliary_tracks:
+            for clip in track.clips:
+                parent = next(
+                    item for item in timeline.main_track.clips
+                    if item.timeline_in_ticks <= clip.timeline_in_ticks
+                    and clip.timeline_out_ticks <= item.timeline_out_ticks
+                )
+                source_step = (clip.source_nominal_frame_rate or rate).ticks_per_frame
+                parent_step = (parent.source_nominal_frame_rate or rate).ticks_per_frame
+                offsets = []
+                for item, source_grid in ((clip, source_step), (parent, parent_step)):
+                    frames = result[item.logical_clip_id]
+                    offsets.append(
+                        (frames.source_in - frames.timeline_in) * project_step
+                        + (frames.mixed_rates_offset or 0) * source_grid
+                        - (item.source_in_ticks - item.timeline_in_ticks)
+                    )
+                if {project_step, source_step, parent_step} <= {2400, 4800} and 2400 in {
+                    project_step, source_step, parent_step
+                }:
+                    _validate_sync(
+                        clip, offsets[0] - offsets[1], project_rate=rate,
+                        source_rate=clip.source_nominal_frame_rate,
+                        parent_rate=parent.source_nominal_frame_rate,
+                    )
+    return result
 
 
 def fcp7_frame_range(

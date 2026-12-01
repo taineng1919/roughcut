@@ -1,7 +1,7 @@
 # 多机位对轨生产契约
 
 
-当前实现使用固定 Audalign CorrelationRecognizer 写入对轨结果。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
+当前实现对每个精确源配对先走 Correlation v1，再为未验证的配对定位重叠并精配。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
 
 ## 0. 平台拆分发布冻结
 
@@ -38,7 +38,7 @@ retry、polling 或第二套 runtime manager。
   `runtime.json`；
 - `approve_export` 的 core-owned export ref、用户独立批准、受控 staging、export claim、
   TransactionMarker、exact-before rollback 和原子发布；
-- 当前生产 tool schema 32、九个 workflow action/input 和五份 byte-identical canonical
+- 当前生产 tool schema 33、九个 workflow action/input 和六份 byte-identical canonical
   Skill tool-contract mirror；schema 31 是历史 Outline-widening contract state，schema 30 是历史 NLE/tool-surface contract state，schema 29 是历史 additive contract state，schema 26 是历史 M2.7
   public introduction，均只作兼容/readback 记录。
 
@@ -58,7 +58,7 @@ BBC selection、缺失 selection、provider/version/upstream mismatch 和不完�
 均在 worker/子进程/临时 workspace 创建前 fail closed；已有 exact operation ID 的历史
 readback 在安全加载当前 Project identity/scope 后、任何 Source/runtime/budget validation 之前返回。
 
-当前 CorrelationConfig 完整身份只由 `AUDALIGN_CORRELATION_WRITER_PROFILE` 产生，并以
+当前 CorrelationConfig 继承冻结的 `AUDALIGN_CORRELATION_WRITER_PROFILE` 默认参数，并以
 `canonical_sha256_v1` 形成 writer identity。其值直接对应 pinned 1.3.1 wheel 的实际默认值：
 `sample_rate=8000`、`fft_window_size=4096`、`filter_matches=0.0`、`freq_threshold=200`、
 `normalize=True`、`locality=None`、`max_lags=None`、`match_len_filter=None`、
@@ -69,6 +69,42 @@ readback 在安全加载当前 Project identity/scope 后、任何 Source/runtim
 `SCALING_16_BIT=65536`、`multiprocessing=True`、`num_processors=None` 和 `plot=False`。
 调用不接受 finder/config override；worker 从 parent 接收该 canonical typed config，构造
 pinned recognizer 后逐字段比对，config 漂移直接返回非零。
+
+新写入使用 `roughcut_audalign_correlation_fixed_offset` v5，algorithm
+`audalign_correlation` / `1.3.1+roughcut.5`。每个 exact source pair 独立执行两级策略：
+
+1. 首先执行原版 Correlation v1。主源完整解码，取副源 20/50/80% 的 15 秒窗，并沿用
+   原版探针、聚类、代表偏移和 admission。得到 `fixed_offset_verified` 且映射有实际重叠
+   即采用，保留 v1 probe evidence。没有可用的三个固定取样位置，或完整主源分析在声明的
+   磁盘、内存预算内不可行时，可直接进入下一层。
+2. 其余配对使用重叠兜底。FFmpeg 先将首音轨带通至约 300–3400 Hz，再连续分块计算
+   20 ms RMS。复用受管 Audalign 环境已有 NumPy 做全 lag FFT 相关，按每个合法重叠
+   单独归一化，最短 3.5 秒。短重叠分数按支持长度加权。粗定位采用联合准入：
+   主峰 `peak >= 0.50` 且与次峰（`>= 20 bins` 外）差值 `margin >= 0.06`，或弱峰高区分度
+   `0.30 <= peak < 0.50` 且 `margin >= 0.10` 即进入第二阶段精验证；`peak < 0.30` 或
+   弱峰低区分度（`peak < 0.50` 且 `margin < 0.10`）返回 `no_candidate` 留 `missing`；
+   低信号或强峰多峰模糊（`peak >= 0.50` 且 `margin < 0.06`）保留 `uncertain`。双方谁更长不影响搜索。
+3. 在已定位重叠内，按双方语音能量从前、中、后段各选一个互不重叠的活跃窗。
+   内缩并避开静音端点和实际 PCM 尾界。可用语音覆盖足够时优先 10–15 秒，较短重叠
+   缩到其能容纳的三个窗，最短每窗 1 秒。三个 Audalign 匹配均须有效、独立并一致
+   （单窗精峰 `peak >= 0.50`、与 `>= 2,400 ticks` 外的次峰差值 `>= 0.10`）。
+   代表偏移取三窗中位数 `sorted(offsets)[1]`，`offset_change_ticks = offsets[-1] - offsets[0]`，
+   `max_local_offset_error_ticks = max(abs(v - representative))` 上限为 `6,000 ticks`（50 ms）；
+   任意两窗 `(i, j)`（含相邻窗 `(0,1)/(1,2)` 与首末窗 `(0,2)`）偏移差上限均为
+   `min(12,000, 2,400 + (start_j - start_i) // 20,000)` ticks（20 ms 基底加 50 ppm 民用晶振温漂预算，
+   总封顶 `12,000 ticks` 与 Correlation v1 口径对齐，跨源一致容差同为 `12,000 ticks`），既覆盖长卷正常
+   晶振漂移又继续拒绝真正变速以及发生在相邻窗口之间的局部剪断跳变。
+   主机位精配解码出错以 `alignment_main_decode_failed` 结束操作，副机位解码失败
+   留在该副机位证据中。通过后保持 `fixed_offset_equal_speed`，未覆盖的区间留空。
+
+v5 可在同一产物保存 v1 主路径与 v5 兜底的各自证据。新请求哈希及 continuation ID
+绑定 `AUDALIGN_TWO_STAGE_WRITER_PROFILE`，输入哈希另绑定媒体指纹、FFmpeg/FFprobe 和
+受管 Audalign。Correlation v1、v2、v3、v4 与 BBC v1 的历史终态沿用各自身份和校验规则。
+历史 BBC continuation 与 Correlation v1 operation 的精确配对仍可读。历史 Correlation
+continuation 缺 operation 时返回 `interrupted`。已有 operation 时保留仍持锁的运行状态，
+遗留非终态通过媒体操作状态检查收敛为 `interrupted`，沿用原 operation ID 和 hash。
+
+### 2.0.1 历史 Correlation v1
 
 输入只按 caller-declared exact `source_pairs` 执行。每个 unique main Source 只 decode 一次
 为 44.1 kHz、mono、PCM16 LE full WAV；每个 pair 的 auxiliary 只保留一个 15 秒 bounded
@@ -84,7 +120,7 @@ full-full、preprocess/noisereduce/torch、waveform/BBC/fingerprint fallback 或
 fail closed 为对应 `uncertain`，worker failure 的 pair 不得因另外两个 probe 一致而 mapped。
 representative 是 winning cluster 中按 20→50→80 的第一个 probe；跨 pair owner 的一致关系
 按 deterministic source ID 选择，差异超过 `12000 ticks` 生成 Correlation conflict。
-当前写入 identity 是 `roughcut_audalign_correlation_fixed_offset` v1、algorithm
+历史写入 identity 是 `roughcut_audalign_correlation_fixed_offset` v1、algorithm
 `audalign_correlation`/`1.3.1`、evidence family `roughcut_audalign_correlation_evidence_v1`；
 完整 writer profile、selection、source basis 和 integer workspace estimate 进入 input hash。
 

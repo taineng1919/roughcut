@@ -599,7 +599,7 @@ def test_mcp_lists_the_versioned_project_and_transcript_tools() -> None:
     assert stderr == ""
     result = responses[0]["result"]
     assert isinstance(result, dict)
-    assert result["toolSchemaVersion"] == TOOL_SCHEMA_VERSION == 32
+    assert result["toolSchemaVersion"] == TOOL_SCHEMA_VERSION == 33
     assert {tool["name"] for tool in TOOLS} >= {
         "diagnostics",
         "workflow_start",

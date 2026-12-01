@@ -152,7 +152,7 @@ def test_tool_schema_and_core_version_are_exact() -> None:
     payload = health()
 
     assert payload["schema_version"] == SCHEMA_VERSION == 1
-    assert payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 32
+    assert payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 33
     assert payload["core_version"] == roughcut.__version__
 
 

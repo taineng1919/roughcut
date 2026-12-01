@@ -1,4 +1,4 @@
-"""Bounded FCPXML source-origin evidence, selected by structure, never filename.
+"""Bounded source-origin evidence, selected by structure, never filename.
 
 No subprocess or runtime tool is needed. MXF timecode and private metadata need
 an independently validated Final Cut mapping; ffprobe tags cannot supply it.
@@ -23,6 +23,8 @@ def inspect_source_timecode(
     path: Path,
     source_rate: RationalRate | None,
     expected_media_types: tuple[str, ...] | None = None,
+    *,
+    prefer_rtmd: bool = False,
 ) -> SourceTimecodeResolution:
     """Resolve one source with one open and bounded metadata reads.
 
@@ -51,7 +53,9 @@ def inspect_source_timecode(
             if header[4:8] in {b"moof", b"mfra", b"styp"}:
                 raise _invalid("fragmented QuickTime/ISO BMFF is not supported")
             if header[4:8] in {b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"}:
-                return _inspect_quicktime(reader, source_rate, expected_media_types)
+                return _inspect_quicktime(
+                    reader, source_rate, expected_media_types, prefer_rtmd=prefer_rtmd,
+                )
             return SourceTimecodeResolution(
                 "unknown", None, "unrecognized source container; no verified origin adapter"
             )

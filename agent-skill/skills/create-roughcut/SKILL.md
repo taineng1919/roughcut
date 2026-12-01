@@ -278,6 +278,12 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    回归例：原始顺序为 `seg_1、seg_2、seg_3`，采用 `seg_1` 和 `seg_3`、排除 `seg_2`，必须生成
    两个 `source_excerpt` blocks，而不是一个包含 `seg_1+seg_3` 的 block。一次组装仍不增加
    preflight API 或用户确认步骤；core 拒绝时停止并报告精确错误，不自动重放或修改 Project JSON。
+   建立首份初稿时，通常省略 `continuous_ranges`，由 Core 为同一 `source_excerpt`
+   块内同原片、同一已识别说话人、转录序号紧邻且间隔 0–0.5 秒的引用生成连续原声范围。
+   用户明确要切开的块显式传 `continuous_ranges: []`，或传覆盖实际保留组的精确范围。
+   读回生成的范围和 `duration_acceptance`，让用户在初稿确认前试听。修订时保留原样引用的
+   现有连续范围，改动后按明确剪辑决定提交，防止被删的语音重新入剪。
+
    `workflow_action(submit_draft)` 是 state-changing workflow action，不是 validator。失败后立即进入“只读诊断阶段”。
    根因未确定前，严格禁止新的 state-changing action、换 `action_id`、缩 payload、构造 dummy/minimal/single-block
    candidate、通过“先写进去看看”探测，或直接修改 Project JSON、改变业务对象；诊断阶段后续动作仅限

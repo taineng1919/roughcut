@@ -143,7 +143,10 @@ Adopted Decision、原始素材摘要和（多机位时）exact Alignment covera
 `expected_revision`、`route`（`fcpxml` 或 `fcp7_xml`）、`destination` 和
 `alignment_artifact_id`（单机位必须是 `null`；多机位必须是当前 exact deliverable ID）。
 `fcpxml` 固定生成 `roughcut_fcpxml_1_14`，`fcp7_xml` 固定生成
-`roughcut_fcp7_xml_xmeml_v5`；不传版本、编码器、lane、XML tuning 或 source locator。
+`roughcut_fcp7_xml_xmeml_v5`。确认目标剪辑软件并把它与路线一同列入批准摘要。交付
+达芬奇时传可选 `target_nle: "davinci_resolve"`（CLI `--target-nle davinci_resolve`），
+由 Core 读取 Sony RTMD 内嵌时码。Final Cut 传 `final_cut` 或省略，沿用该软件的
+Sony 零源起点。切换目标使用新的 action ID 和输出路径。
 
 调用前先用 `workflow_status`/`decision_read` 取得当前 exact subject，不能自行拼接 hash、从
 roughcut/parallel MP4 反推时码，或重新运行对轨。Core 会重新验证 Decision、Project revision、

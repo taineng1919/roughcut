@@ -1,0 +1,28 @@
+{
+  "project_fps": 50,
+  "source_fps": 50,
+  "tmcd_fps": 25,
+  "video_frame_count": 250,
+  "alignment_residual_ticks": 1200,
+  "quantization_sync_error_ticks": 1200,
+  "readback_fields": [
+    "timeline_in",
+    "timeline_out",
+    "source_in",
+    "source_out"
+  ],
+  "FCP7_and_FCPXML": [
+    [
+      0,
+      100,
+      11,
+      111
+    ],
+    [
+      20,
+      80,
+      92,
+      152
+    ]
+  ]
+}
