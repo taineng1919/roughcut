@@ -3,9 +3,15 @@
 状态为「代码与自动化已验证，实机待验」。Remote 为
 `origin/feat/roughcut-continuity-nle-export`，起点为计划提交
 `8239292d6612ce53927c00d7967320a18960e03c`。验收请锁定交付消息中的完整实现 SHA，
-并把 `git rev-parse HEAD` 一同记入验收记录。
+并把 `git rev-parse HEAD` 一同记入验收记录。每组复验创建新的对轨 operation 或新的
+验收工作流，以便实际执行两级策略。
 
 ## 独立构建与安装
+
+实机基线是 `3708c54c627ec6937b87197b79c7296b2b951215`。其已通过的连续原声、
+DJI 半速 tmcd、单双声道路由、音频尾帧和 Final Cut 直导用例继续纳入回归。
+本次复验使用同一台 MacBook Pro 的原片、应用和已安装组件，记录两个对轨组及
+Sony 双目标的独立结果。
 
 以 Python 3.11、Node 22、FFmpeg/FFprobe 和本地 `xmllint` 为验证基准。
 从现有仓库创建新工作树。将实现 SHA 和路径设为验收用值。
@@ -52,6 +58,12 @@ FFmpeg/FFprobe 8.1.1 和锁定的 Audalign 1.3.1。定向 Core 回归 286 项、
 打包 85 项、前端 198 项和 Chromium 交互 42 项均通过。Skill 契约镜像、Host 包、
 FCPXML DTD 和发布版 Review 静态字节一致性检查通过。
 
+新增回归用受管 Audalign 验证 v1 常规跨麦主路径、双向长短分卷、
+−15 dB 电平差和频响变化、片尾静音、无重叠和真实采样漂移。
+另用 67 分钟等长的合成包络验证两条分卷的全 lag 搜索。
+Sony 合成样本覆盖两种 XML 的目标时码和历史回执隔离；新稿覆盖 0.5 秒边界、
+说话人变化、未知说话人、修订继承和显式保留切点。
+
 定向回归包含 40 ms 停顿和纯停顿 trim 拒绝、50p H.264/AAC 主分卷音轨短 150 ms 时
 的三窗精配、主机位解码失败归因、历史 Correlation v1/v2 任务收尾，以及两种 XML 的
 50p 剪点、25 fps tmcd、新旧回执幂等和混帧音频读回。FCP7 和 FCPXML 合成读回的
@@ -78,6 +90,7 @@ export ROUGHCUT_TEST_FCPXML_DTD=/path/to/FCPXMLv1_14.dtd
   core/tests/adapters/test_fcp7_xml.py \
   core/tests/adapters/test_fcpxml.py \
   core/tests/adapters/test_fcpxml_source_origin.py \
+  core/tests/adapters/test_source_timecode.py \
   core/tests/adapters/test_nle_clip_organization.py \
   core/tests/test_project_output_presets.py \
   core/tests/test_nle_export_contract.py
@@ -121,22 +134,28 @@ npm --prefix review-ui run test:real-drag
 引用，正式工程和既有交付只作对照。每次 XML 输出用新 action ID 和新路径。
 
 1. **原声切点。** 用 `project-create --frame-rate 50` 建项。在同一句跨转录行
-   的位置设一个明确的保留范围。分别整篇试听和框选该句试听，听见相同的自然停顿，
+   的位置选取相邻的同说话人引用，在首稿提交时省略 `continuous_ranges`，核对 Core 已生成
+   保留范围。另用 `continuous_ranges: []` 验证明确切开。分别整篇试听和框选该句试听，
+   听见相同的自然停顿，
    核对停顿被计入总时长和审批范围。选中局部文字时核对播放入出点。修改、拆分或重排
    该句后重新试听，确认已删内容没有回来。两种 XML 导入后对照同一段原声，检查
    粗剪预览和局部 trim。纯停顿范围应被拒绝，当前剪辑版本维持原样。
 2. **长副机位与主机位分卷。** 为同一副机位精确声明两对 `source_pairs`，采用
    初稿后查 `workflow_status` 的 Alignment 结果。对两条主分卷分别抽检头尾和分卷
    切换点，检查 50p 实际同步偏差至多一源帧，副机位真实未录位置保持空档。
-   另选一条音频短于画面的主分卷核对尾窗精配结果。
+   另选一条音频短于画面的主分卷核对尾窗精配结果。常规 DJI + Sony 组核对被采用
+   的 v1 探针证据。长副对双主组记录每个配对采用的分支及兜底活跃窗起止、支持数和
+   残差，按镜次记录未录和不可验证区间。
 3. **分别导入达芬奇。** 用两个独立 50p 时间线分别导入 Roughcut 的 FCP7 XML v5 与
-   FCPXML 1.14。登记导入错误或成功状态，设置后读回时间线帧率、回放帧率、零起始
+   FCPXML 1.14。两份都以 `--target-nle davinci_resolve` 导出，确认 Sony 的
+   file timecode / asset start 来自内嵌 RTMD。登记导入错误或成功状态，设置后读回时间线帧率、回放帧率、零起始
    时码、两轨源入出点和连接段位置。50p 同帧率两份 XML 读回帧位置应完全一致。
    分别试听主声 L/R、检查副画面与默认禁用的副声，并拉长一处有原片余量的剪辑。
    用同轨混排的单声道、立体声片段核对声像，并检查带非整帧尾部的纯音频片段入出点。
    25/50 混帧对照单独记录，量化同步误差最多半个目标帧。
-4. **直接导入 Final Cut。** 导入 Roughcut FCPXML 1.14，对含 25 fps tmcd、Sony
-   RTMD 容器和中途起始的连接段分别抽帧。检查已验证的源时码、源帧范围、立体声、
+4. **直接导入 Final Cut。** 使用新 action 和新路径以 `--target-nle final_cut`
+   导出并导入 FCPXML 1.14，核对 Sony RTMD-only 资源 `start="0s"`。对含
+   25 fps tmcd、Sony RTMD 容器和中途起始的连接段分别抽帧。检查已验证的源时码、源帧范围、立体声、
    连接位置、音画关系和剪辑手柄。若达芬奇拒收 1.14，保留原始错误和 XML。
    兼容版本要通过语法和实际播放验证，再作为独立策略交付。
 5. **达芬奇转 Final Cut。** 从达芬奇导出并在 Final Cut 导入，检查 Sony 时码重定位、

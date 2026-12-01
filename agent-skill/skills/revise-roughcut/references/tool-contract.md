@@ -23,12 +23,13 @@ A schema-2 `source_excerpt` can carry `continuous_ranges` in
 zero-based `first_ref`, `ref_count` (at least two), `start_ticks` and
 `end_ticks`. Ranges are ordered, disjoint and bind an ordered slice of
 refs on one original. The first and last selected ref supply the half-open
-playback bounds. A range includes the pauses between refs. Add it only for
-a deliberate continuity decision and use initial-draft audition to approve
-the exact interval and its duration. Draft approval and Proposal compilation
-use the same displayed Brief upper bound for drafts with a continuity decision.
-Without the field, refs keep their separate playback ranges. When editing
-a range, explicitly replace or clear the affected decision before approval.
+playback bounds. A range includes the pauses between refs. On the first Draft,
+an omitted field defaults to continuity for consecutive qualifying refs with
+the same known speaker and a gap through 0.5 s. Explicit ranges or an empty
+list take precedence. Use initial-draft audition to approve the interval and
+its duration. Draft approval and Proposal compilation use the same displayed
+Brief upper bound. When editing a range, explicitly replace or clear the
+affected decision before approval.
 
 A continuous source clip adds `source_refs: {"version": 1, "refs": [...]}`
 to the Proposal and Decision. It uses the first ref as its legacy
