@@ -1390,9 +1390,11 @@ def test_approved_nle_export_is_atomic_and_idempotent(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("route", ["fcpxml", "fcp7_xml"])
-@pytest.mark.parametrize("organization", [None, "contiguous_source_mapping_v1"])
+@pytest.mark.parametrize(
+    "historical_policy", ["pre_organization", "organization_v1", "timing_v2"],
+)
 def test_new_policy_validates_legacy_receipt_without_rewriting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, organization: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, historical_policy: str,
 ) -> None:
     from roughcut.adapters.nle_clip_organization import NLE_CLIP_ORGANIZATION_POLICY
     from roughcut.adapters.nle_export_store import NleExportStore
@@ -1408,12 +1410,15 @@ def test_new_policy_validates_legacy_receipt_without_rewriting(
     prepared = nle_handoff.prepare_nle_export(root, **kwargs)
     assert prepared.request["clip_organization_policy"] == NLE_CLIP_ORGANIZATION_POLICY
     legacy_request = dict(prepared.request)
-    legacy_request.pop("export_timing_policy")
-    legacy_request.pop("project_frame_rate")
-    if organization is None:
-        legacy_request.pop("clip_organization_policy")
+    if historical_policy == "timing_v2":
+        legacy_request["export_timing_policy"] = "frame_projection_and_audio_v2"
     else:
-        legacy_request["clip_organization_policy"] = organization
+        legacy_request.pop("export_timing_policy")
+        legacy_request.pop("project_frame_rate")
+        if historical_policy == "pre_organization":
+            legacy_request.pop("clip_organization_policy")
+        else:
+            legacy_request["clip_organization_policy"] = "contiguous_source_mapping_v1"
     assert nle_export_request_hash(legacy_request) != prepared.request_hash
     with monkeypatch.context() as patch:
         patch.setattr(nle_handoff, "_request_projection", lambda **_kwargs: legacy_request)

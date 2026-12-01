@@ -63,8 +63,8 @@ auxiliary track 在切点两侧必须各有一个完整覆盖对应主片的兼�
 identity，全部原片 ID 按顺序以逗号分隔写入 note/lognote 的首字段。
 
 批准 request hash 绑定 `clip_organization_policy`、
-`export_timing_policy=frame_projection_and_audio_v2` 和 Project 帧率快照。历史组织策略 v1 及此前未写策略字段的
-回执按各自的 hash 前像和既有输出校验。相同 action 的幂等读回校验源快照、已采用决定、
+`export_timing_policy=frame_projection_and_audio_v3` 和 Project 帧率快照。时序策略 v2、
+组织策略 v1 及此前未写策略字段的历史回执按各自的 hash 前像和既有输出校验。相同 action 的幂等读回校验源快照、已采用决定、
 对轨和字节哈希，跳过 writer。重新序列化用新的 action 和目标文件。Receipt schema
 和公开 exporter profile 名称保持原版本。
 
@@ -265,13 +265,15 @@ only that representation projection; it does not alter the canonical truth.
 FCP7 的实际文件局部帧从 `in/out` 读回，FCPXML 从 `start` 减源时码 origin 再加
 `duration`。两者在同一已支持 50p 用例的读回帧位置相同。
 
-对轨残差是可信验证窗对代表偏移的实测最大偏差，Correlation v2 上限为
+对轨残差是可信验证窗对代表偏移的实测最大偏差，Correlation v2/v3 上限为
 2,400 ticks。历史 Correlation 使用已有的聚类跨度作为保守估计。导出量化误差是
 实际序列化后主副源映射在同一序列位置的相对偏差，与已持久化的代表偏移相比较。
 FCP7/FCPXML 各自量化误差最多 1,200 ticks（半个 50p 源帧），且 50p 同帧率满足
 `对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25/50 已覆盖的混帧组合额外检查
 导出相对误差不超过半个目标帧。50p 视频有效边界用 CFR 源帧数或精确 video stream
-duration 证据，长音轨尾部不能当成可剪视频。容器时长与源指纹照旧用于身份与回执校验。
+duration 证据，长音轨尾部不能当成可剪视频。50p 工程中 FCP7 纯音频文件长度仅计完整帧，
+可播放的剪点继续遵循共享量化规则。FCP7 同一逻辑轨混排单声道和立体声时，已知
+单声道的源通道 1 同时送入输出 L 和 R。容器时长与源指纹照旧用于身份与回执校验。
 
 ## 4. 独立 Core-owned NLE approval boundary
 

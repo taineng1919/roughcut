@@ -1,16 +1,16 @@
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from fractions import Fraction
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+from nle_test_fixtures import build_mixed_rate_timeline, build_timeline
 
 from roughcut.adapters.fcp7_xml import write_fcp7_xml
 from roughcut.domain.nle_handoff import NleHandoffError
 from roughcut.domain.time import RationalRate
-from nle_test_fixtures import build_mixed_rate_timeline, build_timeline
 
 
 def test_fcp7_multicam_has_ordered_tracks_av_links_and_gaps(tmp_path: Path) -> None:
@@ -259,3 +259,66 @@ def test_fcp7_rejects_unrepresentable_vendor_rate(tmp_path: Path) -> None:
     timeline = build_timeline(tmp_path, multicam=False, rate=RationalRate(100, 3))
     with pytest.raises(NleHandoffError, match="cannot represent frame rate"):
         write_fcp7_xml(timeline)
+
+
+def test_fcp7_mixed_mono_and_stereo_route_each_source_channel(tmp_path: Path) -> None:
+    timeline = build_timeline(tmp_path, multicam=False)
+    main = timeline.main_track
+    stereo, mono, _ = main.clips
+    stereo = replace(stereo, source_audio_channels=2)
+    mono = replace(
+        mono,
+        source_id="source_mono",
+        source_locator=tmp_path / "mono.mov",
+        source_audio_channels=1,
+    )
+    timeline = replace(
+        timeline,
+        duration_ticks=mono.timeline_out_ticks,
+        tracks=(replace(main, items=(stereo, mono)),),
+    )
+
+    root = ET.fromstring(write_fcp7_xml(timeline))
+    tracks = root.findall("./sequence/media/audio/track")
+    assert [track.findtext("outputchannelindex") for track in tracks] == ["1", "2"]
+    assert [
+        [clip.findtext("sourcetrack/trackindex") for clip in track.findall("clipitem")]
+        for track in tracks
+    ] == [["1", "1"], ["2", "1"]]
+    assert {
+        link.findtext("linkclipref") for link in tracks[1].findall("clipitem[2]/link")
+    } == {"video-clip_2", "audio-clip_2", "audio-ch2-clip_2"}
+    assert root.findtext(".//file[@id='file-source_mono']/media/audio/channelcount") == "1"
+
+
+def test_fcp7_50p_fractional_audio_tail_matches_fcpxml_clip_frames(tmp_path: Path) -> None:
+    from roughcut.adapters.fcpxml import write_fcpxml
+
+    timeline = build_timeline(tmp_path, multicam=False, rate=RationalRate(50, 1))
+    main = timeline.main_track
+    audio = replace(
+        main.clips[0],
+        source_locator=tmp_path / "audio.wav",
+        source_duration_ticks=241_200,
+        source_in_ticks=2_400,
+        source_out_ticks=240_000,
+        timeline_out_ticks=237_600,
+        source_nominal_frame_rate=None,
+        source_width=None,
+        source_height=None,
+        media_types=("audio",),
+    )
+    timeline = replace(
+        timeline,
+        duration_ticks=audio.timeline_out_ticks,
+        tracks=(replace(main, items=(audio,), media_types=("audio",)),),
+    )
+    fcp7 = ET.fromstring(write_fcp7_xml(timeline)).find(".//clipitem")
+    fcpxml = ET.fromstring(write_fcpxml(timeline)).find(".//spine/asset-clip")
+    assert fcp7 is not None and fcpxml is not None
+    assert fcp7.findtext("file/duration") == "100"
+    start = int(fcp7.findtext("in", "-1"))
+    end = int(fcp7.findtext("out", "-1"))
+    assert start == Fraction(fcpxml.attrib["start"].removesuffix("s")) * 50 == 1
+    assert end - start == Fraction(fcpxml.attrib["duration"].removesuffix("s")) * 50 == 99
+    assert end == 100

@@ -78,7 +78,8 @@ from roughcut.domain.workflow import (
 )
 
 DecisionLike: TypeAlias = EditDecision | MultiSourceEditDecision
-NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v2"
+NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v3"
+LEGACY_NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v2"
 
 
 @dataclass(frozen=True)
@@ -558,13 +559,17 @@ def _approve_nle_export_locked(
             alignment_artifact_id=alignment_artifact_id,
         )
         legacy_request = dict(prepared.request)
+        legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY
+        timing_v2_hash = nle_export_request_hash(legacy_request)
         legacy_request.pop("export_timing_policy")
         legacy_request.pop("project_frame_rate")
         legacy_request["clip_organization_policy"] = LEGACY_NLE_CLIP_ORGANIZATION_POLICY
         legacy_hash = nle_export_request_hash(legacy_request)
         legacy_request.pop("clip_organization_policy")
         pre_organization_hash = nle_export_request_hash(legacy_request)
-        if existing.request_hash not in {prepared.request_hash, legacy_hash, pre_organization_hash}:
+        if existing.request_hash not in {
+            prepared.request_hash, timing_v2_hash, legacy_hash, pre_organization_hash,
+        }:
             raise _error(
                 "nle_export_action_conflict",
                 "the current truth does not match the existing NLE receipt",

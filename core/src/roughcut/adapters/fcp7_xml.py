@@ -151,7 +151,7 @@ def _add_track_items(
             ET.SubElement(item, "file", {"id": f"file-{clip.source_id}"})
         sourcetrack = ET.SubElement(item, "sourcetrack")
         _text(sourcetrack, "mediatype", media_type)
-        _text(sourcetrack, "trackindex", channel)
+        _text(sourcetrack, "trackindex", 1 if clip.source_audio_channels == 1 else channel)
         _add_links(
             item,
             clip,
@@ -186,15 +186,14 @@ def _add_file_definition(
     source_rate = _source_rate(clip, timeline)
     source_fcp7_rate = fcp7_rate(source_rate)
     _add_rate(file_element, source_fcp7_rate.timebase, source_fcp7_rate.ntsc)
-    _text(
-        file_element,
-        "duration",
-        ticks_to_exact_frame(
-            clip.playable_source_duration_ticks,
-            source_rate,
-            field="source duration",
-        ),
-    )
+    if "video" not in clip.media_types and source_rate == RationalRate(50, 1):
+        # Audio EOF can fall inside a frame. Only advertise complete frames.
+        duration_frames = clip.playable_source_duration_ticks // source_rate.ticks_per_frame
+    else:
+        duration_frames = ticks_to_exact_frame(
+            clip.playable_source_duration_ticks, source_rate, field="source duration",
+        )
+    _text(file_element, "duration", duration_frames)
     _text(file_element, "pathurl", clip.source_locator.as_uri())
     if clip.source_timecode_origin_ticks and not source_fcp7_rate.ntsc:
         frame = ticks_to_exact_frame(
@@ -293,7 +292,13 @@ def _channel_clips(
     return (
         clip for clip in track.clips
         if media_type in clip.media_types
-        and (media_type == "video" or channel <= (clip.source_audio_channels or 1))
+        and (
+            media_type == "video"
+            or channel <= (clip.source_audio_channels or 1)
+            # A second output track exists here because this logical track
+            # also plays multichannel audio. Send known mono to both L and R.
+            or (channel == 2 and clip.source_audio_channels == 1)
+        )
     )
 
 
