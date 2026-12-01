@@ -2902,6 +2902,12 @@ def test_compound_selection_spans_twelve_refs_and_two_sources_for_delete_and_mov
         source_bindings=fixture["bindings"],  # type: ignore[arg-type]
         content_draft_id=parent_id,
     )
+    original_ranges = [
+        (block.refs[0].source_id, decision.start_ticks, decision.end_ticks)
+        for block in snapshot.candidate.blocks if isinstance(block, SourceExcerptBlock)
+        for decision in block.continuous_ranges
+    ]
+    assert original_ranges == [("src_a", 0, 340_000), ("src_b", 0, 340_000)]
     compound = [
         paragraph
         for paragraph in snapshot.paragraphs
@@ -3008,6 +3014,11 @@ def test_compound_selection_spans_twelve_refs_and_two_sources_for_delete_and_mov
         for block in moved.content_draft.blocks
         for ref in getattr(block, "refs", ())
     ] == ["seg_b_tail", *expected_ids]
+    assert [
+        (block.refs[0].source_id, decision.start_ticks, decision.end_ticks)
+        for block in moved.content_draft.blocks if isinstance(block, SourceExcerptBlock)
+        for decision in block.continuous_ranges
+    ] == original_ranges
     for path, before in immutable_bytes.items():
         assert path.read_bytes() == before
 

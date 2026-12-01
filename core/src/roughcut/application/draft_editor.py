@@ -1607,11 +1607,12 @@ def _draft_items(
                 decision for decision in block.continuous_ranges
                 if decision.first_ref <= ref_index < decision.first_ref + decision.ref_count
             ), None)
-            if continuity is not None:
-                paragraph_key = persisted_paragraph or _source_paragraph_key(
-                    f"{block.block_id}:{continuity.first_ref}"
-                )
-                ordinary_run_active = False
+            if continuity is not None and ref_index > continuity.first_ref:
+                # Keep an explicit playback group movable as a unit without
+                # opening a new display paragraph for every inferred pause.
+                paragraph_key = items[-1].paragraph_key
+                if person_key != ordinary_run_person:
+                    ordinary_run_active = False
             elif persisted_paragraph is not None:
                 paragraph_key = persisted_paragraph
             elif (
