@@ -3188,3 +3188,75 @@ def test_new_draft_defaults_only_verified_short_same_speaker_pauses(
             blocks=[{**block, "continuous_ranges": []}], **basis,
         ).content_draft
         assert cut.blocks[0].continuous_ranges == ()
+
+
+def test_new_draft_continuity_requires_confirmed_speaker_map(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from roughcut.application.content_drafts import _short_same_speaker_ranges
+    from roughcut.application.people import confirm_speaker_map, create_person
+    from roughcut.domain.content_draft import ContentDraftRef
+    from roughcut.domain.transcript import TimedTranscript
+
+    root = _fixture(tmp_path)["root"]
+    path = root / "transcripts/src_a/tr_a.json"
+    transcript = json.loads(path.read_text())
+    transcript["segments"][0]["local_speaker_id"] = "spk_0"
+    transcript["segments"][1]["local_speaker_id"] = "spk_1"
+    transcript["segments"][1]["start_ticks"] += 40
+    path.write_text(json.dumps(transcript))
+
+    parsed_transcript = TimedTranscript.from_dict(transcript)
+    refs = (
+        ContentDraftRef("src_a", "tr_a", "seg_src_a_1", 0, 120_000),
+        ContentDraftRef("src_a", "tr_a", "seg_src_a_2", 120_040, 240_000),
+    )
+    unconfirmed_project = SimpleNamespace(
+        speaker_maps=(
+            SimpleNamespace(
+                source_id="src_a", transcript_version_id="tr_a",
+                local_speaker_id="spk_0", person_id="person_1", confirmed_by_user=False,
+            ),
+            SimpleNamespace(
+                source_id="src_a", transcript_version_id="tr_a",
+                local_speaker_id="spk_1", person_id="person_1", confirmed_by_user=False,
+            ),
+        )
+    )
+    assert _short_same_speaker_ranges(
+        unconfirmed_project,  # type: ignore[arg-type]
+        refs,
+        parsed_transcript.segments[:2],
+        360_000,
+    ) == ()
+
+    person = create_person(root, name="主持人", role="host", note="", expected_revision=1)
+    rev = person.state.project_revision
+    person_id = person.state.persons[-1].person_id
+    for local_id in ("spk_0", "spk_1"):
+        rev = confirm_speaker_map(
+            root,
+            source_id="src_a",
+            transcript_version_id="tr_a",
+            local_speaker_id=local_id,
+            person_id=person_id,
+            confirmed_by_user=True,
+            expected_revision=rev,
+        ).state.project_revision
+
+    block = {
+        **_source_block(text="甲素材第一句。\n甲素材第二句。"),
+        "refs": [_ref("src_a", "tr_a"), {**_ref("src_a", "tr_a", 2), "start_ticks": 120_040}],
+    }
+    draft = create_content_draft(
+        root,
+        parent_draft_id=None,
+        source_bindings=_bindings("src_a"),
+        brief_id="brief_content",
+        context_hash=_context_hash(root, rev, "src_a"),
+        blocks=[block],
+        expected_revision=rev,
+    ).content_draft
+    source_block = draft.blocks[0]
+    assert isinstance(source_block, SourceExcerptBlock)
+    assert len(source_block.continuous_ranges) == 1

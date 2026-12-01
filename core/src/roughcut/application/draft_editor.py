@@ -38,6 +38,7 @@ from roughcut.application.workflow_review import (
     load_workflow_review_snapshot,
 )
 from roughcut.domain.content_draft import (
+    MAX_EDITORIAL_PUNCTUATION_RUN,
     ContentDraft,
     ContentDraftRef,
     ContinuousSourceRange,
@@ -45,11 +46,13 @@ from roughcut.domain.content_draft import (
     SectionTitleBlock,
     SourceExcerptBlock,
     estimated_narration_seconds,
+    is_unicode_punctuation,
     legacy_section_block_id,
     project_schema1_to_schema2,
     punctuation_stripped,
     split_display_text_for_canonical_parts,
     validate_punctuation_replacement,
+    validate_source_display_text,
 )
 from roughcut.domain.project import Project, ProjectError
 from roughcut.domain.readable_transcript import (
@@ -923,13 +926,22 @@ def prepare_draft_punctuation(
     local_start = block_start + start - cast(int, start_run["start_offset"])
     local_end = block_end + end - cast(int, end_run["start_offset"])
     current_display = block.display_text or block.canonical_text
-    updated_display = validate_punctuation_replacement(
-        block.canonical_text,
-        current_display,
-        local_start,
-        local_end,
-        replacement,
-    )
+    if start_run is end_run:
+        updated_display = validate_punctuation_replacement(
+            block.canonical_text,
+            current_display,
+            local_start,
+            local_end,
+            replacement,
+        )
+    else:
+        updated_display = _replace_cross_run_punctuation(
+            block.canonical_text,
+            current_display,
+            local_start,
+            local_end,
+            replacement,
+        )
     updated = tuple(
         replace(item, display_text=updated_display)
         if isinstance(item, SourceExcerptBlock) and item.block_id == block_id
@@ -941,6 +953,59 @@ def prepare_draft_punctuation(
         blocks=updated,
         child_id=child_id,
     )
+
+
+def _replace_cross_run_punctuation(
+    canonical_text: str,
+    current_display_text: str,
+    start_offset: int,
+    end_offset: int,
+    replacement: str,
+) -> str:
+    if (
+        start_offset < 0
+        or end_offset < start_offset
+        or end_offset > len(current_display_text)
+    ):
+        raise ProjectError("content draft punctuation range is invalid")
+    if not isinstance(replacement, str) or any(
+        not is_unicode_punctuation(character) for character in replacement
+    ):
+        raise ProjectError("content draft punctuation replacement must contain only punctuation")
+    selected = current_display_text[start_offset:end_offset]
+    if any(
+        character != "\n" and not is_unicode_punctuation(character)
+        for character in selected
+    ):
+        raise ProjectError("content draft punctuation range must contain only punctuation")
+    if len(replacement) > MAX_EDITORIAL_PUNCTUATION_RUN:
+        raise ProjectError("content draft punctuation replacement exceeds 8 characters")
+    preserved_newlines = "\n" * selected.count("\n")
+    next_display_text = (
+        current_display_text[:start_offset]
+        + replacement
+        + preserved_newlines
+        + current_display_text[end_offset:]
+    )
+    if next_display_text == current_display_text:
+        raise ProjectError("content draft punctuation edit is unchanged")
+    validated = validate_source_display_text(canonical_text, next_display_text)
+    if validated is None:
+        validated = canonical_text
+    if not validated.strip():
+        raise ProjectError("content draft source display text cannot be empty")
+    joined = next_display_text.replace("\n", "")
+    joined_start = start_offset - current_display_text[:start_offset].count("\n")
+    joined_end = joined_start + len(replacement)
+    run_start = joined_start
+    while run_start > 0 and is_unicode_punctuation(joined[run_start - 1]):
+        run_start -= 1
+    run_end = joined_end
+    while run_end < len(joined) and is_unicode_punctuation(joined[run_end]):
+        run_end += 1
+    if run_end - run_start > MAX_EDITORIAL_PUNCTUATION_RUN:
+        raise ProjectError("content draft punctuation run exceeds 8 characters")
+    return validated
 
 
 def _source_run_for_punctuation_boundary(
@@ -3648,8 +3713,9 @@ def _prepare_candidate(
                 candidates = atoms[index:index + decision.ref_count]
                 if len(candidates) == decision.ref_count and all(
                     candidate.origin_item_index == origin
-                    and isinstance(snapshot._items[origin], _SourceItem)
-                    and candidate.ref == _working_atom(snapshot._items[origin], origin).ref
+                    and isinstance(origin_item := snapshot._items[origin], _SourceItem)
+                    and candidate.ref is not None
+                    and _content_ref_dict(candidate.ref) == _content_ref_dict(origin_item.ref)
                     and candidate.paragraph_key == atom.paragraph_key
                     and candidate.section_origin == atom.section_origin
                     and candidate.placement_marker == atom.placement_marker

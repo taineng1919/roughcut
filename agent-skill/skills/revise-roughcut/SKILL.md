@@ -69,9 +69,12 @@ Outline/candidate/blocks 重复 readback 必须确定性一致。candidate stale
    停止并只询问一个确认问题，说明原目标已变化；必须取得用户对新目标的明确确认，
    不得把原命令静默重绑到当前下一段。
 2. 把用户点名的章节或范围映射为非空 mutable block IDs，并提交一份完整 blocks
-   snapshot 给 `workflow_action(submit_draft)`；source excerpt 只提交 exact refs，
+   snapshot 给 `workflow_action(submit_draft)`；source excerpt 提交 exact refs（以及需要的可选 `continuous_ranges`），
    正常 schema 2 Agent revise MUST OMIT `canonical_text`，由 Core 从 exact refs 派生；只有明确标记的
-   legacy caller 才能提供该字段，且必须严格相等，Agent 不得 join、重写或维护副本。每次先读取 `workflow_status`，使用 exact
+   legacy caller 才能提供该字段，且必须严格相等，Agent 不得 join、重写或维护副本。
+   修订已有稿件时，Core 不会重新推断 `continuous_ranges`：仅当同一 `block_id` 的 `refs`
+   完全不变且省略该字段时自动继承父稿决定；若改动了含连续范围块的 `refs`，必须显式提交更新后的
+   `continuous_ranges` 或显式传 `[]` 切开，否则省略会被清空。每次先读取 `workflow_status`，使用 exact
    anchor/parent、Brief ref、bindings 与 context，并保留本次 action ID。每轮都以前一轮
    返回的精确 child 为 parent，
    创建不可变 child；stale 或保存失败时停止并重新读取，不重放、合并或覆盖。

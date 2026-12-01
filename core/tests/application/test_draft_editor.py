@@ -4134,3 +4134,219 @@ def test_mixed_person_paragraph_bylines_follow_the_actual_run_switch(tmp_path: P
         {"start_offset": 4, "end_offset": 6, "text": "人物乙 · 老师"},
     ]
     assert mixed["text"] == "另一😀人物"
+
+
+def test_move_preserves_continuous_range_on_fine_unit_trimmed_block(tmp_path: Path) -> None:
+    from roughcut.application.draft_editor import prepare_draft_punctuation
+    from roughcut.application.draft_workspaces import prepare_section_operation
+
+    fixture = _compound_fixture(tmp_path)
+    root = Path(fixture["root"])
+    # Load transcript A to construct a fine-unit trimmed first ref + second ref continuous block
+    # and a trailing block to move it after.
+    transcript_a = json.loads((root / "transcripts/src_a/tr_a.json").read_text(encoding="utf-8"))
+    seg0 = transcript_a["segments"][0]
+    seg1 = transcript_a["segments"][1]
+    seg2 = transcript_a["segments"][2]
+    seg3 = transcript_a["segments"][3]
+    # Add fine units to seg0 so its start can be trimmed inside the segment, and punctuation at
+    # seg0/seg1 boundary for cross-run punctuation check.
+    mid = (seg0["start_ticks"] + seg0["end_ticks"]) // 2
+    seg0["original_text"] = "甲甲，"
+    seg0["corrected_text"] = None
+    seg0["fine_units"] = [
+        {"kind": "character", "text": "甲", "start_ticks": seg0["start_ticks"], "end_ticks": mid, "confidence": 0.99},
+        {"kind": "character", "text": "甲，", "start_ticks": mid, "end_ticks": seg0["end_ticks"], "confidence": 0.99},
+    ]
+    mid1 = (seg1["start_ticks"] + seg1["end_ticks"]) // 2
+    seg1["original_text"] = "“乙乙。"
+    seg1["corrected_text"] = None
+    seg1["fine_units"] = [
+        {"kind": "character", "text": "“乙", "start_ticks": seg1["start_ticks"], "end_ticks": mid1, "confidence": 0.99},
+        {"kind": "character", "text": "乙。", "start_ticks": mid1, "end_ticks": seg1["end_ticks"], "confidence": 0.99},
+    ]
+    (root / "transcripts/src_a/tr_a.json").write_text(
+        json.dumps(transcript_a, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    ref0 = {
+        "source_id": "src_a", "transcript_version_id": "tr_a", "segment_id": seg0["segment_id"],
+        "start_ticks": mid, "end_ticks": seg0["end_ticks"],
+    }
+    ref1 = {
+        "source_id": "src_a", "transcript_version_id": "tr_a", "segment_id": seg1["segment_id"],
+        "start_ticks": seg1["start_ticks"], "end_ticks": seg1["end_ticks"],
+    }
+    ref2 = {
+        "source_id": "src_a", "transcript_version_id": "tr_a", "segment_id": seg2["segment_id"],
+        "start_ticks": seg2["start_ticks"], "end_ticks": seg2["end_ticks"],
+    }
+    ref3 = {
+        "source_id": "src_a", "transcript_version_id": "tr_a", "segment_id": seg3["segment_id"],
+        "start_ticks": seg3["start_ticks"], "end_ticks": seg3["end_ticks"],
+    }
+    transcript_b = json.loads((root / "transcripts/src_b/tr_b.json").read_text(encoding="utf-8"))
+    seg_b_tail = transcript_b["segments"][-1]
+    project = ProjectStore(root).load()
+    assert project.active_brief_id is not None
+    context = read_multi_source_agent_context(
+        root,
+        source_bindings=fixture["bindings"],  # type: ignore[arg-type]
+        brief_id=project.active_brief_id,
+        expected_revision=project.revision,
+        offset=0,
+        limit=20,
+    )
+    draft_id = create_content_draft(
+        root,
+        parent_draft_id=None,
+        source_bindings=fixture["bindings"],  # type: ignore[arg-type]
+        brief_id=project.active_brief_id,
+        context_hash=context.context_hash,
+        expected_revision=project.revision,
+        blocks=[
+            {"block_id": "sec_1", "kind": "section_title", "title": "第一章"},
+            {
+                "block_id": "block_cont",
+                "kind": "source_excerpt",
+                "refs": [ref0, ref1, ref2, ref3],
+                "continuous_ranges": [
+                    {
+                        "version": 1,
+                        "first_ref": 0,
+                        "ref_count": 2,
+                        "start_ticks": ref0["start_ticks"],
+                        "end_ticks": ref1["end_ticks"],
+                    },
+                    {
+                        "version": 1,
+                        "first_ref": 2,
+                        "ref_count": 2,
+                        "start_ticks": ref2["start_ticks"],
+                        "end_ticks": ref3["end_ticks"],
+                    },
+                ],
+            },
+            {
+                "block_id": "block_tail",
+                "kind": "source_excerpt",
+                "refs": [
+                    {
+                        "source_id": "src_b",
+                        "transcript_version_id": "tr_b",
+                        "segment_id": seg_b_tail["segment_id"],
+                        "start_ticks": seg_b_tail["start_ticks"],
+                        "end_ticks": seg_b_tail["end_ticks"],
+                    }
+                ],
+            },
+        ],
+    ).content_draft.content_draft_id
+    snapshot = load_draft_editor_snapshot(
+        root,
+        source_bindings=fixture["bindings"],  # type: ignore[arg-type]
+        content_draft_id=draft_id,
+    )
+    para = next(p for p in snapshot.paragraphs if "甲，“乙乙。" in str(p["text"]))
+    tail = next(p for p in snapshot.paragraphs if "收尾段" in str(p["text"]))
+
+    # Minor-1: cross-run punctuation edit ("，“" -> "—") inside multi-ref continuous block.
+    punc_start = str(para["text"]).index("，“")
+    punc_child = prepare_draft_punctuation(
+        snapshot,
+        paragraph_id=str(para["paragraph_id"]),
+        block_id="block_cont",
+        start_utf16_offset=punc_start,
+        end_utf16_offset=punc_start + 2,
+        replacement="—",
+        child_id="draft_cross_run_punc",
+    )
+    cont_after_punc = next(b for b in punc_child.blocks if isinstance(b, SourceExcerptBlock) and b.block_id == "block_cont")
+    assert cont_after_punc.display_text is not None
+    assert cont_after_punc.display_text.startswith("甲—\n乙乙。")
+
+    # Major-5: moving the trimmed continuous range preserves its ContinuousSourceRange.
+    first_two_len = len("甲，“乙乙。")
+    selection = resolve_draft_editor_selection(
+        snapshot,
+        surface="draft",
+        anchor={"paragraph_id": para["paragraph_id"], "offset": 0},
+        focus={"paragraph_id": para["paragraph_id"], "offset": first_two_len},
+    )
+    caret = resolve_draft_editor_caret(
+        snapshot,
+        paragraph_id=str(tail["paragraph_id"]),
+        offset=len(str(tail["text"])),
+    )
+    moved = edit_draft_candidate(
+        snapshot,
+        operation="move",
+        selection=selection,
+        caret=caret,
+        accept_degraded=False,
+    )
+    moved_ranges = [
+        (decision.start_ticks, decision.end_ticks)
+        for block in moved.content_draft.blocks
+        if isinstance(block, SourceExcerptBlock)
+        for decision in block.continuous_ranges
+    ]
+    assert (ref0["start_ticks"], ref1["end_ticks"]) in moved_ranges
+    assert (ref2["start_ticks"], ref3["end_ticks"]) in moved_ranges
+
+    # Major-4a: section_split between the two continuous ranges inside block_cont keeps both.
+    split_on_initial = prepare_section_operation(
+        snapshot,
+        operation="section_split",
+        payload={
+            "heading_block_id": "sec_1",
+            "target": {
+                "paragraph_id": para["paragraph_id"],
+                "block_id": "block_cont",
+                "utf16_offset": first_two_len,
+            },
+            "title": "第二章",
+        },
+        child_id="draft_split_cont_block",
+    )
+    split_ranges = [
+        (block.refs[decision.first_ref].segment_id, decision.first_ref, decision.ref_count)
+        for block in split_on_initial.blocks
+        if isinstance(block, SourceExcerptBlock)
+        for decision in block.continuous_ranges
+    ]
+    assert split_ranges == [
+        (seg0["segment_id"], 0, 2),
+        (seg2["segment_id"], 0, 2),
+    ]
+
+    # Major-4b: section_split on an edited generated paragraph preserves continuous_ranges
+    # on trailing blocks whose block_id is rewritten by _break_generated_paragraph_membership.
+    moved_snapshot = load_draft_editor_snapshot(
+        root,
+        source_bindings=fixture["bindings"],  # type: ignore[arg-type]
+        content_draft_id=moved.content_draft.content_draft_id,
+    )
+    tail_para = next(p for p in moved_snapshot.paragraphs if "收尾段" in str(p["text"]))
+    first_tail_run = tail_para["source_runs"][0]  # type: ignore[index]
+    split_edited = prepare_section_operation(
+        moved_snapshot,
+        operation="section_split",
+        payload={
+            "heading_block_id": "sec_1",
+            "target": {
+                "paragraph_id": tail_para["paragraph_id"],
+                "block_id": first_tail_run["block_id"],
+                "utf16_offset": first_tail_run["end_offset"],
+            },
+            "title": "第三章",
+        },
+        child_id="draft_split_edited_membership",
+    )
+    edited_split_ranges = [
+        (decision.start_ticks, decision.end_ticks)
+        for block in split_edited.blocks
+        if isinstance(block, SourceExcerptBlock)
+        for decision in block.continuous_ranges
+    ]
+    assert (ref0["start_ticks"], ref1["end_ticks"]) in edited_split_ranges
+    assert (ref2["start_ticks"], ref3["end_ticks"]) in edited_split_ranges

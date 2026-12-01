@@ -27,9 +27,9 @@ playback bounds. A range includes the pauses between refs. On the first Draft,
 an omitted field defaults to continuity for consecutive qualifying refs with
 the same known speaker and a gap through 0.5 s. Explicit ranges or an empty
 list take precedence. Use initial-draft audition to approve the interval and
-its duration. Draft approval and Proposal compilation use the same displayed
-Brief upper bound. When editing a range, explicitly replace or clear the
-affected decision before approval.
+its duration. For drafts with a continuity decision, Draft approval and
+Proposal compilation enforce the same displayed Brief upper bound. When editing
+a range, explicitly replace or clear the affected decision before approval.
 
 A continuous source clip adds `source_refs: {"version": 1, "refs": [...]}`
 to the Proposal and Decision. It uses the first ref as its legacy
@@ -43,11 +43,12 @@ NLE errors can include `source_id`, `clip_id`, `field`, `actual` and
 `expected` alongside the stable `code`. A video extent or channel layout
 that cannot be verified for same-rate 50p uses
 `nle_export_source_frame_extent_unknown` or
-`nle_export_source_audio_channels_unknown`. The file formats and request
-arguments remain the same. The request hash binds the new timing and
-organization policies, and exact historic approvals remain readable
-against their original output. New serialization uses a new action and
-destination.
+`nle_export_source_audio_channels_unknown`. The file formats and required
+request arguments remain the same, while `approve_nle_export` adds optional
+`target_nle` (`final_cut` default or `davinci_resolve`). The request hash binds
+the new timing and organization policies, and exact historic approvals remain
+readable against their original output. New serialization uses a new action
+and destination.
 
 Tool schema 32 historically retained every schema-31
 entry byte-for-byte and adds exactly three closed Qwen credential tool entries:
@@ -331,7 +332,7 @@ roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --ed
 roughcut workflow-action --project <path> --run-id <id> --action-id <id> --action <approve_scope|confirm_brief|submit_outline|approve_outline|submit_draft|approve_draft|return_to_draft|adopt_roughcut|approve_export> --input-json <closed-action-object> --json
 roughcut workflow-cancel --project <path> --run-id <id> --action-id <id> --json
 roughcut fake-project-roundtrip --project-name <name> --json
-roughcut project-create --project <path> --name <name> [--output-preset <landscape_1080p|portrait_1080p>] --json
+roughcut project-create --project <path> --name <name> [--output-preset <landscape_1080p|portrait_1080p>] [--frame-rate <25|50>] --json
 roughcut project-open --project <path> --json
 roughcut source-add --project <path> --source <path> --import-mode <copied|linked> --expected-revision <revision> --json
 roughcut person-create --project <path> --name <name> --role <role> --note <text> --expected-revision <revision> --json
@@ -502,7 +503,7 @@ The exposed tools are:
 - `workflow_action` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "action": "one frozen business action", "input": { "...": "the action-specific closed input" } }`.
 - `workflow_cancel` with `{ "project_path": "path", "run_id": "id", "action_id": "id" }`.
 - `fake_project_roundtrip` with `{ "project_name": "non-empty string" }`.
-- `project_create` with `{ "project_path": "path", "name": "non-empty string", "output_preset": "optional landscape_1080p|portrait_1080p" }`. Omitting `output_preset` keeps the 1920×1080, 25 fps, 48 kHz landscape default; `portrait_1080p` creates 1080×1920 with the same frame rate and audio rate.
+- `project_create` with `{ "project_path": "path", "name": "non-empty string", "output_preset": "optional landscape_1080p|portrait_1080p", "frame_rate": "optional 25|50" }`. Omitting `output_preset` keeps the 1920×1080 landscape default, and omitting `frame_rate` keeps 25 fps (48 kHz audio); `portrait_1080p` creates 1080×1920 with the selected frame rate and audio rate.
 - `project_open` with `{ "project_path": "path" }`.
 - `source_add` with `{ "project_path": "path", "source_path": "path", "import_mode": "copied|linked", "expected_revision": 0 }`.
 - `person_create` with `{ "project_path": "path", "name": "name", "role": "role", "note": "", "expected_revision": 0 }`.
@@ -919,7 +920,7 @@ safe IDs. An artifact ref is exactly
   `display_title`, ordered `source_bindings`, exact `brief_ref`,
   `context_hash`, complete ordered schema-2 `blocks`, and
   `scoped_mutable_block_ids`. Source-excerpt blocks contain
-  `block_id/kind/refs`. Normal Agent schema-2 submissions MUST omit
+  `block_id/kind/refs` plus optional `continuous_ranges`. Normal Agent schema-2 submissions MUST omit
   `canonical_text` and Core derives it from the exact refs. An explicitly
   identified legacy caller may supply it only as a strict-equality check against
   that same Core-derived text. Narration blocks contain

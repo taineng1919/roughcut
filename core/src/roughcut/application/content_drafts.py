@@ -1297,7 +1297,8 @@ def _short_same_speaker_ranges(
     people = {
         mapping.local_speaker_id: mapping.person_id
         for mapping in project.speaker_maps
-        if (mapping.source_id, mapping.transcript_version_id)
+        if mapping.confirmed_by_user
+        and (mapping.source_id, mapping.transcript_version_id)
         == (first.source_id, first.transcript_version_id)
     }
     speakers = [
