@@ -119,6 +119,7 @@ from roughcut.domain.alignment import (
     AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
     AUDALIGN_OVERLAP_PROBE_TICKS,
     AUDALIGN_OVERLAP_PROFILE_VERSION,
+    AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
     AUDALIGN_OVERLAP_WRITER_PROFILE,
     AUDALIGN_VERSION,
     BBC_ALGORITHM_NAME,
@@ -341,8 +342,12 @@ def run_align_multicam(
     correlation_v1_hash = hash_alignment_request(
         projection(writer_profile=AUDALIGN_CORRELATION_WRITER_PROFILE)
     )
+    overlap_v2_hash = hash_alignment_request(
+        projection(writer_profile=AUDALIGN_OVERLAP_V2_WRITER_PROFILE)
+    )
     acceptable_request_hashes = frozenset({
-        request_hash, correlation_v1_hash, bbc_request_hash, waveform_request_hash, legacy_request_hash
+        request_hash, correlation_v1_hash, overlap_v2_hash,
+        bbc_request_hash, waveform_request_hash, legacy_request_hash,
     })
     existing = store.read(operation_id, allow_writer_temp=True)
     if existing is not None:
@@ -1842,7 +1847,13 @@ def _verify_correlation_overlap(
     # Inset both recordings so a small localization error cannot seek outside
     # the source. Select disjoint head, middle and tail probes.
     start = max(0, coarse_b) + padding
-    last = min(main_duration, auxiliary_duration + coarse_b) - padding - AUDALIGN_OVERLAP_PROBE_TICKS
+    # The padded main decode needs extra room before the actual audio EOF,
+    # while the auxiliary window ends at its unpadded boundary.
+    last = (
+        min(main_duration - padding, auxiliary_duration + coarse_b)
+        - AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS
+        - AUDALIGN_OVERLAP_PROBE_TICKS
+    )
     if last - start < 2 * AUDALIGN_OVERLAP_PROBE_TICKS:
         return None, _overlap_evidence("insufficient_probes")
     records: list[dict[str, object]] = []
@@ -1861,14 +1872,22 @@ def _verify_correlation_overlap(
         offset = None
         native_offset = None
         try:
-            for path, output_wav, begin, length in (
-                (auxiliary_path, target, auxiliary_start, AUDALIGN_OVERLAP_PROBE_TICKS),
-                (main_path, against, against_start, AUDALIGN_OVERLAP_PROBE_TICKS + 2 * padding),
-            ):
+            main_length = AUDALIGN_OVERLAP_PROBE_TICKS + 2 * padding
+            try:
                 _extract_aux_excerpt(
-                    path, output_wav, begin, begin + length, ffmpeg, child_budget, workspace_budget,
-                    window_ticks=length,
+                    main_path, against, against_start, against_start + main_length,
+                    ffmpeg, child_budget, workspace_budget, window_ticks=main_length,
                 )
+            except AlignmentError as error:
+                if error.code == "auxiliary_decode_failed":
+                    raise AlignmentError(
+                        "alignment_main_decode_failed", "main correlation window decode failed",
+                    ) from error
+                raise
+            _extract_aux_excerpt(
+                auxiliary_path, target, auxiliary_start, auxiliary_end,
+                ffmpeg, child_budget, workspace_budget, window_ticks=AUDALIGN_OVERLAP_PROBE_TICKS,
+            )
             workspace_budget.reserve_bytes(size_bytes=AUDALIGN_WORKER_MAX_OUTPUT_BYTES)
             result = run_audalign_correlation(
                 alignment_python, target, against, output,
@@ -2005,8 +2024,15 @@ def _process_correlation_camera(
                             _assert_source_matches_frozen(path, source, frozen_identity, source_id)
 
                     representative, evidence = _verify_correlation_overlap(
-                        main_path=main_path, auxiliary_path=aux_path, main_duration=main_duration,
-                        auxiliary_duration=aux_duration, coarse_b=coarse_b,
+                        main_path=main_path,
+                        auxiliary_path=aux_path,
+                        main_duration=min(
+                            main_duration, main_envelope.decoded_duration_ticks or main_duration,
+                        ),
+                        auxiliary_duration=min(
+                            aux_duration, aux_envelope.decoded_duration_ticks or aux_duration,
+                        ),
+                        coarse_b=coarse_b,
                         alignment_python=alignment_python, ffmpeg=ffmpeg, workspace=workspace,
                         deadline=deadline, child_budget=child_budget, workspace_budget=workspace_budget,
                         check_sources=check_sources,
@@ -2237,7 +2263,7 @@ def _execute_audalign_correlation_alignment(
 ) -> MulticamAlignmentArtifact:
     overlap_profile = request_projection.get("writer_profile") == AUDALIGN_OVERLAP_WRITER_PROFILE
     del scope, auxiliary_groups, memory_limit
-    # V2 decodes low-rate envelopes once per Source. V1 used full main WAVs.
+    # The overlap writer streams one low-rate envelope per source.
     main_wavs: dict[str, Path] = {}
     update_phase("alignment_decoding_main")
     envelopes: dict[str, WaveformEnvelope | None] = {}

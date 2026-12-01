@@ -243,17 +243,19 @@ AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256 = canonical_sha256_v1(
 )
 
 
-AUDALIGN_OVERLAP_PROFILE_VERSION = 2
-AUDALIGN_OVERLAP_ALGORITHM_VERSION = "1.3.1+roughcut.2"
+AUDALIGN_OVERLAP_V2_PROFILE_VERSION = 2
+AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION = "1.3.1+roughcut.2"
+AUDALIGN_OVERLAP_PROFILE_VERSION = 3
+AUDALIGN_OVERLAP_ALGORITHM_VERSION = "1.3.1+roughcut.3"
 AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS = 1_200
 AUDALIGN_OVERLAP_PROBE_TICKS = 120_000
 AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS = 2_400
-AUDALIGN_OVERLAP_WRITER_PROFILE: dict[str, object] = {
+AUDALIGN_OVERLAP_V2_WRITER_PROFILE: dict[str, object] = {
     **AUDALIGN_CORRELATION_WRITER_PROFILE,
-    "version": AUDALIGN_OVERLAP_PROFILE_VERSION,
+    "version": AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
     "algorithm": {
         "name": AUDALIGN_CORRELATION_ALGORITHM_NAME,
-        "version": AUDALIGN_OVERLAP_ALGORITHM_VERSION,
+        "version": AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION,
         "upstream": AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         "evidence_family": "roughcut_audalign_correlation_evidence_v2",
     },
@@ -283,6 +285,22 @@ AUDALIGN_OVERLAP_WRITER_PROFILE: dict[str, object] = {
         "maximum_monotonic_offset_change_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS // 2,
     },
     "maximum_local_error_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+}
+AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256 = canonical_sha256_v1(AUDALIGN_OVERLAP_V2_WRITER_PROFILE)
+AUDALIGN_OVERLAP_WRITER_PROFILE: dict[str, object] = {
+    **AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
+    "version": AUDALIGN_OVERLAP_PROFILE_VERSION,
+    "algorithm": {
+        "name": AUDALIGN_CORRELATION_ALGORITHM_NAME,
+        "version": AUDALIGN_OVERLAP_ALGORITHM_VERSION,
+        "upstream": AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+        "evidence_family": "roughcut_audalign_correlation_evidence_v2",
+    },
+    "overlap_policy": {
+        "window_bounds": "decoded_audio_extent_with_one_envelope_bin_tail_guard",
+        "weak_peak": "missing_if_below_minimum_score",
+        "main_window_decode_failure": "operation_failure",
+    },
 }
 AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256 = canonical_sha256_v1(AUDALIGN_OVERLAP_WRITER_PROFILE)
 
@@ -493,7 +511,11 @@ class AlignmentVerificationProfile:
             and self.version == BBC_PROFILE_VERSION
         ) or (
             self.name == AUDALIGN_CORRELATION_PROFILE_NAME
-            and self.version in {AUDALIGN_CORRELATION_PROFILE_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION}
+            and self.version in {
+                AUDALIGN_CORRELATION_PROFILE_VERSION,
+                AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+                AUDALIGN_OVERLAP_PROFILE_VERSION,
+            }
         )
         if not supported:
             raise _error(
@@ -575,6 +597,7 @@ class AlignmentAlgorithm:
                 self.name == AUDALIGN_CORRELATION_ALGORITHM_NAME
                 and (self.version, self.verification_profile.version) in {
                     (AUDALIGN_CORRELATION_ALGORITHM_VERSION, AUDALIGN_CORRELATION_PROFILE_VERSION),
+                    (AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION, AUDALIGN_OVERLAP_V2_PROFILE_VERSION),
                     (AUDALIGN_OVERLAP_ALGORITHM_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION),
                 }
                 and self.upstream_commit == AUDALIGN_CORRELATION_UPSTREAM_COMMIT
@@ -1449,7 +1472,7 @@ def _validate_audalign_correlation_evidence(
     probe_records_raw = evidence["probe_records"]
     if not isinstance(probe_records_raw, list):
         raise _error("alignment_integrity_error", "rejected invalid correlation probe records")
-    overlap_profile = profile.version == AUDALIGN_OVERLAP_PROFILE_VERSION
+    overlap_profile = profile.version in {AUDALIGN_OVERLAP_V2_PROFILE_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION}
     tolerance = AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS if overlap_profile else ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
     probe_records = [
         _validate_audalign_correlation_probe_record(item, overlap_profile=overlap_profile)
@@ -2316,7 +2339,7 @@ def _normalize_interval_evidence(value: object) -> dict[str, object]:
     )
     overlap_profile = (
         profile.name == AUDALIGN_CORRELATION_PROFILE_NAME
-        and profile.version == AUDALIGN_OVERLAP_PROFILE_VERSION
+        and profile.version in {AUDALIGN_OVERLAP_V2_PROFILE_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION}
     )
     if overlap_profile:
         fields = fields | {"max_local_offset_error_ticks", "offset_change_ticks"}
@@ -3392,6 +3415,7 @@ def _validate_alignment_request(value: object) -> dict[str, Any]:
         data["writer_profile"] == WAVEFORM_WRITER_PROFILE
         or data["writer_profile"] == BBC_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_CORRELATION_WRITER_PROFILE
+        or data["writer_profile"] == AUDALIGN_OVERLAP_V2_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_OVERLAP_WRITER_PROFILE
     ):
         raise _error(

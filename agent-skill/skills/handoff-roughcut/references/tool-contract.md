@@ -704,8 +704,9 @@ roughcut multicam-parallel-render-start --project <path> --operation-id <id> --p
 `align_multicam` 保留公开请求形状。新版 writer 先按来源配对定位声音重叠，
 再由锁定的 `audalign==1.3.1` CorrelationRecognizer 验证重叠内三个短窗。
 合格的固定偏移以整数 ticks 输出，50p 验证残差最多 2,400 ticks。
-低信号、漂移和歧义保留覆盖空档。旧 Correlation v1、BBC、Waveform
-及 Fingerprint operation/artifact 可按原 ID 和 hash 只读校验。
+低信号、漂移和歧义保留覆盖空档。旧 Correlation v1/v2、BBC、Waveform
+及 Fingerprint 已有终态 operation/artifact 可按原 ID 和 hash 只读校验。
+历史 Correlation continuation 缺 operation 或失去写锁时，状态收敛为 `interrupted`。
 
 - CLI `align-multicam` / MCP `align_multicam`: tracked long start with exactly
   `project_path`, Host-held `operation_id`, `alignment_id`,

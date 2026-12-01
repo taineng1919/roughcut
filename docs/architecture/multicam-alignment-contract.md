@@ -70,15 +70,18 @@ readback 在安全加载当前 Project identity/scope 后、任何 Source/runtim
 调用不接受 finder/config override；worker 从 parent 接收该 canonical typed config，构造
 pinned recognizer 后逐字段比对，config 漂移直接返回非零。
 
-新写入使用 `roughcut_audalign_correlation_fixed_offset` v2，algorithm
-`audalign_correlation` / `1.3.1+roughcut.2`，evidence family
+新写入使用 `roughcut_audalign_correlation_fixed_offset` v3，algorithm
+`audalign_correlation` / `1.3.1+roughcut.3`，evidence family
 `roughcut_audalign_correlation_evidence_v2`。每个 caller-declared source pair 独立定位，
 同一长副机位可分别覆盖多个主分卷。FFmpeg 流式读取第一音轨，使用 10 ms RMS mono
 包络，粗定位至少需要 3.5 秒有效重叠，无短侧 50% 门槛。低信号、接近并列的候选、
-精配窗口不足或不一致均保留 `uncertain`。有足够信号但无匹配候选，以及已验证区间之外
-的覆盖空档，记作 `missing`。
+精配窗口不足或不一致均保留 `uncertain`。信号与时长足够但最高相关分数低于 0.55 时，
+没有可信候选，记作 `missing`。已验证区间之外的覆盖空档也记作 `missing`。
 
-头、中、尾三个独立的一秒窗口在已定位重叠内串行精配。每条证据记录主窗起点、
+头、中、尾三个独立的一秒窗口在已定位重叠内串行精配。主副精配窗受首音轨实际 PCM
+解码长度限制，主窗另留 250 ms 匹配边距，尾部预留一个 10 ms 包络格。主机位精配解码
+失败以 `alignment_main_decode_failed` 结束 operation，副机位解码失败记入该副机位。
+可信偏移仍按媒体范围投影。每条证据记录主窗起点、
 副窗范围、原始偏移十进制秒和导出的整数 ticks，使用
 `B = main_window_start - auxiliary_window_start + seconds_to_ticks(delta)`。
 三个窗口均须提供分离的主峰，且验证结果相对第一窗的最大残差不超过 2,400 ticks
@@ -87,9 +90,11 @@ pinned recognizer 后逐字段比对，config 漂移直接返回非零。
 投影每对原片的可用重叠。源配对范围内无副画面的时间保持空档。
 
 新请求哈希及 continuation ID 绑定 `AUDALIGN_OVERLAP_WRITER_PROFILE`；输入哈希另绑定
-媒体指纹、FFmpeg/FFprobe 和受管 Audalign。Correlation v1 与 BBC v1 保留各自的身份及
-验证规则。已落盘的旧终态可通过原请求、产物与 workflow status 验证，历史
-BBC continuation 与 Correlation v1 operation 的精确配对仍可读。
+媒体指纹、FFmpeg/FFprobe 和受管 Audalign。Correlation v1、v2 与 BBC v1 保留各自的
+身份及验证规则。已落盘的旧终态可通过原请求、产物与 workflow status 验证，历史
+BBC continuation 与 Correlation v1 operation 的精确配对仍可读。历史 Correlation
+continuation 缺 operation 时返回 `interrupted`。有 operation 时保留仍持锁的运行状态，
+遗留的非终态通过媒体操作状态检查收敛为 `interrupted`，沿用原 operation ID 和 hash。
 
 ### 2.0.1 历史 Correlation v1
 

@@ -275,10 +275,10 @@ def correlation_overlap(
             check_budget()
         scores.append((score(lag), lag))
     peak, lag = max(scores, key=lambda item: (item[0], -abs(item[1]), -item[1]))
-    if peak < 0.40:
+    if peak < 0.55:
         return None, "no_candidate"
     runner = max((value for value, other in scores if abs(other - lag) >= 10), default=-1.0)
-    if peak < 0.55 or peak - runner < 0.10:
+    if peak - runner < 0.10:
         return None, "insufficient_probes"
     return lag * AUDALIGN_OVERLAP_ENVELOPE_BIN_TICKS, "fixed_offset_verified"
 

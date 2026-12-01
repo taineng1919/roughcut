@@ -27,6 +27,10 @@ from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
     AUDALIGN_OVERLAP_ALGORITHM_VERSION,
     AUDALIGN_OVERLAP_PROFILE_VERSION,
+    AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION,
+    AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+    AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
+    AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256,
     AUDALIGN_OVERLAP_WRITER_PROFILE,
     AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256,
     BBC_ALGORITHM_NAME,
@@ -383,7 +387,9 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
     if not _alignment_runtime_is_released():
         return
     if continuation.writer_profile_hash in {
-        BBC_WRITER_PROFILE_SHA256, AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+        BBC_WRITER_PROFILE_SHA256,
+        AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+        AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256,
     }:
         # Existing continuations keep their original identity and are read-only.
         return
@@ -505,9 +511,17 @@ def _validate_terminal_alignment(
     if artifact is None:
         raise _workflow_error("succeeded alignment operation has no published artifact")
     algorithm = artifact.algorithm
-    overlap_profile = continuation.writer_profile_hash == AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256
-    algorithm_version = AUDALIGN_OVERLAP_ALGORITHM_VERSION if overlap_profile else AUDALIGN_CORRELATION_ALGORITHM_VERSION
-    profile_version = AUDALIGN_OVERLAP_PROFILE_VERSION if overlap_profile else AUDALIGN_CORRELATION_PROFILE_VERSION
+    algorithm_version, profile_version = {
+        AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256: (
+            AUDALIGN_OVERLAP_ALGORITHM_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION,
+        ),
+        AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256: (
+            AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION, AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
+        ),
+    }.get(
+        continuation.writer_profile_hash or "",
+        (AUDALIGN_CORRELATION_ALGORITHM_VERSION, AUDALIGN_CORRELATION_PROFILE_VERSION),
+    )
     is_exact_bbc_record = (
         continuation.writer_profile_hash == BBC_WRITER_PROFILE_SHA256
         and record.request_hash == continuation.request_hash
@@ -628,6 +642,8 @@ def multicam_alignment_status(
     correlation_profiles: dict[tuple[int | None, str | None], dict[str, object]] = {
         (AUDALIGN_OVERLAP_PROFILE_VERSION, AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256):
             AUDALIGN_OVERLAP_WRITER_PROFILE,
+        (AUDALIGN_OVERLAP_V2_PROFILE_VERSION, AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256):
+            AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
         (AUDALIGN_CORRELATION_PROFILE_VERSION, AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256):
             AUDALIGN_CORRELATION_WRITER_PROFILE,
     }
@@ -653,7 +669,7 @@ def multicam_alignment_status(
             record,
             store,
         )
-        read_only_compatibility = True
+        historical_correlation = False
     else:
         assert correlation_profile is not None
         assert continuation.writer_profile_version is not None
@@ -680,8 +696,21 @@ def multicam_alignment_status(
             raise
         except Exception as error:
             raise _workflow_error("automatic alignment request could not be revalidated") from error
-        read_only_compatibility = correlation_profile == AUDALIGN_CORRELATION_WRITER_PROFILE
+        historical_correlation = correlation_profile != AUDALIGN_OVERLAP_WRITER_PROFILE
     if record is None:
+        if historical_correlation:
+            return {
+                "schema_version": 1,
+                "status": "interrupted",
+                "operation_id": continuation.operation_id,
+                "alignment_ref": None,
+                "failure": MediaOperationFailure(
+                    code="alignment_interrupted",
+                    responsibility="roughcut_core",
+                    action="recover_abandoned_media_operation",
+                    message_code="alignment_interrupted",
+                ).to_dict(),
+            }
         return {
             "schema_version": 1,
             "status": "pending",
@@ -690,7 +719,7 @@ def multicam_alignment_status(
             "failure": None,
         }
     _validate_operation_identity(record, store, continuation, request_hash)
-    if not read_only_compatibility:
+    if not profile_is_bbc and record.status in {"pending", "running"}:
         try:
             record = media_operation_status(project_path, continuation.operation_id)
         except Exception as error:
