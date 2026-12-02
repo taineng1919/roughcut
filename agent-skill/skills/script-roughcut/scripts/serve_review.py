@@ -248,10 +248,11 @@ def _parse_embedded_data_json(raw_json: str) -> Dict[str, Any]:
 INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
 REL_URL_QUERY_RE = re.compile(r"(?:[A-Za-z0-9_./:-]*)(?:\?|&#0*63;|&#x0*3f;)[^\s\"'<>()\[\]]+", re.IGNORECASE)
 ENTITY_QUERY_PARAM_RE = re.compile(
-    r"(\?|&#0*63;|&#x0*3f;|&amp;|&#0*38;|&#x0*26;|&)([^=&#?\"'\s<>]+)=([^&#\"'\s<>]*)",
+    r"(\?|&#0*63;|&#x0*3f;|&amp;|&#0*38;|&#x0*26;|&)([\t\r\n]*[^=&#?\"' <>]+)=([^&#\"'\s<>]*)",
     re.IGNORECASE,
 )
-HTML_ATTR_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_:-]*\s*=\s*)(["'])([^"']*)\2""")
+HTML_ATTR_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_:-]*\s*=\s*)(?:"([^"]*)"|'([^']*)')""")
+URL_CTRL_RE = re.compile(r"[\t\r\n]+")
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=([0-9]{0,20})-([0-9]{0,20})$", re.IGNORECASE)
 AUDIO_CACHE_CLIP_RE = re.compile(r"^rcclip_[A-Za-z0-9._-]+_[0-9a-f]{12}\.(?:m4a|wav)$")
@@ -342,12 +343,18 @@ def _unescape_html_twice(text: str) -> str:
     return decoded
 
 
+def _whatwg_normalize_url(text: str) -> str:
+    """Normalize HTML entities and strip ASCII tabs/newlines per WHATWG URL §4.3."""
+    decoded = _unescape_html_twice(text)
+    return URL_CTRL_RE.sub("", decoded).strip(" \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+
+
 def _strip_token_from_url(url_str: str) -> str:
     text = str(url_str or "").strip()
     if not text:
         return ""
     uses_amp_entity = "&amp;" in text.lower()
-    decoded = _unescape_html_twice(text)
+    decoded = _whatwg_normalize_url(text)
     parsed = urlsplit(decoded)
     if not parsed.query:
         return text
@@ -357,7 +364,7 @@ def _strip_token_from_url(url_str: str) -> str:
         if not pair:
             continue
         raw_key = pair.split("=", 1)[0]
-        if unquote(raw_key).strip().lower() == "token":
+        if unquote(URL_CTRL_RE.sub("", raw_key)).strip().lower() == "token":
             removed = True
             continue
         kept.append(pair)
@@ -369,17 +376,21 @@ def _strip_token_from_url(url_str: str) -> str:
 
 def _scrub_string_tokens(text: str, access_token: Optional[str] = None) -> str:
     val = text
-    decoded = _unescape_html_twice(val)
-    if ("?" in decoded or "&" in decoded) and "token" in unquote(decoded).lower():
+    whatwg = _whatwg_normalize_url(val)
+    if ("?" in whatwg or "&" in whatwg) and "token" in unquote(whatwg).lower():
+        if " " not in whatwg and (re.match(r"^https?://", whatwg, re.IGNORECASE) or whatwg.startswith(("/", "?"))):
+            stripped = _strip_token_from_url(val)
+            if stripped != val:
+                val = stripped
         val = INLINE_URL_RE.sub(lambda m: _strip_token_from_url(m.group(0)), val)
-        decoded_after = _unescape_html_twice(val)
-        if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+        whatwg_after = _whatwg_normalize_url(val)
+        if ("?" in whatwg_after or "&" in whatwg_after) and "token" in unquote(whatwg_after).lower():
             val = REL_URL_QUERY_RE.sub(lambda m: _strip_token_from_url(m.group(0)), val)
-            decoded_after = _unescape_html_twice(val)
-        if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+            whatwg_after = _whatwg_normalize_url(val)
+        if ("?" in whatwg_after or "&" in whatwg_after) and "token" in unquote(whatwg_after).lower():
             def _mask_rel_token(m: re.Match[str]) -> str:
-                if unquote(_unescape_html_twice(m.group(2))).strip().lower() == "token":
-                    return f"{m.group(1)}{m.group(2)}=REDACTED"
+                if unquote(_whatwg_normalize_url(m.group(2))).strip().lower() == "token":
+                    return f"{m.group(1)}token=REDACTED"
                 return m.group(0)
             val = ENTITY_QUERY_PARAM_RE.sub(_mask_rel_token, val)
     if access_token:
@@ -400,7 +411,8 @@ def _scrub_data_obj(obj: Any, access_token: Optional[str] = None) -> Any:
             kl = str(k).strip().lower()
             if kl == "access_token" or kl.startswith("authorized_"):
                 continue
-            out[k] = _scrub_data_obj(v, access_token=access_token)
+            clean_k = _scrub_string_tokens(k, access_token=access_token) if isinstance(k, str) else k
+            out[clean_k] = _scrub_data_obj(v, access_token=access_token)
         return out
     if isinstance(obj, list):
         return [_scrub_data_obj(item, access_token=access_token) for item in obj]
@@ -411,14 +423,23 @@ def _scrub_data_obj(obj: Any, access_token: Optional[str] = None) -> Any:
 
 def _sanitize_outside_data(segment: str, access_token: Optional[str] = None) -> str:
     def _scrub_attr(m: re.Match[str]) -> str:
-        prefix, quote_ch, raw_val = m.group(1), m.group(2), m.group(3)
+        prefix = m.group(1)
+        if m.group(2) is not None:
+            quote_ch, raw_val = '"', m.group(2)
+        else:
+            quote_ch, raw_val = "'", m.group(3) or ""
         unesc = _unescape_html_twice(raw_val)
+        whatwg = _whatwg_normalize_url(raw_val)
         needs_scrub = (
-            ("?" in unesc or "&" in unesc) and "token" in unquote(unesc).lower()
-        ) or (bool(access_token) and access_token in unesc)
+            ("?" in whatwg or "&" in whatwg) and "token" in unquote(whatwg).lower()
+        ) or (bool(access_token) and (access_token in unesc or access_token in whatwg))
         if not needs_scrub:
             return m.group(0)
-        scrubbed_val = _scrub_string_tokens(unesc, access_token=access_token)
+        if " " not in whatwg and (re.match(r"^https?://", whatwg, re.IGNORECASE) or whatwg.startswith(("/", "?"))):
+            scrubbed_val = _strip_token_from_url(whatwg)
+        else:
+            scrubbed_val = _scrub_string_tokens(whatwg, access_token=access_token)
+        scrubbed_val = _scrub_string_tokens(scrubbed_val, access_token=access_token)
         escaped = html_lib.escape(scrubbed_val, quote=False)
         if quote_ch == '"':
             escaped = escaped.replace('"', "&quot;")

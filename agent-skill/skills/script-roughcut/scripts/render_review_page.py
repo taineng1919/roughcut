@@ -111,9 +111,10 @@ def _safe_inline_json(obj: Any) -> str:
 INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
 REL_URL_QUERY_RE = re.compile(r"(?:[A-Za-z0-9_./:-]*)(?:\?|&#0*63;|&#x0*3f;)[^\s\"'<>()\[\]]+", re.IGNORECASE)
 ENTITY_QUERY_PARAM_RE = re.compile(
-    r"(\?|&#0*63;|&#x0*3f;|&amp;|&#0*38;|&#x0*26;|&)([^=&#?\"'\s<>]+)=([^&#\"'\s<>]*)",
+    r"(\?|&#0*63;|&#x0*3f;|&amp;|&#0*38;|&#x0*26;|&)([\t\r\n]*[^=&#?\"' <>]+)=([^&#\"'\s<>]*)",
     re.IGNORECASE,
 )
+URL_CTRL_RE = re.compile(r"[\t\r\n]+")
 
 
 def _unescape_html_twice(text: str) -> str:
@@ -126,13 +127,19 @@ def _unescape_html_twice(text: str) -> str:
     return decoded
 
 
+def _whatwg_normalize_url(text: str) -> str:
+    """Normalize HTML entities and strip ASCII tabs/newlines per WHATWG URL §4.3."""
+    decoded = _unescape_html_twice(text)
+    return URL_CTRL_RE.sub("", decoded).strip(" \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+
+
 def _strip_token_query_params(url: str) -> str:
-    """Strip any 'token' query parameter (case-insensitive, percent-encoded, or HTML-entity-encoded) from a URL."""
+    """Strip any 'token' query parameter (case-insensitive, percent-encoded, HTML-entity or WHATWG tab/newline) from a URL."""
     text = str(url or "").strip()
     if not text:
         return ""
     uses_amp_entity = "&amp;" in text.lower()
-    decoded = _unescape_html_twice(text)
+    decoded = _whatwg_normalize_url(text)
     parsed = urlsplit(decoded)
     if not parsed.query:
         return text
@@ -142,7 +149,7 @@ def _strip_token_query_params(url: str) -> str:
         if not pair:
             continue
         raw_key = pair.split("=", 1)[0]
-        if unquote(raw_key).strip().lower() == "token":
+        if unquote(URL_CTRL_RE.sub("", raw_key)).strip().lower() == "token":
             removed = True
             continue
         kept_pairs.append(pair)
@@ -153,38 +160,44 @@ def _strip_token_query_params(url: str) -> str:
 
 
 def _scrub_string_tokens(text: str) -> str:
-    """Strip token query parameters from any URL or query string embedded inside arbitrary strings (including HTML entities)."""
+    """Strip token query parameters from any URL or query string embedded inside arbitrary strings (including HTML entities & WHATWG tabs)."""
     if not text:
         return text
-    decoded = _unescape_html_twice(text)
-    if ("?" not in decoded and "&" not in decoded) or "token" not in unquote(decoded).lower():
+    whatwg = _whatwg_normalize_url(text)
+    if ("?" not in whatwg and "&" not in whatwg) or "token" not in unquote(whatwg).lower():
         return text
+    # Whole-string URL fast path (handles literal/entity tabs inside a standalone URL such as JSON keys or list URLs)
+    if " " not in whatwg and (re.match(r"^https?://", whatwg, re.IGNORECASE) or whatwg.startswith(("/", "?"))):
+        stripped = _strip_token_query_params(text)
+        if stripped != text:
+            return stripped
     cleaned = INLINE_URL_RE.sub(lambda m: _strip_token_query_params(m.group(0)), text)
-    decoded_after = _unescape_html_twice(cleaned)
-    if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+    whatwg_after = _whatwg_normalize_url(cleaned)
+    if ("?" in whatwg_after or "&" in whatwg_after) and "token" in unquote(whatwg_after).lower():
         cleaned = REL_URL_QUERY_RE.sub(lambda m: _strip_token_query_params(m.group(0)), cleaned)
-        decoded_after = _unescape_html_twice(cleaned)
-    if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+        whatwg_after = _whatwg_normalize_url(cleaned)
+    if ("?" in whatwg_after or "&" in whatwg_after) and "token" in unquote(whatwg_after).lower():
         def _mask_rel_token(m: re.Match[str]) -> str:
-            if unquote(_unescape_html_twice(m.group(2))).strip().lower() == "token":
-                return f"{m.group(1)}{m.group(2)}=REDACTED"
+            if unquote(_whatwg_normalize_url(m.group(2))).strip().lower() == "token":
+                return f"{m.group(1)}token=REDACTED"
             return m.group(0)
         cleaned = ENTITY_QUERY_PARAM_RE.sub(_mask_rel_token, cleaned)
     return cleaned
 
 
 def _scrub_sensitive_keys(obj: Any) -> Any:
-    """Recursively remove access_token / authorized_* keys and strip token= params from any URL/string."""
+    """Recursively remove access_token / authorized_* keys and strip token= params from dict keys, values, lists, and strings."""
     if isinstance(obj, dict):
         cleaned: Dict[str, Any] = {}
         for k, v in obj.items():
             key_lower = str(k).strip().lower()
             if key_lower == "access_token" or key_lower.startswith("authorized_"):
                 continue
+            clean_k = _scrub_string_tokens(k) if isinstance(k, str) else k
             if isinstance(v, str) and key_lower in ("lan_url", "mdns_url", "local_url"):
-                cleaned[k] = _strip_token_query_params(v)
+                cleaned[clean_k] = _strip_token_query_params(v)
             else:
-                cleaned[k] = _scrub_sensitive_keys(v)
+                cleaned[clean_k] = _scrub_sensitive_keys(v)
         return cleaned
     if isinstance(obj, list):
         return [_scrub_sensitive_keys(item) for item in obj]

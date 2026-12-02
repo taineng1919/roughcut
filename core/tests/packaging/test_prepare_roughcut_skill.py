@@ -1535,6 +1535,46 @@ if (proj4.sync_groups[0].partial_audio_side !== true) {
   throw new Error('Expected partial_audio_side === true on shared-root column 2 append');
 }
 
+// Case 5: Round 3 P1 — Export after binding Col 1 (c1) & Col 3 (c3), then re-import with rebuilt 2-column layout (c1, c2)
+// where old Cam3 lands in Col 2 (c2) -> appending non-audio B2 from Cam3 MUST STILL merge into side 1 and trigger partial_audio_side!
+const proj5 = {
+  project_id: 'proj_reimport_c3',
+  root_name: 'shoot_root',
+  sync_groups: [
+    {
+      group_id: 'sg-reimp',
+      group_no: 1,
+      content_label: '重导测试',
+      camera_sides: [['a1'], ['b1']],
+      camera_side_cols: ['c1', 'c3'],
+      main_asset_ids: ['b1'],
+      aux_asset_ids: ['a1'],
+      note: '',
+    },
+  ],
+  columns: [
+    { id: 'c1', folder: 'Cam1', sel: ['a1'] },
+    { id: 'c2', folder: 'Cam3', sel: ['b2'] },
+  ],
+  assets: [
+    { asset_id: 'a1', relative_path: 'Cam1/A001.mp4', filename: 'A001.mp4', camera_stem: 'A001', role: 'aux', sync_group_id: 'sg-reimp', is_audio_main: false, content_label: '重导测试', user_note: '' },
+    { asset_id: 'b1', relative_path: 'Cam3/B001.mp4', filename: 'B001.mp4', camera_stem: 'B001', role: 'main', sync_group_id: 'sg-reimp', is_audio_main: true, content_label: '重导测试', user_note: '' },
+    { asset_id: 'b2', relative_path: 'Cam3/B002.mp4', filename: 'B002.mp4', camera_stem: 'B002', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+  ],
+};
+sandbox.p = proj5;
+sandbox.makeFolders();
+sandbox.doSyncBind();
+if (JSON.stringify(proj5.sync_groups[0].camera_sides) !== JSON.stringify([['a1'], ['b1', 'b2']])) {
+  throw new Error('Round 3 P1 failed: re-imported c1+c3 group split Cam3 into 3rd side: ' + JSON.stringify(proj5.sync_groups[0].camera_sides));
+}
+if (proj5.sync_groups[0].partial_audio_side !== true) {
+  throw new Error('Round 3 P1 failed: expected partial_audio_side === true after re-imported c3 append');
+}
+if (JSON.stringify(proj5.sync_groups[0].camera_side_cols) !== JSON.stringify(['c1', 'c2'])) {
+  throw new Error('Round 3 P1 failed: expected camera_side_cols re-pinned to [c1, c2], got ' + JSON.stringify(proj5.sync_groups[0].camera_side_cols));
+}
+
 console.log(JSON.stringify(exportedForBridge));
 """
     tmp_js = tmp_path / "material_notes_append.js"

@@ -1532,6 +1532,52 @@
     return out;
   }
 
+  function readImportedLegacyDraftsFromStorage() {
+    const store = getSafeLocalStorage();
+    if (!store) return {};
+    try {
+      const imp = JSON.parse(store.getItem(IMPORTED_DRAFT_KEY) || '{}');
+      return normalizeImportedLegacyDrafts(imp);
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function syncImportedLegacyDraftsFromStorage() {
+    const stored = readImportedLegacyDraftsFromStorage();
+    const merged = { ...stored };
+    // Preserve any in-flight conversion owned by this tab
+    for (const [impKey, dv] of Object.entries(importedLegacyDrafts || {})) {
+      if (dv && isLegacyDraftConverting(impKey, 'imported', dv)) {
+        merged[impKey] = dv;
+      }
+    }
+    importedLegacyDrafts = merged;
+    return importedLegacyDrafts;
+  }
+
+  function commitImportedLegacyDraftsStorage({ upsert = null, removeKeys = null } = {}) {
+    const store = getSafeLocalStorage();
+    const latest = store ? readImportedLegacyDraftsFromStorage() : { ...importedLegacyDrafts };
+    if (upsert && typeof upsert === 'object') {
+      for (const [k, v] of Object.entries(upsert)) {
+        if (v && String(v.text || '').trim()) latest[k] = v;
+      }
+    }
+    if (Array.isArray(removeKeys)) {
+      for (const k of removeKeys) {
+        delete latest[k];
+      }
+    }
+    importedLegacyDrafts = latest;
+    if (store) {
+      try {
+        store.setItem(IMPORTED_DRAFT_KEY, JSON.stringify(importedLegacyDrafts));
+      } catch (_) {}
+    }
+    return importedLegacyDrafts;
+  }
+
   function resolveImportedDraftKey(keyOrEntryId) {
     if (Object.prototype.hasOwnProperty.call(importedLegacyDrafts, keyOrEntryId)) {
       return keyOrEntryId;
@@ -1643,9 +1689,10 @@
         convertingLegacyKeys.add('imported:' + impKey);
         dirtyCommentUpserts.set(cid, { op: { ...commentObj }, baseRev: 0, editGen: ++editGenCounter });
         pendingImportedConverts.set(cid, impKey);
+        commitImportedLegacyDraftsStorage({ upsert: { [impKey]: dv } });
         persist(true);
       } else {
-        delete importedLegacyDrafts[impKey];
+        commitImportedLegacyDraftsStorage({ removeKeys: [impKey] });
         persist(false);
       }
       renderNav();
@@ -1720,7 +1767,7 @@
       const dv = importedLegacyDrafts[impKey];
       if (dv && isLegacyDraftConverting(impKey, 'imported', dv)) return;
       convertingLegacyKeys.delete('imported:' + impKey);
-      delete importedLegacyDrafts[impKey];
+      commitImportedLegacyDraftsStorage({ removeKeys: [impKey] });
       persistLocalOnly();
       renderLegacyDraftBanner();
       toast('已丢弃该条导入旧草稿');
@@ -1927,7 +1974,6 @@
     try {
       store.setItem(KEY, JSON.stringify(comments));
       store.setItem(DRAFT_KEY, JSON.stringify(drafts));
-      store.setItem(IMPORTED_DRAFT_KEY, JSON.stringify(importedLegacyDrafts));
       store.setItem(DEL_KEY, JSON.stringify(deletedIds));
     } catch (_) {
       ok = false;
@@ -2039,7 +2085,6 @@
         try {
           store.setItem(KEY, JSON.stringify(comments));
           store.setItem(DRAFT_KEY, JSON.stringify(drafts));
-          store.setItem(IMPORTED_DRAFT_KEY, JSON.stringify(importedLegacyDrafts));
           store.setItem(DEL_KEY, JSON.stringify(deletedIds));
         } catch (_) {}
       }
@@ -2085,15 +2130,21 @@
     }
     drafts = nextDrafts;
 
-    // If a persisted importedLegacyDraft's pendingCommentId is already confirmed on the server, clear it
+    // Merge latest cross-tab importedLegacyDrafts from localStorage (never clobber another tab's pending imports),
+    // then clear only items whose pendingCommentId is already confirmed on the server.
+    syncImportedLegacyDraftsFromStorage();
     const remoteCommentIdSet = new Set((remoteState.comments || []).filter(c => c && c.id).map(c => c.id));
+    const confirmedImportedKeys = [];
     for (const [ek, dv] of Object.entries(importedLegacyDrafts || {})) {
       const pid = dv && dv.pendingCommentId ? String(dv.pendingCommentId) : '';
       if (pid && remoteCommentIdSet.has(pid) && !dirtyCommentUpserts.has(pid)) {
         pendingImportedConverts.delete(pid);
         convertingLegacyKeys.delete('imported:' + ek);
-        delete importedLegacyDrafts[ek];
+        confirmedImportedKeys.push(ek);
       }
+    }
+    if (confirmedImportedKeys.length) {
+      commitImportedLegacyDraftsStorage({ removeKeys: confirmedImportedKeys });
     }
 
     persistLocalOnly();
@@ -2171,6 +2222,7 @@
     const conflictedCommentIds = new Set(
       (conflicts || []).filter(c => c && c.kind === 'comment' && c.commentId).map(c => c.commentId)
     );
+    const ackRemovedImportedKeys = [];
     for (const cid of batch.meta.commentUpsertGens.keys()) {
       if (pendingImportedConverts.has(cid)) {
         const origKey = pendingImportedConverts.get(cid);
@@ -2179,10 +2231,13 @@
           pendingImportedConverts.delete(cid);
           const curDraft = importedLegacyDrafts[origKey];
           if (curDraft && curDraft.pendingCommentId === cid) {
-            delete importedLegacyDrafts[origKey];
+            ackRemovedImportedKeys.push(origKey);
           }
         }
       }
+    }
+    if (ackRemovedImportedKeys.length) {
+      commitImportedLegacyDraftsStorage({ removeKeys: ackRemovedImportedKeys });
     }
     for (const ek of batch.meta.draftConvertGens.keys()) {
       convertingLegacyKeys.delete('server:' + ek);
@@ -2646,7 +2701,9 @@
 
     if (legacyCount > 0) {
       if (apiUrl) {
-        // Online mode: isolate each imported legacy draft by unique importId so concurrent imports never overwrite in-flight conversions
+        // Online mode: read-modify-write IMPORTED_DRAFT_KEY with unique importId so concurrent imports & other tabs never overwrite
+        syncImportedLegacyDraftsFromStorage();
+        const toUpsert = {};
         for (const [ek, dv] of Object.entries(legacyDraftMap)) {
           const duplicateIdle = Object.entries(importedLegacyDrafts).some(([impKey, cur]) => (
             cur
@@ -2658,7 +2715,7 @@
           ));
           if (!duplicateIdle) {
             const impKey = newImportedDraftId();
-            importedLegacyDrafts[impKey] = {
+            toUpsert[impKey] = {
               importId: impKey,
               entryId: ek,
               text: String(dv.text),
@@ -2666,6 +2723,9 @@
               quote: String(dv.quote || ''),
             };
           }
+        }
+        if (Object.keys(toUpsert).length) {
+          commitImportedLegacyDraftsStorage({ upsert: toUpsert });
         }
       } else {
         Object.assign(drafts, legacyDraftMap);
@@ -3370,12 +3430,24 @@
   // Lifecycle & cross-tab recovery hooks
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('focus', () => {
+      syncImportedLegacyDraftsFromStorage();
+      renderLegacyDraftBanner();
       if (apiUrl) pullFromServerNow();
     });
     window.addEventListener('visibilitychange', () => {
-      if (!apiUrl) return;
-      if (document.visibilityState === 'hidden') pushToServerNow(true);
-      else if (document.visibilityState === 'visible') pullFromServerNow();
+      if (document.visibilityState === 'visible') {
+        syncImportedLegacyDraftsFromStorage();
+        renderLegacyDraftBanner();
+        if (apiUrl) pullFromServerNow();
+      } else if (document.visibilityState === 'hidden') {
+        if (apiUrl) pushToServerNow(true);
+      }
+    });
+    window.addEventListener('storage', ev => {
+      if (ev && ev.key === IMPORTED_DRAFT_KEY) {
+        syncImportedLegacyDraftsFromStorage();
+        renderLegacyDraftBanner();
+      }
     });
     window.addEventListener('pagehide', () => {
       const store = getSafeLocalStorage();

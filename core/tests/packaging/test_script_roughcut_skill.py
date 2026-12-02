@@ -2974,6 +2974,10 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
     data["footer_notes"] = ["日志地址 http://10.0.0.2:8765/api/state?token=SECRET_FOOTER_TOK"]
     data["access_token"] = "TOP_LEVEL_SECRET"
     data["nested_extra"] = [{"urls": ["http://127.0.0.1:8765/?token=SECRET_DEEP_TOK"]}]
+    data["source_index"] = {
+        "http://192.168.1.5:8765/?token=SECRET_JSON_KEY_TOK&k=1": "CamA",
+        "http://192.168.1.5:8765/?&#x09;token=SECRET_JSON_KEY_TAB_TOK": "CamB",
+    }
 
     in_json = tmp_path / "scrub.json"
     out_html = tmp_path / "scrub.html"
@@ -2989,6 +2993,8 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
         "SECRET_NUM_ENT_TOK",
         "SECRET_FOOTER_TOK",
         "SECRET_DEEP_TOK",
+        "SECRET_JSON_KEY_TOK",
+        "SECRET_JSON_KEY_TAB_TOK",
         "TOP_LEVEL_SECRET",
     ):
         assert secret not in rendered, f"Rendered HTML leaked token {secret}"
@@ -2996,7 +3002,7 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
     assert "a=1" in rendered
     assert "keep2=2" in rendered
 
-    # Legacy/historical HTML snapshot with BOTH list-embedded token, HTML-entity <a href>, AND raw Unix/Windows/UNC original_file paths
+    # Legacy/historical HTML snapshot with BOTH list-embedded token, JSON key URL token, HTML-entity/WHATWG-tab <a href>, AND raw Unix/Windows/UNC original_file paths
     unix_abs = "/home/example/shoot/CamA/C0001.MP4"
     win_abs = "D:\\Shoot\\CamB\\B0002.MP4"
     unc_abs = "//fileserver/share/CamC/C0003.MP4"
@@ -3005,6 +3011,7 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
         "version": "V1",
         "mode": "review",
         "package_id": "pkg-legacy-snap",
+        "source_index": {"http://192.168.1.5:8765/?token=LEGACY_KEY_SECRET": "src_1"},
         "intro_summary": [
             "历史链接 http://192.168.1.5:8765/?token=LEGACY_LIST_SECRET",
             "实体链接 http://192.168.1.5:8765/?view=1&amp;token=LEGACY_ENTITY_LIST_SECRET",
@@ -3021,6 +3028,8 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
         "<!DOCTYPE html><html><head><title>t</title></head><body>\n"
         '<a href="http://192.168.1.5:8765/?view=1&amp;token=LEGACY_HREF_AMP_SECRET&amp;ok=1">打开</a>\n'
         '<a href="/review?view=2&amp;&#116;oken=LEGACY_HREF_NUM_SECRET">相对</a>\n'
+        '<a href="http://192.168.1.5:8765/?&#x09;token=LEGACY_HREF_TAB_SECRET">制表符</a>\n'
+        '<a href="http://192.168.1.5:8765/?view=3&amp;&#x09;t&#x0a;oken=LEGACY_HREF_SPLIT_TAB_SECRET&amp;ok2=1">拆行</a>\n'
         "<script>\n"
         f"const DATA = {json.dumps(legacy_data, ensure_ascii=False)};\n"
         "</script>\n</body></html>"
@@ -3029,14 +3038,18 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
     sanitized_bytes = srv_mod._sanitize_html_for_download(legacy_html)
     sanitized_text = sanitized_bytes.decode("utf-8")
     for leak in (
+        "LEGACY_KEY_SECRET",
         "LEGACY_LIST_SECRET",
         "LEGACY_ENTITY_LIST_SECRET",
         "LEGACY_LAN_SECRET",
         "LEGACY_HREF_AMP_SECRET",
         "LEGACY_HREF_NUM_SECRET",
+        "LEGACY_HREF_TAB_SECRET",
+        "LEGACY_HREF_SPLIT_TAB_SECRET",
     ):
         assert leak not in sanitized_text, f"/download/html leaked token {leak}"
     assert "ok=1" in sanitized_text
+    assert "ok2=1" in sanitized_text
     assert "/home/example" not in sanitized_text
     assert "D:\\\\Shoot" not in sanitized_text and "D:\\Shoot" not in sanitized_text
     assert "fileserver" not in sanitized_text
@@ -3249,12 +3262,13 @@ function createHarness(opts = {}) {
     execCommand: () => true,
   };
 
+  const winListeners = new Map();
   const win = {
     location: { protocol: opts.protocol || 'http:', search: '', pathname: '/', hash: '' },
     top: null, self: null, innerWidth: 1280, innerHeight: 800,
     localStorage: storage,
     history: { replaceState: () => {} },
-    addEventListener: () => {},
+    addEventListener: (ev, fn) => { if (!winListeners.has(ev)) winListeners.set(ev, []); winListeners.get(ev).push(fn); },
     getSelection: () => currentSelection,
     confirm: () => true,
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
@@ -3349,6 +3363,7 @@ function createHarness(opts = {}) {
   return {
     elements, doc, storage, storageMap, postedBatches, deferredPostResolvers, audioInstances,
     setSelection: s => { currentSelection = s; },
+    dispatchWin: (ev, eventObj = {}) => { for (const fn of (winListeners.get(ev) || [])) fn(eventObj); },
   };
 }
 
@@ -3519,6 +3534,33 @@ const flush = () => new Promise(r => setTimeout(r, 15));
   const r2Vals = Object.values(r2Persisted);
   if (r2Vals.length !== 1 || r2Vals[0].text !== '第二份新导入旧稿') {
     throw new Error('Round 2 P1 failed: 2nd imported draft not preserved in localStorage: ' + JSON.stringify(r2Persisted));
+  }
+
+  // --- Round 3 P1: Two open tabs (Tab A & Tab B); importing legacy draft in Tab A MUST NOT be wiped when Tab B pulls remote state ---
+  const multiTabStorage = new Map();
+  const tabA = createHarness({ protocol: 'http:', data: baseData, storageMap: multiTabStorage });
+  const tabB = createHarness({ protocol: 'http:', data: baseData, storageMap: multiTabStorage });
+  await flush();
+  // Import legacy draft in Tab A
+  tabA.elements.get('fileImport').dispatch('change', {
+    target: {
+      files: [{ text: () => Promise.resolve(JSON.stringify({ package_id: 'pkg-r1', comments: [], drafts: { 'S01-001': { text: '多标签不丢失的导入旧稿', status: '', quote: '' } } })) }],
+      value: 'mt.json',
+    },
+  });
+  await flush();
+  // Switch to Tab B and trigger visibilitychange / focus server pull (Tab B had empty in-memory importedLegacyDrafts)
+  tabB.doc.visibilityState = 'visible';
+  if (typeof tabB.dispatchWin === 'function') {
+    tabB.dispatchWin('visibilitychange');
+    tabB.dispatchWin('focus');
+  }
+  await flush();
+  // Reload Tab A -> imported draft MUST still exist in shared localStorage AND show in banner!
+  const tabAReload = createHarness({ protocol: 'http:', data: baseData, storageMap: multiTabStorage });
+  await flush();
+  if (!tabAReload.elements.get('legacyDraftBanner').classList.contains('show') || !tabAReload.elements.get('legacyDraftList').innerHTML.includes('多标签不丢失的导入旧稿')) {
+    throw new Error('Round 3 P1 failed: Tab B server pull wiped Tab A imported legacy draft! storage=' + multiTabStorage.get('rc_script_review:pkg-r1:imported_drafts'));
   }
 
   // --- Finding #7: Stale loadedmetadata ignored after card switch and Escape ---

@@ -1814,7 +1814,12 @@ function doSyncBind(){
         resolvedTargets[si]=idx;
       }
     });
-    // Pass 3: legacy JSON fallback ONLY for sides without recorded camera_side_cols
+    // Pass 3: folder/parent fallback for sides without a live active camera_side_cols match (legacy JSON, re-imported, or closed column)
+    const activeColIds=new Set((p.columns||[]).map(function(c,ci){return columnSlotId(ci)}));
+    const sideUnpinned=function(idx2){
+      const colId=g.camera_side_cols[idx2];
+      return !colId||!activeColIds.has(colId);
+    };
     info.sides.forEach(function(s,si){
       if(resolvedTargets[si]>=0)return;
       const col=p.columns[s.colIdx];
@@ -1823,7 +1828,7 @@ function doSyncBind(){
         const sharedFolderCols=p.columns.filter(function(c){return c.folder===col.folder}).length;
         if(sharedFolderCols===1){
           matched=g.camera_sides.findIndex(function(side,idx2){
-            return !claimedSideIdx.has(idx2)&&!g.camera_side_cols[idx2]&&side.some(function(eid){return assetInColumnFolder(assetById(eid),col)});
+            return !claimedSideIdx.has(idx2)&&sideUnpinned(idx2)&&side.some(function(eid){return assetInColumnFolder(assetById(eid),col)});
           });
         }
       }
@@ -1840,7 +1845,7 @@ function doSyncBind(){
           });
           if(!claimedHasDir){
             matched=g.camera_sides.findIndex(function(side,idx2){
-              return !claimedSideIdx.has(idx2)&&!g.camera_side_cols[idx2]&&side.some(function(eid){
+              return !claimedSideIdx.has(idx2)&&sideUnpinned(idx2)&&side.some(function(eid){
                 const ea=assetById(eid);return ea&&parent(ea.relative_path)===targetDir;
               });
             });
@@ -1850,7 +1855,7 @@ function doSyncBind(){
       if(matched>=0){
         claimedSideIdx.add(matched);
         resolvedTargets[si]=matched;
-        if(!g.camera_side_cols[matched])g.camera_side_cols[matched]=sideSlotIds[si];
+        g.camera_side_cols[matched]=sideSlotIds[si];
       }
     });
     info.sides.forEach(function(s,si){
@@ -2105,6 +2110,9 @@ function exportObject(){
     summary:{asset_count:p.assets.length,organized_count:organizedCount(),sync_group_count:p.sync_groups.length,main_asr_count:mainAsr.length,aux_sync_count:auxSync.length},
     handoff:{purpose:'按规范标签与显式对轨整理本地命名（经用户二选一确认），并把详细口述备注写入全库素材表，服务 Roughcut 粗剪与 NLE 精剪。',file_identity:'保留原相机编号、扩展名及 rename_map.json 可恢复映射。',page_modified_media:false,agent_instructions:AGENT_PROMPT},
     custom_tags:{usage:getCustomTags('usage').slice(),shot:getCustomTags('shot').slice()},
+    ui_columns:Array.isArray(p.columns)?p.columns.map(function(c,idx){
+      return {id:columnSlotId(idx),folder:c.folder,sort:c.sort||'date_asc',filter:c.filter||'all'};
+    }):[],
     sync_groups:p.sync_groups.map(function(g){
       return Object.assign({},g,{
         main_relative_paths:g.main_asset_ids.map(function(id){const a=assetById(id);return a?a.relative_path:null}).filter(Boolean),
@@ -2156,15 +2164,33 @@ async function importJSON(file){
       const old=new Map(p.assets.map(function(a){return [a.relative_path+'|'+a.size_bytes,bindings.get(a.asset_id)]}));
       d.assets.forEach(function(a){const f=old.get(a.relative_path+'|'+a.size_bytes);if(f)keep.set(a.asset_id,f)});
     }
+    const restoredCols=Array.isArray(d.ui_columns)&&d.ui_columns.length
+      ? d.ui_columns.slice(0,3).map(function(c,idx){
+          return {
+            id:(c&&typeof c.id==='string'&&c.id.trim())?c.id.trim():('c'+(idx+1)),
+            folder:(c&&typeof c.folder==='string')?c.folder:'__ALL__',
+            sort:(c&&typeof c.sort==='string')?c.sort:'date_asc',
+            filter:(c&&typeof c.filter==='string')?c.filter:'all',
+            query:'',
+            sel:[]
+          };
+        })
+      : null;
+    const importedGroups=Array.isArray(d.sync_groups)?d.sync_groups.map(function(g){
+      const copy=Object.assign({},g);
+      // If exported JSON lacks ui_columns, clear stale column slot pins so fresh ensureColumns() layout never mis-splits sides
+      if(!restoredCols)copy.camera_side_cols=[];
+      return copy;
+    }):[];
     p={
       project_id:d.project_id||uuid(),
       root_name:String(d.root.name||'素材'),
       root_path:rootPath(d.root.absolute_path||''),
       root_path_source:d.root.path_source||'imported_json',
       created_at:d.exported_at,
-      columns:null,
+      columns:restoredCols,
       custom_tags:d.custom_tags&&typeof d.custom_tags==='object'?{usage:Array.isArray(d.custom_tags.usage)?d.custom_tags.usage.slice():[],shot:Array.isArray(d.custom_tags.shot)?d.custom_tags.shot.slice():[]}:{usage:[],shot:[]},
-      sync_groups:Array.isArray(d.sync_groups)?d.sync_groups:[],
+      sync_groups:importedGroups,
       assets:d.assets,
       auxiliary_files:d.auxiliary_files||[]
     };
