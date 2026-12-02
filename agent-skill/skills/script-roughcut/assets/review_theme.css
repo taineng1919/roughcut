@@ -384,6 +384,7 @@ main { min-height: 0; overflow: auto; padding: 24px 40px 120px 64px; }
   color: #b5b5b5;
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
 }
 .para.sel .p-no { color: var(--ink); font-weight: 600; }
 
@@ -396,6 +397,8 @@ main { min-height: 0; overflow: auto; padding: 24px 40px 120px 64px; }
   margin-bottom: 6px;
   white-space: nowrap;
   min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .p-kind { color: var(--muted); font-weight: 600; }
 .p-src { color: var(--muted); overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
@@ -428,6 +431,8 @@ main { min-height: 0; overflow: auto; padding: 24px 40px 120px 64px; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .spk::before {
   content: "";
@@ -460,6 +465,8 @@ mark.hl { background: #fef08a; color: inherit; border-radius: 3px; padding: 0 1p
   border-radius: 6px;
   padding: 6px 10px;
   line-height: 1.6;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* 单选展开区：极简零冗余 */
@@ -486,6 +493,7 @@ mark.hl { background: #fef08a; color: inherit; border-radius: 3px; padding: 0 1p
   color: var(--muted);
   margin-bottom: 8px;
   user-select: none;
+  -webkit-user-select: none;
 }
 .player.playing { border-color: #d4d4d4; background: #f4f4f4; }
 .pl-btn {
@@ -528,6 +536,8 @@ mark.hl { background: #fef08a; color: inherit; border-radius: 3px; padding: 0 1p
   flex-wrap: wrap;
   margin-top: 4px;
   line-height: 1.6;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .d-file { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .d-file b { font-weight: 500; color: var(--muted-2); min-width: 56px; }
@@ -545,7 +555,14 @@ mark.hl { background: #fef08a; color: inherit; border-radius: 3px; padding: 0 1p
   white-space: nowrap;
 }
 .d-copy:hover, .d-orig-btn:hover { color: var(--ink); }
-.d-notes { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; }
+.d-notes {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  user-select: none;
+  -webkit-user-select: none;
+}
 .d-row { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 8px; line-height: 1.6; }
 .d-row b { font-weight: 500; color: var(--muted-2); }
 

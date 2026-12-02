@@ -3633,3 +3633,17 @@ const flush = () => new Promise(r => setTimeout(r, 15));
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert proc.stdout.strip() == "ROUND1_VM_ALL_OK"
 
+
+def test_review_theme_css_excludes_card_chrome_from_cross_card_selection() -> None:
+    css = (SKILL_DIR / "assets" / "review_theme.css").read_text(encoding="utf-8")
+    for selector in (".p-no", ".p-head", ".spk", ".check", ".player", ".d-meta-line", ".d-notes"):
+        match = re.search(rf"(?m)^{re.escape(selector)}\s*\{{([^}}]*)\}}", css)
+        assert match is not None, f"Missing CSS block for {selector}"
+        block = match.group(1)
+        assert "user-select: none;" in block, f"{selector} must set user-select: none"
+        assert "-webkit-user-select: none;" in block, f"{selector} must set -webkit-user-select: none"
+    orig_match = re.search(r"(?m)^\.orig\s*\{([^}]*)\}", css)
+    assert orig_match is not None
+    assert "user-select: none" not in orig_match.group(1)
+
+
