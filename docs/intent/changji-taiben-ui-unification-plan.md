@@ -39,6 +39,7 @@
    - 离线 `file://` 打开的台本页仅支持阅读、搜索、划词引用、本地批注与导入导出，不提供 FFmpeg 原声试听。
    - 台本内试听仅提供轻量单声道纯音频切片快速核听；划词「听选区」依赖条目提供的真实分段时间戳（`audioSegments`），缺乏分段时间戳的条目仅支持整段试听并如实隐藏「听选区」，不做无证据的字数比例猜时间。
    - 不自动混音、自动切机，不修改 Roughcut 底层转录文本或剪点。
+   - **升级前旧版 `rename_journal.json`（不含 `notes_sha256`）的恢复边界（显式 Non-Goal）**：新版本 `apply-rename` 写出的所有日志均记录规范化 `notes_sha256`，可完整阻断包括同角色换配（如 `A1–B1`/`A2–B2` 互换）在内的任何场记漂移；升级前遗留的旧版 v2 日志本身未存储对轨关系快照，因此在 `recover-rename` 兼容旧日志恢复时仅做 `sync_audio_conflicts` 与素材身份/语义轨道角色校验并显式输出 `legacy_notes_unverified: true` 提醒用户/Agent 复核对轨配对，**不对升级前遗留无摘要日志追求事后证明「同角色未换配」**。
 
 ---
 
@@ -208,7 +209,7 @@
      - `recover-rename`（**同时覆盖 `--mode complete` 与 `--mode reconcile-index`**）：在 `_tx_lock` 内、**早于任何磁盘移动、日志状态改写或索引写入之前**统一执行前置校验：
        1. 若传入 `--notes` 存在 `sync_audio_conflicts`，立即 fail-closed 返回 `error_code = "sync_audio_conflict"`；
        2. 若日志含 `notes_sha256`（新版日志）：强校验传入 `--notes` 的规范化 SHA-256 与日志 `notes_sha256` 完全一致，不一致立即返回 `error_code = "journal_notes_mismatch"`；
-       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：按**身份与语义角色兼容规则**校验（不对历史手工/旧序号文件名做脆弱的字面全等比对）：① 每条日志 `entry["asset_id"]` 必须存在于传入 `--notes` 且 `old_relative_path` 匹配；② 解析日志 `new_relative_path` 文件名中的语义标记（`-主轨` / `-副轨` / `-收声` / `__方言`），校验其不与传入 `--notes` 经 `_reconcile_sync_groups` 归位后的 `role`、`is_audio_main`、`dialect` 矛盾（例如目标文件名含 `-主轨` 而新 notes 归位为 `aux`、或含 `-收声` 而 `is_audio_main` 为 `False`、或 `__方言` 与 `dialect` 相反，均立即返回 `error_code = "journal_notes_mismatch"`）。这样既 100% 放行升级前合法的既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`，又在动磁盘/写索引前精准阻断换入主副轨翻转场记的错配发布。
+       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：按**身份与语义角色兼容规则**校验：① 每条日志 `entry["asset_id"]` 必须存在于传入 `--notes` 且 `old_relative_path` 匹配；② 日志 `new_relative_path` 文件名中的语义标记（`-主轨` / `-副轨` / `-收声` / `__方言`）须与传入 `--notes` 经 `_reconcile_sync_groups` 归位后的 `role`、`is_audio_main`、`dialect` 一致（否则返回 `error_code = "journal_notes_mismatch"`）；通过后继续完成文件恢复与索引发布，并在 CLI 返回与 `material_index.json` 中显式标记 `"legacy_notes_unverified": true` 及 `warnings: ["legacy_journal_missing_notes_sha256"]` 提示复核对轨配对（对升级前无摘要旧日志不做同角色换配的事后证明，详见第 2 节边界说明）。
        4. 通过上述校验后再执行既有 `hardlink_dual_path_present`（`reconcile-index`）、`external_refs_unconfirmed` / 外部工程引用扫描（`complete`）、剩余移动与索引发布。
      - `rollback-rename`：始终优先把磁盘文件安全还原回原始路径并更新 `rename_journal.json` / `rename_map.json`（绝不因场记冲突而卡死文件回滚）；文件还原后的索引发布分两种情况单独校验交接依据：
        1. 若存在可用 `--notes`（或日志记录的 `notes_path`）：若该 notes 无 `sync_audio_conflicts`，按还原后的真实磁盘路径重新发布干净的 `material_index.json`；若该 notes 含 `sync_audio_conflicts`，则**拒绝发布矛盾交接**——将既有 `material_index.json` 中路径同步修补回原始路径并清空 `derived_roughcut_handoff = None`（附 `handoff_blocked_reason = "sync_audio_conflict"` 与 `sync_audio_conflicts`），同时在回滚返回结果中标明 `index_warning`（磁盘文件已成功回滚，交接已阻断待修正）；
