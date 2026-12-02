@@ -1,12 +1,11 @@
 /* ============================================================================
- * script-roughcut 交互审阅页逻辑引擎（与主题样式层完全解耦）
+ * Roughcut / 台本（script-roughcut）交互审阅页逻辑引擎
  *
- * 特性：
  * - 零外部依赖，离线 file:// 双击即用；接入 serve_review.py 后自动直连实时存档
  * - 首页检测到 ?token= 立即通过 history.replaceState 清除地址栏令牌
- * - 基于服务端单调 state_revision 与 per-entry baseRev 的无时钟依赖并发合并
- * - state_revision 优先的乱序快照规则 + 单在途序列化 POST 队列 + 写入确认/冲突解耦
- * - 五重防丢保护（点当前段不清空 / 切段保留草稿 / IME 安全 / 误删快照 / 多端同步）
+ * - 服务端单调 state_revision + per-entry baseRev 无时钟并发合并
+ * - 零草稿态原地实时保存 + 历史旧版 drafts 三路径安全显式转存
+ * - 跨段范围批注全链路保留 + 真实 /api/audio 只读原声试听与规范化双端 DOM 划词定位
  * ============================================================================ */
 
 (() => {
@@ -24,7 +23,7 @@
     }
   } catch (_) {}
 
-  // Pure revision-first snapshot ordering controller (also exported for automated tests)
+  // Pure revision-first snapshot ordering controller (exported for automated tests)
   function createSyncOrderTracker() {
     let lastSyncedRevision = -1;
     let lastAppliedSeqAtRevision = 0;
@@ -63,7 +62,15 @@
     if (!cf || typeof cf !== 'object') return '';
     if (cf.kind === 'comment') {
       const lc = cf.localComment && typeof cf.localComment === 'object'
-        ? [String(cf.localComment.status || ''), String(cf.localComment.text || ''), String(cf.localComment.quote || '')]
+        ? [
+            String(cf.localComment.entryId || ''),
+            String(cf.localComment.endEntryId || cf.localComment.entryId || ''),
+            Array.isArray(cf.localComment.entryIds) ? cf.localComment.entryIds.map(String) : [],
+            String(cf.localComment.rangeLabel || ''),
+            String(cf.localComment.status || ''),
+            String(cf.localComment.text || ''),
+            String(cf.localComment.quote || ''),
+          ]
         : null;
       return `comment:${String(cf.commentId || '')}|${JSON.stringify(lc)}`;
     }
@@ -73,7 +80,55 @@
     return `draft:${String(cf.entryId || '')}|${String(cf.action || 'upsert')}|${JSON.stringify(ld)}`;
   }
 
-  // Pure batch-acknowledgement & conflict reconciliation helper (also exported for automated tests)
+  // Keep recorded conflict server_rev / server_value synchronized with newer authoritative snapshots
+  function refreshConflictsWithRemote(unresolvedConflicts, remoteState) {
+    if (!Array.isArray(unresolvedConflicts) || !unresolvedConflicts.length || !remoteState) {
+      return unresolvedConflicts;
+    }
+    const remoteCommentsById = new Map(
+      (Array.isArray(remoteState.comments) ? remoteState.comments : [])
+        .filter(c => c && c.id)
+        .map(c => [c.id, c])
+    );
+    const remoteDelSet = new Set(Array.isArray(remoteState.deletedIds) ? remoteState.deletedIds : []);
+    const remoteDrafts = remoteState.drafts || {};
+    const remoteCleared = remoteState.draftClearedRev || {};
+
+    const nextList = [];
+    for (const cf of unresolvedConflicts) {
+      if (!cf || typeof cf !== 'object') continue;
+      if (cf.kind === 'comment') {
+        if (remoteDelSet.has(cf.commentId)) continue;
+        const srv = remoteCommentsById.get(cf.commentId);
+        if (srv) {
+          const srvRev = Number.isInteger(srv.rev) ? srv.rev : 0;
+          if (srvRev >= (Number.isInteger(cf.server_rev) ? cf.server_rev : 0)) {
+            nextList.push({ ...cf, server_rev: srvRev, server_value: { ...srv } });
+            continue;
+          }
+        }
+        nextList.push(cf);
+      } else {
+        const dObj = remoteDrafts[cf.entryId];
+        const dRev = dObj && Number.isInteger(dObj.rev) ? dObj.rev : 0;
+        const cRev = Number.isInteger(remoteCleared[cf.entryId]) ? remoteCleared[cf.entryId] : 0;
+        const srvRev = Math.max(dRev, cRev);
+        if (srvRev >= (Number.isInteger(cf.server_rev) ? cf.server_rev : 0)) {
+          nextList.push({
+            ...cf,
+            server_rev: srvRev,
+            server_value: dObj ? { ...dObj } : null,
+          });
+        } else {
+          nextList.push(cf);
+        }
+      }
+    }
+    unresolvedConflicts.splice(0, unresolvedConflicts.length, ...nextList);
+    return unresolvedConflicts;
+  }
+
+  // Pure batch-acknowledgement & conflict reconciliation helper (exported for automated tests)
   function reconcileBatchAck(params) {
     const {
       batch,
@@ -84,6 +139,7 @@
       dirtyCommentDeletes,
       dirtyDraftUpserts,
       dirtyDraftClears,
+      dirtyDraftConverts = null,
       unresolvedConflicts,
     } = params;
 
@@ -138,14 +194,13 @@
       removeCommentConflicts(cid);
     }
 
-    // 2. Comment upserts (tombstones always win; stop retry on conflict; advance baseRev on newer in-flight edits)
+    // 2. Comment upserts
     for (const [cid, gen] of batch.meta.commentUpsertGens.entries()) {
       const cur = dirtyCommentUpserts.get(cid);
       const cf = conflictByCommentId.get(cid);
       if (cf) {
         dirtyCommentUpserts.delete(cid);
         if (knownDeleted.has(cid)) {
-          // Newer authoritative state already deleted this comment: tombstone wins, never register stale conflict.
           removeCommentConflicts(cid);
           continue;
         }
@@ -167,6 +222,31 @@
           dirtyCommentUpserts.delete(cid);
         } else if (cur && cur.editGen > gen) {
           cur.baseRev = Math.max(Number.isInteger(cur.baseRev) ? cur.baseRev : 0, srvRev);
+        }
+      }
+    }
+
+    // 2b. Atomic legacy draft conversions
+    if (dirtyDraftConverts && batch.meta.draftConvertGens) {
+      for (const [ek, gen] of batch.meta.draftConvertGens.entries()) {
+        const curConv = dirtyDraftConverts.get(ek);
+        const cf = conflictByDraftEntry.get(ek);
+        if (cf) {
+          const submitted = (batch.convertDrafts || []).find(x => x.entryId === ek);
+          dirtyDraftConverts.delete(ek);
+          upsertConflict({
+            kind: 'draft',
+            action: 'convert',
+            entryId: ek,
+            server_rev: Number.isInteger(cf.server_rev) ? cf.server_rev : 0,
+            server_value: cf.server_value || null,
+            localDraft: submitted
+              ? { text: submitted.text, status: submitted.status || '', quote: submitted.quote || '' }
+              : null,
+          });
+          recordedAnyConflict = true;
+        } else if (curConv && curConv.editGen === gen) {
+          dirtyDraftConverts.delete(ek);
         }
       }
     }
@@ -242,7 +322,6 @@
       }
     }
 
-    // Reconcile any newly recorded conflict against an already-newer in-memory authoritative snapshot
     if (currentAuthoritativeState) {
       refreshConflictsWithRemote(unresolvedConflicts, currentAuthoritativeState);
     }
@@ -250,59 +329,7 @@
     return recordedAnyConflict;
   }
 
-  // Keep recorded conflict server_rev / server_value synchronized with newer authoritative snapshots
-  function refreshConflictsWithRemote(unresolvedConflicts, remoteState) {
-    if (!Array.isArray(unresolvedConflicts) || !unresolvedConflicts.length || !remoteState) {
-      return unresolvedConflicts;
-    }
-    const remoteCommentsById = new Map(
-      (Array.isArray(remoteState.comments) ? remoteState.comments : [])
-        .filter(c => c && c.id)
-        .map(c => [c.id, c])
-    );
-    const remoteDelSet = new Set(Array.isArray(remoteState.deletedIds) ? remoteState.deletedIds : []);
-    const remoteDrafts = remoteState.drafts || {};
-    const remoteCleared = remoteState.draftClearedRev || {};
-
-    const nextList = [];
-    for (const cf of unresolvedConflicts) {
-      if (!cf || typeof cf !== 'object') continue;
-      if (cf.kind === 'comment') {
-        if (remoteDelSet.has(cf.commentId)) continue;
-        const srv = remoteCommentsById.get(cf.commentId);
-        if (srv) {
-          const srvRev = Number.isInteger(srv.rev) ? srv.rev : 0;
-          if (srvRev >= (Number.isInteger(cf.server_rev) ? cf.server_rev : 0)) {
-            nextList.push({ ...cf, server_rev: srvRev, server_value: { ...srv } });
-            continue;
-          }
-        }
-        nextList.push(cf);
-      } else {
-        const dObj = remoteDrafts[cf.entryId];
-        const dRev = dObj && Number.isInteger(dObj.rev) ? dObj.rev : 0;
-        const cRev = Number.isInteger(remoteCleared[cf.entryId]) ? remoteCleared[cf.entryId] : 0;
-        const srvRev = Math.max(dRev, cRev);
-        if (srvRev >= (Number.isInteger(cf.server_rev) ? cf.server_rev : 0)) {
-          nextList.push({
-            ...cf,
-            server_rev: srvRev,
-            server_value: dObj ? { ...dObj } : null,
-          });
-        } else {
-          nextList.push(cf);
-        }
-      }
-    }
-    unresolvedConflicts.splice(0, unresolvedConflicts.length, ...nextList);
-    return unresolvedConflicts;
-  }
-
-  // Per-instance localStorage recovery buckets (ZERO sessionStorage dependency, ZERO shared-key RMW race):
-  // - Every page load creates a brand-new in-memory instanceId (immune to browser Duplicate Tab cloning)
-  // - Each tab writes/deletes ONLY its own dedicated localStorage key (`<bucketPrefix><instanceId>`)
-  // - Closing/reloading marks that instance key `closed=true`; reopening adopts ALL closed/stale buckets
-  //   while preserving every distinct conflicting edit (never collapsing two different edits on the same target)
+  // Per-instance localStorage recovery buckets (zero shared-key RMW race)
   function createTabRecoveryManager() {
     const listPrefixedKeys = (store, prefix) => {
       const keys = [];
@@ -410,7 +437,6 @@
           const isClosed = bucket.closed === true;
           const isStale = (nowMs - (Number(bucket.updatedAt) || 0)) >= staleMs;
           if (!isOwn && !isClosed && !isStale) {
-            // Live sibling tab (or original tab when duplicated): NEVER touch or steal its key!
             continue;
           }
           adoptedKeys.push(fullKey);
@@ -424,15 +450,20 @@
             for (const item of (Array.isArray(pend.commentUpserts) ? pend.commentUpserts : [])) {
               if (!item || !item.id || !item.op) continue;
               const prev = commentUpsertById.get(item.id);
+              const prevIds = prev && Array.isArray(prev.op.entryIds) ? JSON.stringify(prev.op.entryIds) : '';
+              const nextIds = Array.isArray(item.op.entryIds) ? JSON.stringify(item.op.entryIds) : '';
               if (
                 prev
                 && (
                   prev.op.text !== item.op.text
                   || prev.op.status !== item.op.status
                   || prev.op.quote !== item.op.quote
+                  || String(prev.op.entryId || '') !== String(item.op.entryId || '')
+                  || String(prev.op.endEntryId || prev.op.entryId || '') !== String(item.op.endEntryId || item.op.entryId || '')
+                  || prevIds !== nextIds
+                  || String(prev.op.rangeLabel || '') !== String(item.op.rangeLabel || '')
                 )
               ) {
-                // Two closed tabs had different uncommitted edits to the same comment: preserve BOTH via conflict!
                 addConflictDistinct({
                   kind: 'comment',
                   commentId: item.id,
@@ -515,7 +546,6 @@
           || result.pending.draftClears.length > 0
         );
 
-        // Write-before-delete: persist consolidated recovery under our own key BEFORE removing adopted keys!
         let persistedOk = true;
         if (result.conflicts.length > 0 || hasPending) {
           persistedOk = this.writeBucket(
@@ -529,10 +559,6 @@
         if (persistedOk) {
           for (const oldKey of adoptedKeys) {
             if (oldKey !== ownKey) {
-              // Best-effort non-destructive cleanup: skip removing if a waking sibling tab
-              // updated this key after we read it. Note: browser Web Storage lacks atomic CAS,
-              // so multi-tab unsaved-draft recovery over localStorage remains a best-effort
-              // known residual limitation when a suspended unclosed tab wakes mid-adoption.
               try {
                 if (store.getItem(oldKey) === rawSnapshotByKey.get(oldKey)) {
                   store.removeItem(oldKey);
@@ -546,6 +572,71 @@
     };
   }
 
+  // Normalized document-ordered dual-end DOM segment resolution (Text-node safe)
+  function resolveSelectionAudioRange(sel, entriesById) {
+    if (!sel || typeof sel.rangeCount !== 'number' || sel.rangeCount < 1) return null;
+    const text = String(sel).trim();
+    if (!text) return null;
+    const range = typeof sel.getRangeAt === 'function' ? sel.getRangeAt(0) : null;
+    if (!range || range.collapsed) return null;
+    const toEl = node => (node ? (node.nodeType === 1 ? node : node.parentElement) : null);
+    const startEl = toEl(range.startContainer);
+    const endEl = toEl(range.endContainer);
+    if (!startEl || !endEl) return null;
+    const startCard = typeof startEl.closest === 'function' ? startEl.closest('.entry-card[data-id]') : null;
+    const endCard = typeof endEl.closest === 'function' ? endEl.closest('.entry-card[data-id]') : null;
+    if (!startCard || !endCard || startCard !== endCard) {
+      return { sameCard: false, entryId: startCard && startCard.dataset ? startCard.dataset.id : null, text, audioRange: null };
+    }
+    const inStartBody = typeof startEl.closest === 'function' ? startEl.closest('.turn-txt, .p-text') : null;
+    const inEndBody = typeof endEl.closest === 'function' ? endEl.closest('.turn-txt, .p-text') : null;
+    if (!inStartBody || !inEndBody) return null;
+
+    const entryId = startCard.dataset ? startCard.dataset.id : '';
+    const entry = entriesById ? entriesById[entryId] : null;
+    const segs = entry && Array.isArray(entry.audioSegments) ? entry.audioSegments : [];
+    if (!segs.length || (entry && entry.nonContiguousAudio)) {
+      return { sameCard: true, entryId, text, audioRange: null };
+    }
+
+    const indices = [];
+    const sSeg = startEl.closest('[data-seg-idx]');
+    const eSeg = endEl.closest('[data-seg-idx]');
+    if (sSeg && sSeg.dataset && sSeg.dataset.segIdx != null && sSeg.dataset.segIdx !== '') {
+      indices.push(Number(sSeg.dataset.segIdx));
+    }
+    if (eSeg && eSeg.dataset && eSeg.dataset.segIdx != null && eSeg.dataset.segIdx !== '') {
+      indices.push(Number(eSeg.dataset.segIdx));
+    }
+    if (
+      indices.length < 2
+      && typeof startCard.querySelectorAll === 'function'
+      && typeof range.intersectsNode === 'function'
+    ) {
+      for (const el of startCard.querySelectorAll('[data-seg-idx]')) {
+        try {
+          if (range.intersectsNode(el) && el.dataset && el.dataset.segIdx != null && el.dataset.segIdx !== '') {
+            indices.push(Number(el.dataset.segIdx));
+          }
+        } catch (_) {}
+      }
+    }
+    const validIdx = indices.filter(i => Number.isInteger(i) && i >= 0 && i < segs.length);
+    if (!validIdx.length) {
+      return { sameCard: true, entryId, text, audioRange: null };
+    }
+    const minIdx = Math.min(...validIdx);
+    const maxIdx = Math.max(...validIdx);
+    return {
+      sameCard: true,
+      entryId,
+      text,
+      minIdx,
+      maxIdx,
+      audioRange: [segs[minIdx].startSeconds, segs[maxIdx].endSeconds],
+    };
+  }
+
   if (typeof window !== 'undefined') {
     window.__ROUGHCUT_REVIEW_SYNC_HELPER__ = {
       createSyncOrderTracker,
@@ -553,339 +644,1110 @@
       reconcileBatchAck,
       refreshConflictsWithRemote,
       createTabRecoveryManager,
+      resolveSelectionAudioRange,
     };
   }
 
   const MODE = DATA.mode === 'reference' ? 'reference' : 'review';
   const IS_REF = MODE === 'reference';
-
-  const DEFAULT_STATUSES = IS_REF
-    ? ['剪辑备忘', '字幕校订', '垫画空镜', '切副机位', '音乐/音效', '待核实']
-    : ['修改', '删减', '调序', '核实', '保留', '说明'];
-  const STATUSES = Array.isArray(DATA.status_options) && DATA.status_options.length
-    ? DATA.status_options
-    : DEFAULT_STATUSES;
-  const DEFAULT_STATUS = STATUSES[0];
+  const NOUN = IS_REF ? '笔记' : '批注';
 
   const STORAGE_PREFIX = 'rc_script_review:' + String(DATA.package_id || 'default');
   const KEY = STORAGE_PREFIX + ':comments';
   const DRAFT_KEY = STORAGE_PREFIX + ':drafts';
   const DEL_KEY = STORAGE_PREFIX + ':deleted';
-  const SNAP_KEY = STORAGE_PREFIX + ':last_snapshot';
   const RECOVERY_BUCKET_PREFIX = STORAGE_PREFIX + ':tab_bucket:';
   const tabRecovery = createTabRecoveryManager();
   const TAB_INSTANCE_ID = tabRecovery.createInstanceId();
 
+  // Immutable snapshot hash embedded by serve_review.py (NEVER overwritten from /api/health)
+  const snapshotMetaEl = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+    ? document.querySelector('meta[name="roughcut-snapshot-sha"]')
+    : null;
+  const PAGE_SNAPSHOT_SHA = snapshotMetaEl && typeof snapshotMetaEl.getAttribute === 'function'
+    ? String(snapshotMetaEl.getAttribute('content') || '').trim()
+    : '';
+
+  const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
   ));
-  const $ = id => document.getElementById(id);
-  const fmtMinSec = sec => {
-    const t = Math.max(0, Math.round((Number(sec) || 0) * 10));
-    const m = Math.floor(t / 600);
-    const s = ((t % 600) / 10).toFixed(1).padStart(4, '0');
-    return `${m}:${s}`;
+  const NUMS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+  const chNum = id => NUMS[parseInt(id, 10) - 1] || id;
+  const chName = t => String(t || '').replace(/^第.+?章[｜|]\s*/, '');
+  const KIND = { 同期声: '同期声', 解说: '解说', 画面: '画面建议', 字幕: '字幕卡' };
+  const KCLS = { 同期声: 'voice', 解说: 'voice', 画面: 'scene', 字幕: 'title' };
+  const ICON_NOTE = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3.5h10v7H7l-3 2.5v-2.5H3z"/></svg>';
+  const ICON_BOTH = '<svg class="ic-play" viewBox="0 0 10 10"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg><svg class="ic-pause" viewBox="0 0 10 10"><path d="M2 1h2v8H2zM6 1h2v8H6z" fill="currentColor"/></svg>';
+
+  const mmss = s => {
+    const t = Math.max(0, Math.round(Number(s) || 0));
+    return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
   };
-  const nowHm = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const mmss1 = s => {
+    const t = Math.max(0, Math.round((Number(s) || 0) * 10));
+    return `${Math.floor(t / 600)}:${((t % 600) / 10).toFixed(1).padStart(4, '0')}`;
+  };
+  const shortTc = st => String(st || '').replace(/(\d+:\d+)\.\d+/g, '$1');
+  const nowHm = () => {
+    try { return new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }); }
+    catch (_) { return ''; }
+  };
   const safeFileStem = str => String(str || 'roughcut_script')
     .replace(/[《》【】<>:"/\\|?*\s]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 60) || 'roughcut_script';
+  const toSec = t => String(t || '').trim().split(':').reduce((a, x) => a * 60 + parseFloat(x), 0);
+  const stampRange = st => {
+    const m = String(st || '').split(/[–—-]/);
+    if (m.length !== 2) return null;
+    const s = toSec(m[0]);
+    const e = toSec(m[1]);
+    return Number.isFinite(s) && Number.isFinite(e) && e > s ? [s, e] : null;
+  };
 
-  // Dynamic speaker class registry
-  const speakerClassMap = new Map();
-  let paletteIdx = 0;
-  function spkClass(spk) {
-    const name = String(spk || '').trim();
-    if (!name) return 'spk-other';
-    if (speakerClassMap.has(name)) return speakerClassMap.get(name);
-    let cls;
-    if (/编导|记者|采访|导演|主持人|旁白/.test(name)) {
-      cls = 'spk-interviewer';
-    } else {
-      cls = 'spk-c' + (paletteIdx % 8);
-      paletteIdx += 1;
-    }
-    speakerClassMap.set(name, cls);
-    return cls;
-  }
-
-  const allSpeakersOrdered = [];
-  for (const e of (DATA.entries || [])) {
-    if (Array.isArray(e.turns) && e.turns.length) {
-      for (const t of e.turns) {
-        const s = String(t.speaker || '').trim();
-        if (s && !speakerClassMap.has(s)) {
-          spkClass(s);
-          allSpeakersOrdered.push(s);
-        }
+  let uidCounter = 0;
+  function newCommentId() {
+    uidCounter += 1;
+    try {
+      if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+        return 'note-' + crypto.randomUUID();
       }
-    } else if (e.person && (e.type === '同期声' || e.type === '解说')) {
-      for (const part of String(e.person).split('/').map(x => x.trim()).filter(Boolean)) {
-        if (!speakerClassMap.has(part)) {
-          spkClass(part);
-          allSpeakersOrdered.push(part);
-        }
-      }
-    }
+    } catch (_) {}
+    return 'note-' + Date.now() + '-' + uidCounter + '-' + Math.random().toString(36).slice(2, 8);
   }
 
-  function renderScriptBody(e) {
-    if ((e.type === '同期声' || e.type === '解说') && Array.isArray(e.turns) && e.turns.length) {
-      return e.turns.map(t => (
-        `<div class="turn-line"><span class="spk-tag ${spkClass(t.speaker)}">${esc(t.speaker)}：</span><span class="turn-text">${esc(t.text)}</span></div>`
-      )).join('');
-    }
-    return esc(e.text);
+  const sections = Array.isArray(DATA.sections) ? DATA.sections : [];
+  const entries = Array.isArray(DATA.entries) ? DATA.entries : [];
+  const sectionById = Object.fromEntries(sections.map(s => [s.id, s]));
+  const entById = Object.fromEntries(entries.map(e => [e.id, e]));
+  const IDX = new Map(entries.map((e, i) => [e.id, i]));
+  const NO = id => (IDX.has(id) ? IDX.get(id) + 1 : 0);
+  const E = id => entById[id] || null;
+  const totalSeconds = Number(DATA.exact_total_seconds) || 0;
+
+  function rangeLabelFor(a, b) {
+    if (!a) return '';
+    const end = b || a;
+    if (a === end) return `第 ${NO(a)} 段`;
+    const ia = IDX.get(a);
+    const ib = IDX.get(end);
+    if (ia == null || ib == null) return `第 ${NO(a)} 段`;
+    const lo = Math.min(ia, ib);
+    const hi = Math.max(ia, ib);
+    return `第 ${lo + 1}–${hi + 1} 段`;
   }
 
+  function idsBetween(a, b) {
+    const ia = IDX.get(a);
+    const ib = IDX.get(b || a);
+    if (ia == null) return [];
+    const hi = ib == null ? ia : ib;
+    const lo = Math.min(ia, hi);
+    const mx = Math.max(ia, hi);
+    return entries.slice(lo, mx + 1).map(e => e.id);
+  }
+
+  function normalizeComment(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.id) return null;
+    const entryId = String(raw.entryId || '').trim();
+    const endEntryId = String(raw.endEntryId || '').trim() || entryId;
+    let entryIds = Array.isArray(raw.entryIds)
+      ? [...new Set(raw.entryIds.map(x => String(x || '').trim()).filter(Boolean))]
+      : [];
+    if (!entryIds.length && entryId) {
+      entryIds = IDX.has(entryId) && IDX.has(endEntryId)
+        ? idsBetween(entryId, endEntryId)
+        : (endEntryId !== entryId ? [entryId, endEntryId] : [entryId]);
+    }
+    const rLabel = String(raw.rangeLabel || '').trim() || (entryId ? rangeLabelFor(entryId, endEntryId) : '');
+    return {
+      ...raw,
+      id: String(raw.id),
+      entryId,
+      endEntryId,
+      entryIds,
+      rangeLabel: rLabel,
+      quote: String(raw.quote || ''),
+      status: String(raw.status || ''),
+      text: String(raw.text || ''),
+      created: String(raw.created || nowHm()),
+      createdTs: Number(raw.createdTs) || Date.now(),
+    };
+  }
+
+  // Speaker colors (6 muted tones + neutral gray for interviewer/host)
+  const spkMap = new Map();
+  let spkIdx = 0;
+  function spkCls(name) {
+    const s = String(name || '').trim();
+    if (!s) return 'sx';
+    if (spkMap.has(s)) return spkMap.get(s);
+    const c = /编导|记者|采访|导演|主持|旁白/.test(s) ? 'sx' : ('c' + (spkIdx++ % 6));
+    spkMap.set(s, c);
+    return c;
+  }
+  entries.forEach(e => (e.turns || []).forEach(t => spkCls(t.speaker)));
+
+  function srcInfo(e) {
+    if (!e || (!e.source && !e.original_file)) return null;
+    const raw = String(e.source || '');
+    const parts = raw.split('_');
+    return {
+      no: parts[0] || '',
+      title: parts[1] || raw,
+      origFile: e.original_file || null,
+    };
+  }
+
+  // Core app state
   let comments = [];
-  let drafts = {};
+  let drafts = {};                // Server legacy drafts (when online) or localStorage drafts (when offline)
+  let importedLegacyDrafts = {};  // Online JSON-imported legacy drafts (isolated from server state.drafts)
   let deletedIds = [];
   let draftClearedRev = {};
-  let lastSnapshot = null;
-  let lastObservedInput = '';
-  let isComposing = false;
+
   let apiUrl = '';
   let serverOnline = false;
   let serverMode = 'offline';
+  let audioEnabled = false;
+  let snapshotStale = false;
   let syncTimer = null;
-  let active = 'all';
-  let selected = null;
-  let selectedQuote = '';
+
+  let selA = null;
+  let selB = null;
+  let filter = 'all';
+  let query = '';
+  let qComposing = false;
+  let noteComposing = false;
   let editingId = null;
-  let editingBaseRev = 0;
+  let pendingQuote = '';
+  let curCh = sections.length ? sections[0].id : '';
+  let lastDeleted = null;
 
   // Monotonic server-revision sync state & serialized POST queue
   const orderTracker = createSyncOrderTracker();
   let reqSeqCounter = 0;
   let postInFlight = false;
   let postQueued = false;
-  const dirtyCommentUpserts = new Map(); // id -> { op, baseRev, editGen }
-  const dirtyCommentDeletes = new Set(); // id
-  const dirtyDraftUpserts = new Map();   // entryId -> { text, status, quote, baseRev, editGen }
-  const dirtyDraftClears = new Map();    // entryId -> { baseRev, editGen }
+  const dirtyCommentUpserts = new Map();  // id -> { op, baseRev, editGen }
+  const dirtyCommentDeletes = new Set();  // id
+  const dirtyDraftUpserts = new Map();    // entryId -> { text, status, quote, baseRev, editGen }
+  const dirtyDraftClears = new Map();     // entryId -> { baseRev, editGen }
+  const dirtyDraftConverts = new Map();   // entryId -> { op, editGen }
+  const pendingImportedConverts = new Map(); // commentId -> entryId
   let editGenCounter = 0;
-  let lastRemoteSnapshot = null;         // Pure highest-revision authoritative snapshot from server (never locally overlaid)
-  let unresolvedConflicts = [];          // [{ key, kind, entryId, commentId?, server_rev, server_value, localDraft?, localComment? }]
+  let lastRemoteSnapshot = null;
+  let unresolvedConflicts = [];
 
-  const sections = Array.isArray(DATA.sections) ? DATA.sections : [];
-  const entries = Array.isArray(DATA.entries) ? DATA.entries : [];
-  const sectionById = Object.fromEntries(sections.map(s => [s.id, s]));
-  const subById = {};
-  let totalSubCount = 0;
-  for (const s of sections) {
-    for (const ss of (s.subSections || [])) {
-      subById[ss.id] = ss;
-      totalSubCount += 1;
-    }
-  }
-  const entById = Object.fromEntries(entries.map(e => [e.id, e]));
-  const totalSeconds = Number(DATA.exact_total_seconds) || 0;
+  const selRange = () => {
+    if (!selA || !IDX.has(selA)) return null;
+    const a = IDX.get(selA);
+    const b = IDX.has(selB) ? IDX.get(selB) : a;
+    return a <= b ? [selA, selB || selA] : [selB, selA];
+  };
+  const isSingle = () => !!(selA && (!selB || selA === selB));
+  const inSel = id => {
+    const r = selRange();
+    if (!r || !IDX.has(id)) return false;
+    return IDX.get(r[0]) <= IDX.get(id) && IDX.get(id) <= IDX.get(r[1]);
+  };
+  const commentCovers = (n, id) => {
+    if (!n || !id) return false;
+    if (Array.isArray(n.entryIds) && n.entryIds.length) return n.entryIds.includes(id);
+    const ia = IDX.get(n.entryId);
+    const ib = IDX.get(n.endEntryId || n.entryId);
+    const ii = IDX.get(id);
+    if (ia == null || ii == null) return n.entryId === id;
+    const lo = Math.min(ia, ib == null ? ia : ib);
+    const hi = Math.max(ia, ib == null ? ia : ib);
+    return lo <= ii && ii <= hi;
+  };
+  const notesOn = id => comments.filter(n => commentCovers(n, id));
+  const NOTE = id => comments.find(n => n.id === id) || null;
 
   function currentDraftServerRev(entryId) {
     const dRev = drafts[entryId] && Number.isInteger(drafts[entryId].rev) ? drafts[entryId].rev : 0;
     const cRev = Number.isInteger(draftClearedRev[entryId]) ? draftClearedRev[entryId] : 0;
     return Math.max(dRev, cRev);
   }
-
   function currentCommentServerRev(commentId) {
-    const c = comments.find(x => x.id === commentId);
+    const c = NOTE(commentId);
     return c && Number.isInteger(c.rev) ? c.rev : 0;
   }
-
   function hasPendingOps() {
     return (
       dirtyCommentUpserts.size > 0
       || dirtyCommentDeletes.size > 0
       || dirtyDraftUpserts.size > 0
       || dirtyDraftClears.size > 0
+      || dirtyDraftConverts.size > 0
     );
+  }
+
+  function updateHeaderSaveState() {
+    const hmeta = $('hmeta');
+    const saveText = $('saveText');
+    if (!hmeta || !saveText) return;
+    hmeta.classList.remove('online', 'saving', 'warn');
+    if (snapshotStale) {
+      hmeta.classList.add('warn');
+      saveText.textContent = '台本已更新，请刷新';
+      return;
+    }
+    if (unresolvedConflicts.length > 0) {
+      hmeta.classList.add('warn');
+      saveText.textContent = '存在并发冲突待处理';
+      return;
+    }
+    if (apiUrl) {
+      if (postInFlight) {
+        hmeta.classList.add('saving');
+        saveText.textContent = '保存中…';
+      } else if (postQueued || hasPendingOps()) {
+        hmeta.classList.add('saving');
+        saveText.textContent = serverOnline ? '待同步' : '待同步（离线暂存）';
+      } else if (!serverOnline) {
+        hmeta.classList.add('warn');
+        saveText.textContent = '待同步';
+      } else {
+        hmeta.classList.add('online');
+        saveText.textContent = '已保存';
+      }
+      return;
+    }
+    saveText.textContent = '离线暂存';
   }
 
   function initChrome() {
-    $('headerTitle').textContent = DATA.title || '成稿互动审阅';
-    $('headerEyebrow').textContent = DATA.eyebrow || (
-      IS_REF ? 'ROUGHCUT LOCKED REFERENCE · 定版精剪对照页' : 'ROUGHCUT EDITORIAL REVIEW · 成稿互动审阅页'
-    );
-    const voiceCnt = entries.filter(e => e.type === '同期声').length;
-    const target = Array.isArray(DATA.target_range_seconds) && DATA.target_range_seconds.length === 2
-      ? `${fmtMinSec(DATA.target_range_seconds[0])}—${fmtMinSec(DATA.target_range_seconds[1])}`
-      : '';
-    const versionDisplay = DATA.version_badge
-      ? `${DATA.version_badge}${DATA.version ? ' · ' + DATA.version : ''}`
-      : (DATA.version || '');
-    $('headerSubtitle').textContent = DATA.subtitle || [
-      versionDisplay,
-      `精确总长 ${fmtMinSec(totalSeconds)}` + (target ? `（目标 ${target}）` : ''),
-      `${voiceCnt} 段同期声`,
-    ].filter(Boolean).join(' · ');
+    if ($('headerMode')) $('headerMode').textContent = IS_REF ? '定版对照' : '台本';
+    if ($('headerTitle')) $('headerTitle').textContent = DATA.title || '台本审阅';
+    if ($('headerVersion')) $('headerVersion').textContent = DATA.version_badge || DATA.version || '';
 
-    $('navEyebrow').textContent = `CONTENT / ${sections.length} 大章` + (totalSubCount ? ` · ${totalSubCount} 小节` : '');
-    $('summaryVersion').textContent = DATA.version_badge || DATA.version || '当前版';
-
-    if (target) {
-      $('summaryTargetRow').style.display = '';
-      const stMap = { within_target: '达标', under_target: '偏短', over_target: '超限' };
-      const stTxt = DATA.duration_status ? `（${stMap[DATA.duration_status] || DATA.duration_status}）` : '';
-      $('summaryTarget').textContent = target + stTxt;
-      const pill = $('durationPill');
-      if (DATA.duration_status) {
-        pill.style.display = '';
-        pill.className = 'status-pill ' + (DATA.duration_status === 'within_target' ? 'ok' : 'warn');
-        pill.textContent = (DATA.duration_status === 'within_target' ? '符合目标区间：' : '时长提醒：') + target;
-      }
+    const tr = Array.isArray(DATA.target_range_seconds) && DATA.target_range_seconds.length === 2
+      ? DATA.target_range_seconds : null;
+    const st = { within_target: '达标', under_target: '偏短', over_target: '超长' }[DATA.duration_status] || '';
+    if ($('hmetaSummary')) {
+      $('hmetaSummary').textContent = `总长 ${mmss1(totalSeconds)}${tr ? ` · 目标 ${mmss(tr[0])}–${mmss(tr[1])}` : ''}${st ? ' · ' + st : ''}`;
     }
 
-    $('introEyebrow').textContent = IS_REF ? 'LOCKED SCRIPT · EDITING REFERENCE' : 'EDITORIAL DRAFT REVIEW';
-    $('introTitle').textContent = DATA.intro_title || `${DATA.title || '成稿'}｜${versionDisplay || '审阅版'}`;
-    const introBody = $('introBody');
-    const paras = Array.isArray(DATA.intro_summary) && DATA.intro_summary.length
+    if ($('filterNoteLabel')) $('filterNoteLabel').textContent = `有${NOUN}`;
+    if ($('copyMd')) $('copyMd').textContent = `复制全部${NOUN}`;
+    if ($('exportMd')) $('exportMd').textContent = `导出${NOUN} Markdown`;
+    if ($('exportJson')) $('exportJson').textContent = `导出${NOUN} JSON`;
+    if ($('importBtn')) $('importBtn').textContent = `导入${NOUN} JSON…`;
+    if ($('fbQuote')) $('fbQuote').textContent = `引用到${NOUN}`;
+
+    const introLines = Array.isArray(DATA.intro_summary) && DATA.intro_summary.length
       ? DATA.intro_summary
-      : [
-          IS_REF
-            ? '本页同期声与当前已定版粗剪时间线一一对应，仅供精剪与上字幕对照参考；底层原始转录与剪点原封未改。'
-            : '点击左侧任意段落即可在右侧记录修改批注，底部可随时展开前后原始转录上下文；展示层校字与发言人前缀不改动底层粗剪转录。'
-        ];
-    introBody.innerHTML = paras.map(p => `<p>${esc(p)}</p>`).join('');
-
-    if (allSpeakersOrdered.length) {
-      const legend = $('speakerLegend');
-      legend.style.display = 'flex';
-      legend.innerHTML = '<span>发言人色标：</span>' + allSpeakersOrdered
-        .map(s => `<span class="spk-tag ${spkClass(s)}">${esc(s)}：</span>`)
-        .join('');
+      : [IS_REF
+          ? '本页同期声与当前已定版粗剪时间线一一对应，仅供精剪与上字幕对照参考；底层原始转录与剪点原封未改。'
+          : '点击中间任意段落即可在右侧直接写批注，边写边保存；展示层发言人前缀与校字不改动 Roughcut 底层原始转录与剪点。'];
+    if ($('briefSummaryText')) {
+      $('briefSummaryText').textContent = `${DATA.version || '台本审阅版'} · ${entries.length} 段`;
     }
-
+    if ($('briefBody')) {
+      $('briefBody').innerHTML = introLines.map(p => `<p>${esc(p)}</p>`).join('');
+    }
     const footerLines = Array.isArray(DATA.footer_notes) && DATA.footer_notes.length
       ? DATA.footer_notes
-      : ['工作流说明：本页仅作为展示层审阅与批注载体，展示层发言人前缀与校字标注不改动 Roughcut 底层原始转录及精确剪点。'];
-    $('pageFooter').innerHTML = footerLines.map(l => esc(l)).join('<br>');
-
-    const noun = IS_REF ? '笔记' : '批注';
-    $('copyMd').textContent = `复制全部${noun}`;
-    $('exportMd').textContent = `导出${noun} Markdown`;
-    $('exportJson').textContent = `导出${noun} JSON`;
-    $('importBtn').textContent = `导入${noun} JSON`;
-    $('onlyNotesLabel').textContent = `只显示有${noun}段落`;
-    $('summaryNoteLabel').textContent = `已存${noun}：`;
-    $('panelEyebrow').textContent = IS_REF ? 'EDITING NOTES / 精剪备忘' : 'DIRECTOR NOTES / 审稿批注';
-    $('panelTitle').textContent = IS_REF ? '剪辑对照笔记' : '逐段审阅批注';
-    $('statusLabel').textContent = IS_REF ? '备忘类别' : '批注类型';
-    $('commentLabel').textContent = `${noun}内容（自动暂存 · ⌘/Ctrl+Enter 保存）`;
-    $('save').textContent = `保存本条${noun}`;
-    $('notesListTitle').textContent = `本段${noun}`;
-
-    $('status').innerHTML = STATUSES.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+      : ['展示层发言人前缀与校字标注仅供审稿参考，不改动 Roughcut 底层原转录与剪点。'];
+    if ($('pageFooter')) {
+      $('pageFooter').innerHTML = footerLines.map(l => esc(l)).join('<br>');
+    }
+    updateHeaderSaveState();
   }
 
-  function loadLocal() {
-    const store = getSafeLocalStorage();
-    if (!store) return;
-    try { const t = JSON.parse(store.getItem(KEY) || '[]'); if (Array.isArray(t)) comments = t; } catch (_) {}
-    try { const d = JSON.parse(store.getItem(DRAFT_KEY) || '{}'); if (d && typeof d === 'object' && !Array.isArray(d)) drafts = d; } catch (_) {}
-    try { const del = JSON.parse(store.getItem(DEL_KEY) || '[]'); if (Array.isArray(del)) deletedIds = del; } catch (_) {}
-    try { const sn = JSON.parse(store.getItem(SNAP_KEY) || 'null'); if (sn && typeof sn.text === 'string' && sn.text.trim()) lastSnapshot = sn; } catch (_) {}
+  /* ---------- Search & Filtering ---------- */
+  function normQuery(raw) {
+    return String(raw || '').trim().replace(/[。，！？、.!?,;；：:]+$/g, '').trim();
+  }
+  function matchQuery(e, rawQ) {
+    const q = normQuery(rawQ);
+    if (!q) return true;
+    const m = q.match(/^#?(\d+)(?:\s*[-–—~到]\s*(\d+))?$/);
+    if (m) {
+      const a = +m[1];
+      const b = +(m[2] || m[1]);
+      const no = NO(e.id);
+      return no >= Math.min(a, b) && no <= Math.max(a, b);
+    }
+    const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const speakers = (e.turns || []).map(t => t.speaker).join(' ');
+    const body = (e.turns || []).map(t => t.text).join(' ');
+    const hay = [speakers, body, e.text, e.rawText, e.id, e.draftBlockId, e.person, e.checkNote, e.source, e.original_file].join(' ').toLowerCase();
+    return tokens.every(tok => hay.includes(tok));
+  }
+  function visible(e) {
+    if (filter === 'note' && !notesOn(e.id).length) return false;
+    if (filter === 'check' && !(e.audioCheck || (Array.isArray(e.corrections) && e.corrections.length))) return false;
+    return matchQuery(e, query);
+  }
+  function highlightText(rawText) {
+    const escaped = esc(rawText);
+    const q = normQuery(query);
+    if (!q || /^#?\d+(?:\s*[-–—~到]\s*\d+)?$/.test(q)) return escaped;
+    const tokens = [...new Set(q.split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
+    if (!tokens.length) return escaped;
+    const re = new RegExp('(' + tokens.map(t => esc(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+    return escaped.replace(re, '<mark class="hl">$1</mark>');
+  }
+
+  /* ---------- Real Audio Player (/api/audio) ---------- */
+  let player = null;
+  let audioEl = null;
+  let liveSelRange = null;
+
+  function ensureAudioElement() {
+    if (audioEl) return audioEl;
+    if (typeof Audio === 'function') {
+      audioEl = new Audio();
+    } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      audioEl = document.createElement('audio');
+    }
+    if (audioEl && typeof audioEl.addEventListener === 'function') {
+      audioEl.addEventListener('timeupdate', () => {
+        if (!player || player.paused) return;
+        const absPos = player.start + (Number(audioEl.currentTime) || 0);
+        player.pos = Math.min(player.end, Math.max(player.start, absPos));
+        if (player.pos >= player.stopAt - 0.03) {
+          audioEl.pause();
+          player.paused = true;
+          player.pos = player.stopAt;
+        }
+        syncPlayerUI();
+      });
+      audioEl.addEventListener('ended', () => {
+        if (!player) return;
+        player.paused = true;
+        player.pos = player.stopAt;
+        syncPlayerUI();
+      });
+      audioEl.addEventListener('error', () => {
+        if (!player) return;
+        player.paused = true;
+        syncPlayerUI();
+        recheckHealthAfterAudioError();
+      });
+    }
+    return audioEl;
+  }
+
+  async function recheckHealthAfterAudioError() {
+    if (typeof fetch !== 'function') {
+      toast('原声暂不可用');
+      return;
+    }
     try {
-      const recovered = tabRecovery.loadAndAdopt(store, RECOVERY_BUCKET_PREFIX, TAB_INSTANCE_ID, Date.now());
-      unresolvedConflicts = recovered.conflicts;
-      const pend = recovered.pending;
-      let recoveredMutatedLocal = false;
-      const deletedSet = new Set(deletedIds);
-      for (const cid of pend.commentDeletes) {
-        dirtyCommentDeletes.add(cid);
-        if (!deletedSet.has(cid)) {
-          deletedSet.add(cid);
-          deletedIds.push(cid);
-          recoveredMutatedLocal = true;
+      const hRes = await fetch('/api/health', { cache: 'no-store' });
+      if (hRes.ok) {
+        const h = await hRes.json();
+        if (
+          (h.package_id && h.package_id !== DATA.package_id)
+          || (PAGE_SNAPSHOT_SHA && h.snapshot_sha12 && h.snapshot_sha12 !== PAGE_SNAPSHOT_SHA)
+        ) {
+          markSnapshotStale();
+          return;
         }
-      }
-      if (deletedSet.size > 0) {
-        const beforeLen = comments.length;
-        comments = comments.filter(c => c && !deletedSet.has(c.id));
-        if (comments.length !== beforeLen) recoveredMutatedLocal = true;
-      }
-      for (const item of pend.commentUpserts) {
-        if (!item || !item.id || !item.op || deletedSet.has(item.id)) continue;
-        dirtyCommentUpserts.set(item.id, {
-          op: item.op,
-          baseRev: Number.isInteger(item.baseRev) ? item.baseRev : 0,
-          editGen: ++editGenCounter,
-        });
-        const idx = comments.findIndex(c => c && c.id === item.id);
-        if (idx >= 0) {
-          const cur = comments[idx];
-          if (cur.text !== item.op.text || cur.status !== item.op.status || cur.quote !== item.op.quote) {
-            comments[idx] = { ...cur, ...item.op };
-            recoveredMutatedLocal = true;
-          }
-        } else {
-          comments.push({ ...item.op });
-          recoveredMutatedLocal = true;
-        }
-      }
-      for (const item of pend.draftUpserts) {
-        dirtyDraftUpserts.set(item.entryId, {
-          text: String(item.text || ''),
-          status: String(item.status || DEFAULT_STATUS),
-          quote: String(item.quote || ''),
-          baseRev: Number.isInteger(item.baseRev) ? item.baseRev : 0,
-          editGen: ++editGenCounter,
-        });
-        if (item.text) {
-          const cur = drafts[item.entryId];
-          const nextStatus = String(item.status || DEFAULT_STATUS);
-          const nextQuote = String(item.quote || '');
-          if (!cur || cur.text !== item.text || cur.status !== nextStatus || cur.quote !== nextQuote) {
-            drafts[item.entryId] = {
-              text: String(item.text),
-              status: nextStatus,
-              quote: nextQuote,
-              updatedTs: Date.now(),
-            };
-            recoveredMutatedLocal = true;
-          }
-        }
-      }
-      for (const item of pend.draftClears) {
-        dirtyDraftClears.set(item.entryId, {
-          baseRev: Number.isInteger(item.baseRev) ? item.baseRev : 0,
-          editGen: ++editGenCounter,
-        });
-        if (!dirtyDraftUpserts.has(item.entryId) && Object.prototype.hasOwnProperty.call(drafts, item.entryId)) {
-          delete drafts[item.entryId];
-          recoveredMutatedLocal = true;
-        }
-      }
-      if (recoveredMutatedLocal) {
-        try {
-          store.setItem(KEY, JSON.stringify(comments));
-          store.setItem(DRAFT_KEY, JSON.stringify(drafts));
-          store.setItem(DEL_KEY, JSON.stringify(deletedIds));
-        } catch (_) {}
       }
     } catch (_) {}
+    toast('原声暂不可用（素材离线或切片失败）');
   }
 
-  function setSyncPill(cls, text) {
-    const el = $('syncPill');
-    el.className = 'sync-pill' + (cls ? ' ' + cls : '');
-    el.textContent = text;
+  function markSnapshotStale() {
+    snapshotStale = true;
+    audioEnabled = false;
+    stopPlayer();
+    updateHeaderSaveState();
+    renderScript(false);
+    toast('台本已更新到新版本，请刷新页面');
   }
 
-  function setSaveMsg(msg) { $('saveMsg').textContent = msg; }
+  function clipBounds(e) {
+    if (!e || e.nonContiguousAudio) return null;
+    if (e.type !== '同期声' && e.type !== '解说') return null;
+    let coreStart = null;
+    let coreEnd = null;
+    if (typeof e.startSeconds === 'number' && typeof e.endSeconds === 'number' && e.endSeconds > e.startSeconds) {
+      coreStart = e.startSeconds;
+      coreEnd = e.endSeconds;
+    } else {
+      const r = stampRange(e.stamp);
+      if (r) {
+        coreStart = r[0];
+        coreEnd = r[1];
+      }
+    }
+    if (coreStart == null || coreEnd == null) return null;
+    const start = Math.max(0, coreStart - 2);
+    const end = Math.min(coreEnd + 2, start + 180);
+    return { start, end, coreStart, coreEnd: Math.min(coreEnd, end) };
+  }
 
+  function canPlayEntry(e) {
+    return Boolean(audioEnabled && !snapshotStale && PAGE_SNAPSHOT_SHA && clipBounds(e));
+  }
+
+  function audioUrlFor(entryId) {
+    return `/api/audio?package_id=${encodeURIComponent(DATA.package_id)}&v=${encodeURIComponent(PAGE_SNAPSHOT_SHA)}&entry=${encodeURIComponent(entryId)}`;
+  }
+
+  function playerEl(id) { return $('pl-' + id); }
+
+  function syncPlayerUI() {
+    if (!player) return;
+    const el = playerEl(player.id);
+    if (!el || typeof el.querySelector !== 'function') return;
+    const dur = Math.max(0.1, player.end - player.start);
+    const ratio = Math.max(0, Math.min(1, (player.pos - player.start) / dur));
+    el.classList.toggle('playing', !player.paused);
+    el.classList.toggle('has-sub', Boolean(player.customSub));
+    const curEl = el.querySelector('.pl-cur');
+    const endEl = el.querySelector('.pl-end');
+    const fillEl = el.querySelector('.pl-fill');
+    if (curEl) curEl.textContent = mmss1(player.pos);
+    if (endEl) endEl.textContent = mmss1(player.end);
+    if (fillEl) fillEl.style.width = (ratio * 100).toFixed(2) + '%';
+    const sub = el.querySelector('.pl-sub');
+    if (sub) {
+      if (player.subStart != null && player.subEnd != null) {
+        const l = Math.max(0, Math.min(1, (player.subStart - player.start) / dur));
+        const r = Math.max(l, Math.min(1, (player.subEnd - player.start) / dur));
+        sub.style.left = (l * 100).toFixed(2) + '%';
+        sub.style.width = ((r - l) * 100).toFixed(2) + '%';
+        sub.style.display = '';
+      } else {
+        sub.style.display = 'none';
+      }
+    }
+    const tag = el.querySelector('.pl-tag');
+    if (tag) {
+      const nextTag = player.customSub
+        ? `${esc(player.tag)} ${mmss1(player.subStart)}–${mmss1(player.subEnd)}<button type="button" data-clearsub="${esc(player.id)}" title="恢复整段播放">×</button>`
+        : '含前后 2s';
+      if (tag.dataset.last !== nextTag) {
+        tag.innerHTML = nextTag;
+        tag.dataset.last = nextTag;
+      }
+    }
+  }
+
+  function stopPlayer() {
+    if (audioEl && typeof audioEl.pause === 'function') {
+      try { audioEl.pause(); } catch (_) {}
+    }
+    if (!player) return;
+    const el = playerEl(player.id);
+    if (el && el.classList) el.classList.remove('playing');
+    player = null;
+  }
+
+  function ensurePlayer(id) {
+    if (player && player.id === id) return player;
+    stopPlayer();
+    const e = E(id);
+    if (!canPlayEntry(e)) return null;
+    const b = clipBounds(e);
+    if (!b) return null;
+    player = {
+      id,
+      start: b.start,
+      end: b.end,
+      pos: b.start,
+      paused: true,
+      playStart: b.start,
+      stopAt: b.end,
+      subStart: b.coreStart,
+      subEnd: b.coreEnd,
+      customSub: false,
+      tag: '',
+    };
+    return player;
+  }
+
+  function resetSubRange(id) {
+    const p = ensurePlayer(id);
+    const b = clipBounds(E(id));
+    if (!p || !b) return;
+    p.playStart = b.start;
+    p.stopAt = b.end;
+    p.subStart = b.coreStart;
+    p.subEnd = b.coreEnd;
+    p.customSub = false;
+    p.tag = '';
+    if (p.pos < p.start || p.pos > p.end) p.pos = p.start;
+    syncPlayerUI();
+  }
+
+  function startAudioPlayback() {
+    if (!player) return;
+    const a = ensureAudioElement();
+    if (!a) return;
+    const url = audioUrlFor(player.id);
+    const offsetSec = Math.max(0, player.pos - player.start);
+    const needLoad = a.dataset && a.dataset.url !== url;
+    if (needLoad) {
+      a.dataset.url = url;
+      a.src = url;
+    }
+    const seekAndPlay = () => {
+      try { a.currentTime = offsetSec; } catch (_) {}
+      player.paused = false;
+      syncPlayerUI();
+      const pr = a.play && a.play();
+      if (pr && typeof pr.catch === 'function') {
+        pr.catch(() => {
+          if (player) { player.paused = true; syncPlayerUI(); }
+        });
+      }
+    };
+    if (needLoad && a.readyState < 1 && typeof a.addEventListener === 'function') {
+      const onMeta = () => {
+        a.removeEventListener('loadedmetadata', onMeta);
+        seekAndPlay();
+      };
+      a.addEventListener('loadedmetadata', onMeta);
+      try { a.load(); } catch (_) {}
+    } else {
+      seekAndPlay();
+    }
+  }
+
+  function playSegment(id, segStart, segEnd, tag) {
+    const p = ensurePlayer(id);
+    if (!p) return;
+    p.playStart = Math.max(p.start, segStart);
+    p.stopAt = Math.min(p.end, Math.max(p.playStart + 0.2, segEnd));
+    p.pos = p.playStart;
+    p.subStart = p.playStart;
+    p.subEnd = p.stopAt;
+    p.customSub = true;
+    p.tag = tag || '选区';
+    startAudioPlayback();
+  }
+
+  function togglePlay(id) {
+    if (liveSelRange && liveSelRange.entryId === id && liveSelRange.audioRange) {
+      const rng = liveSelRange.audioRange;
+      liveSelRange = null;
+      playSegment(id, rng[0], rng[1], '选区');
+      return;
+    }
+    const p = ensurePlayer(id);
+    if (!p) return;
+    if (!p.paused) {
+      if (audioEl && typeof audioEl.pause === 'function') audioEl.pause();
+      p.paused = true;
+      syncPlayerUI();
+    } else {
+      if (p.pos >= p.stopAt - 0.05 || p.pos < p.playStart - 0.05) p.pos = p.playStart;
+      startAudioPlayback();
+    }
+  }
+
+  function seekByRatio(id, ratio, autoPlay) {
+    const p = ensurePlayer(id);
+    if (!p) return;
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const target = p.start + (p.end - p.start) * clamped;
+    if (p.customSub && (target < p.subStart || target > p.subEnd)) {
+      const b = clipBounds(E(id));
+      p.playStart = p.start;
+      p.stopAt = p.end;
+      p.customSub = false;
+      p.tag = '';
+      if (b) { p.subStart = b.coreStart; p.subEnd = b.coreEnd; }
+    }
+    p.pos = target;
+    if (audioEl && audioEl.dataset && audioEl.dataset.url === audioUrlFor(id)) {
+      try { audioEl.currentTime = Math.max(0, target - p.start); } catch (_) {}
+    }
+    syncPlayerUI();
+    if (autoPlay && p.paused) startAudioPlayback();
+  }
+
+  function seekByDelta(deltaSec) {
+    if (!isSingle()) return;
+    const e = E(selA);
+    if (!canPlayEntry(e)) return;
+    const p = ensurePlayer(e.id);
+    if (!p) return;
+    p.pos = Math.max(p.start, Math.min(p.end, p.pos + deltaSec));
+    if (p.customSub && (p.pos < p.subStart || p.pos > p.subEnd)) p.stopAt = p.end;
+    if (audioEl && audioEl.dataset && audioEl.dataset.url === audioUrlFor(e.id)) {
+      try { audioEl.currentTime = Math.max(0, p.pos - p.start); } catch (_) {}
+    }
+    syncPlayerUI();
+  }
+
+  /* ---------- Entry Body Rendering (with data-seg-idx for real audioSegments) ---------- */
+  function renderEntryBody(e) {
+    const segs = Array.isArray(e.audioSegments) && e.audioSegments.length ? e.audioSegments : null;
+    if ((e.type === '同期声' || e.type === '解说') && Array.isArray(e.turns) && e.turns.length) {
+      if (segs && segs.length === e.turns.length) {
+        return `<div class="turns">${e.turns.map((t, i) => (
+          `<span class="spk ${spkCls(t.speaker)}">${highlightText(t.speaker)}</span><span class="turn-txt" data-seg-idx="${i}">${highlightText(t.text)}</span>`
+        )).join('')}</div>`;
+      }
+      if (segs && e.turns.length === 1 && segs.every(s => typeof s.text === 'string' && s.text.length > 0)) {
+        const inner = segs.map((s, i) => `<span class="seg-span" data-seg-idx="${i}">${highlightText(s.text)}</span>`).join('');
+        return `<div class="turns"><span class="spk ${spkCls(e.turns[0].speaker)}">${highlightText(e.turns[0].speaker)}</span><span class="turn-txt">${inner}</span></div>`;
+      }
+      return `<div class="turns">${e.turns.map(t => (
+        `<span class="spk ${spkCls(t.speaker)}">${highlightText(t.speaker)}</span><span class="turn-txt">${highlightText(t.text)}</span>`
+      )).join('')}</div>`;
+    }
+    if (segs && segs.every(s => typeof s.text === 'string' && s.text.length > 0)) {
+      return `<div class="p-text">${segs.map((s, i) => `<span class="seg-span" data-seg-idx="${i}">${highlightText(s.text)}</span>`).join('')}</div>`;
+    }
+    if (segs && segs.length === 1) {
+      return `<div class="p-text" data-seg-idx="0">${highlightText(e.text)}</div>`;
+    }
+    return `<div class="p-text">${highlightText(e.text)}</div>`;
+  }
+
+  function cardHTML(e) {
+    const s = srcInfo(e);
+    const n = notesOn(e.id).length;
+    const fix = Array.isArray(e.corrections) ? e.corrections.length : 0;
+    const flags = [
+      e.changeTag ? `<span class="p-flag chg" title="${esc(e.changeTag)}">${esc(e.changeTag)}</span>` : '',
+      fix ? `<span class="p-flag" title="${esc(e.corrections.join('\n'))}">已校字 ${fix}</span>` : '',
+      e.audioCheck ? '<span class="p-flag warn">待核</span>' : '',
+    ].join('');
+
+    let detailParts = '';
+    const playable = canPlayEntry(e);
+    if (playable) {
+      const b = clipBounds(e);
+      const dur = Math.max(0.1, b.end - b.start);
+      const subL = ((b.coreStart - b.start) / dur * 100).toFixed(2);
+      const subW = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2);
+      detailParts += `<div class="player" id="pl-${esc(e.id)}" data-pid="${esc(e.id)}">
+        <button type="button" class="pl-btn" data-toggle="${esc(e.id)}" title="播放 / 暂停（空格）">${ICON_BOTH}</button>
+        <span class="pl-cur">${mmss1(b.start)}</span>
+        <span class="pl-track" data-track="${esc(e.id)}" title="点击或拖动跳转，← → 进退 2 秒"><span class="pl-bar"><span class="pl-sub" style="left:${subL}%;width:${subW}%"></span><span class="pl-fill"></span></span></span>
+        <span class="pl-end">${mmss1(b.end)}</span>
+        <span class="pl-tag">含前后 2s</span>
+      </div>`;
+    }
+    const origBtn = e.fullSourceText
+      ? `<button type="button" class="d-orig-btn" data-orig="${esc(e.id)}">展开原始转录上下文</button>`
+      : '';
+    if (s || origBtn) {
+      const fileTxt = s ? (s.origFile
+        ? `<b>原文件</b><code>${esc(s.origFile)}</code><button type="button" class="d-copy" data-copy="${esc(s.origFile)}">复制</button>`
+        : `<b>原文件</b><span>${esc(e.source || '')}</span>`) : '';
+      detailParts += `<div class="d-meta-line"><span class="d-file">${fileTxt}</span>${origBtn}</div>`;
+    }
+    const noteRows = [];
+    if (fix) noteRows.push(`<div class="d-row"><b>校字</b><span>${esc(e.corrections.join('；'))}</span></div>`);
+    if (e.changeTag || e.changeNote) noteRows.push(`<div class="d-row"><b>本版改动</b><span>${esc(e.changeNote || e.changeTag)}</span></div>`);
+    if (e.evidence) noteRows.push(`<div class="d-row"><b>依据</b><span>${esc(e.evidence)}</span></div>`);
+    if (noteRows.length) detailParts += `<div class="d-notes">${noteRows.join('')}</div>`;
+    if (e.fullSourceText) {
+      detailParts += `<div class="orig" id="o-${esc(e.id)}">${String(e.fullSourceText).split('\n').map((l, i) => (
+        `<span class="ln ${l.startsWith('▶') ? 'hit' : ''} ${playable ? 'playable' : ''}" data-line="${esc(e.id)}|${i}">${esc(l)}</span>`
+      )).join('')}</div>`;
+    }
+
+    const cls = [
+      'para',
+      'entry-card',
+      'k-' + (KCLS[e.type] || 'scene'),
+      inSel(e.id) ? 'sel' : '',
+      isSingle() && selA === e.id ? 'single' : '',
+      n ? 'has-note' : '',
+    ].filter(Boolean).join(' ');
+
+    return `<article class="${cls}" data-id="${esc(e.id)}"><span class="p-no" title="${esc(e.id)}">${NO(e.id)}</span>
+      <div class="p-head"><span class="p-kind">${esc(KIND[e.type] || e.type)}</span>${e.source ? `<span class="p-src">${esc(e.source)}</span>` : ''}${e.stamp ? `<span class="p-tc">${esc(shortTc(e.stamp))}</span>` : ''}<span class="p-flags">${flags}</span><span class="p-right">${n ? `<span class="p-notes" title="${n} 条${NOUN}">${ICON_NOTE}${n}</span>` : ''}${typeof e.exactSeconds === 'number' && e.exactSeconds > 0 ? `<span class="p-dur">${e.exactSeconds.toFixed(1)}s</span>` : ''}</span></div>
+      ${renderEntryBody(e)}${e.checkNote ? `<div class="check">${highlightText(e.checkNote)}</div>` : ''}
+      ${detailParts ? `<div class="p-detail">${detailParts}</div>` : ''}
+    </article>`;
+  }
+
+  function renderNav() {
+    if ($('chapters')) {
+      $('chapters').innerHTML = sections.map(s => {
+        const n = comments.filter(x => {
+          const ent = E(x.entryId);
+          return ent && ent.chapter === s.id;
+        }).length;
+        const on = curCh === s.id;
+        const subs = on && Array.isArray(s.subSections) && s.subSections.length
+          ? `<div class="subs">${s.subSections.map(ss => `<button type="button" class="sub-link" data-sub="${esc(ss.id)}" title="${esc(ss.title)}">${esc(ss.title)}</button>`).join('')}</div>`
+          : '';
+        return `<button type="button" class="ch ${on ? 'on' : ''}" data-ch="${esc(s.id)}"><div class="ch-row"><span class="ch-no">${esc(s.id)}</span><span class="ch-name">${esc(chName(s.title))}</span><span class="ch-time">${mmss(s.exactSeconds)}</span></div>${n ? `<div class="ch-notes"><i></i>${n} 条${NOUN}</div>` : ''}</button>${subs}`;
+      }).join('');
+    }
+    if ($('cntNote')) $('cntNote').textContent = String(entries.filter(e => notesOn(e.id).length).length);
+    if ($('cntCheck')) $('cntCheck').textContent = String(entries.filter(e => e.audioCheck || (Array.isArray(e.corrections) && e.corrections.length)).length);
+    const nSub = sections.reduce((a, s) => a + (Array.isArray(s.subSections) ? s.subSections.length : 0), 0);
+    if ($('navFoot')) {
+      $('navFoot').textContent = `${sections.length} 章${nSub ? ` · ${nSub} 小节` : ''} · ${entries.length} 段（同期声 ${entries.filter(e => e.type === '同期声').length}）`;
+    }
+  }
+
+  function renderScript(scrollTop) {
+    let html = '';
+    let lastCh = '';
+    let lastSub = '';
+    let shown = 0;
+    for (const e of entries) {
+      if (!visible(e)) continue;
+      shown += 1;
+      if (e.chapter !== lastCh) {
+        const s = sectionById[e.chapter];
+        if (s) {
+          html += `<div class="chapter ${lastCh ? '' : 'first'}" id="ch-${esc(s.id)}" data-chap="${esc(s.id)}"><h2>第${esc(chNum(s.id))}章 ${esc(chName(s.title))} <small>${mmss(s.exactSeconds)}</small></h2>${s.desc ? `<p class="ch-desc" title="点击展开 / 收起">${esc(s.desc)}</p>` : ''}</div>`;
+        }
+        lastCh = e.chapter;
+        lastSub = '';
+      }
+      if (e.subId && e.subId !== lastSub) {
+        const s = sectionById[e.chapter];
+        const ss = s && Array.isArray(s.subSections) ? s.subSections.find(x => x.id === e.subId) : null;
+        html += `<div class="sub" id="sub-${esc(e.subId)}"><span class="t">${esc(e.subTitle || e.subId)}</span><span class="line"></span>${ss ? `<span class="m">${ss.count} 段 · ${mmss(ss.exactSeconds)}</span>` : ''}</div>`;
+        lastSub = e.subId;
+      }
+      html += cardHTML(e);
+    }
+
+    const qNorm = normQuery(query);
+    if ($('qClear') && $('qClear').classList) $('qClear').classList.toggle('show', Boolean(query));
+    if ($('qStat') && $('qStat').classList) {
+      if (qNorm) {
+        $('qStat').classList.add('show');
+        if ($('qStatText')) $('qStatText').textContent = `匹配 ${shown} 段`;
+      } else {
+        $('qStat').classList.remove('show');
+      }
+    }
+
+    if (!html) {
+      const allCount = qNorm ? entries.filter(e => matchQuery(e, qNorm)).length : entries.length;
+      if (filter !== 'all' && allCount > 0) {
+        const fn = filter === 'note' ? `有${NOUN}` : '待核';
+        html = `<div class="no-result">「${fn}」下没有匹配段落（全部段落中有 ${allCount} 段匹配）<button type="button" id="switchAllBtn">切换到全部查看</button></div>`;
+      } else {
+        html = `<div class="no-result">没有找到匹配「${esc(qNorm)}」的段落</div>`;
+      }
+    }
+    if ($('script')) $('script').innerHTML = html;
+    if (scrollTop && $('main')) $('main').scrollTop = 0;
+    if (player) syncPlayerUI();
+  }
+
+  function refreshCards(ids) {
+    if (typeof document.querySelector !== 'function') {
+      renderScript(false);
+      return;
+    }
+    for (const id of ids) {
+      const el = document.querySelector(`.entry-card[data-id="${id}"]`);
+      if (!el) continue;
+      const origEl = $('o-' + id);
+      const wasOpen = origEl && origEl.classList && origEl.classList.contains('show');
+      const e = E(id);
+      if (!e) continue;
+      el.outerHTML = cardHTML(e);
+      if (wasOpen) {
+        const nextOrig = $('o-' + id);
+        if (nextOrig && nextOrig.classList) nextOrig.classList.add('show');
+        const btn = document.querySelector(`[data-orig="${id}"]`);
+        if (btn) btn.textContent = '收起原始转录上下文';
+      }
+      if (player && player.id === id) syncPlayerUI();
+    }
+  }
+
+  /* ---------- Legacy Drafts (3-Path Safe Explicit Transition) ---------- */
+  function getAllLegacyDrafts() {
+    const list = [];
+    for (const [ek, dv] of Object.entries(drafts || {})) {
+      if (dv && String(dv.text || '').trim()) {
+        list.push({ entryId: ek, source: apiUrl ? 'server' : 'offline', draft: dv });
+      }
+    }
+    for (const [ek, dv] of Object.entries(importedLegacyDrafts || {})) {
+      if (dv && String(dv.text || '').trim()) {
+        list.push({ entryId: ek, source: 'imported', draft: dv });
+      }
+    }
+    // Sort current selection first
+    list.sort((a, b) => {
+      const aCur = a.entryId === selA ? 0 : 1;
+      const bCur = b.entryId === selA ? 0 : 1;
+      return aCur - bCur || (IDX.get(a.entryId) ?? 99999) - (IDX.get(b.entryId) ?? 99999);
+    });
+    return list;
+  }
+
+  function renderLegacyDraftBanner() {
+    const banner = $('legacyDraftBanner');
+    if (!banner) return;
+    const list = getAllLegacyDrafts();
+    if (!list.length) {
+      banner.classList.remove('show');
+      if ($('legacyDraftList')) $('legacyDraftList').innerHTML = '';
+      return;
+    }
+    if ($('legacyDraftTitle')) {
+      $('legacyDraftTitle').textContent = `检测到旧版未提交草稿（${list.length} 段）`;
+    }
+    if ($('legacyDraftList')) {
+      $('legacyDraftList').innerHTML = list.map(item => {
+        const label = IDX.has(item.entryId) ? rangeLabelFor(item.entryId, item.entryId) : item.entryId;
+        const srcTag = item.source === 'imported' ? '导入旧草稿' : (item.source === 'server' ? '历史存档草稿' : '本地旧草稿');
+        return `<div class="legacy-item">
+          <div class="legacy-item-head"><span>${esc(label)} · ${esc(srcTag)}</span></div>
+          <div class="legacy-item-text">${esc(item.draft.text)}</div>
+          <div class="legacy-item-actions">
+            <button type="button" class="btn small primary" data-convert-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}">转为正式${NOUN}</button>
+            <button type="button" class="btn small" data-discard-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}">丢弃草稿</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+    banner.classList.add('show');
+  }
+
+  function convertLegacyDraft(entryId, source) {
+    const targetEntryId = IDX.has(entryId) ? entryId : (selA || (entries[0] ? entries[0].id : entryId));
+    const ts = Date.now();
+    const created = nowHm();
+
+    if (source === 'imported') {
+      const dv = importedLegacyDrafts[entryId];
+      if (!dv || !String(dv.text || '').trim()) return;
+      const cid = newCommentId();
+      const commentObj = normalizeComment({
+        id: cid,
+        entryId: targetEntryId,
+        endEntryId: targetEntryId,
+        entryIds: [targetEntryId],
+        rangeLabel: rangeLabelFor(targetEntryId, targetEntryId),
+        quote: dv.quote || '',
+        status: dv.status || '',
+        text: String(dv.text),
+        created,
+        createdTs: ts,
+        updatedTs: ts,
+      });
+      comments.push(commentObj);
+      if (apiUrl) {
+        dirtyCommentUpserts.set(cid, { op: { ...commentObj }, baseRev: 0, editGen: ++editGenCounter });
+        pendingImportedConverts.set(cid, entryId);
+        persist(true);
+      } else {
+        delete importedLegacyDrafts[entryId];
+        persist(false);
+      }
+      renderNav();
+      refreshCards([targetEntryId]);
+      renderLegacyDraftBanner();
+      renderAside(false);
+      toast(`已将导入旧草稿转为正式${NOUN}`);
+      return;
+    }
+
+    const dv = drafts[entryId];
+    if (!dv || !String(dv.text || '').trim()) return;
+    const cid = newCommentId();
+    const rLabel = rangeLabelFor(targetEntryId, targetEntryId);
+
+    if (source === 'server' && apiUrl) {
+      const baseRev = currentDraftServerRev(entryId);
+      dirtyDraftConverts.set(entryId, {
+        op: {
+          entryId,
+          baseRev,
+          commentId: cid,
+          text: String(dv.text),
+          quote: String(dv.quote || ''),
+          status: String(dv.status || ''),
+          created,
+          createdTs: ts,
+          endEntryId: targetEntryId,
+          entryIds: [targetEntryId],
+          rangeLabel: rLabel,
+        },
+        editGen: ++editGenCounter,
+      });
+      persist(true);
+      toast(`正在原子转为正式${NOUN}…`);
+      return;
+    }
+
+    // Offline localStorage legacy draft conversion
+    const commentObj = normalizeComment({
+      id: cid,
+      entryId: targetEntryId,
+      endEntryId: targetEntryId,
+      entryIds: [targetEntryId],
+      rangeLabel: rLabel,
+      quote: dv.quote || '',
+      status: dv.status || '',
+      text: String(dv.text),
+      created,
+      createdTs: ts,
+      updatedTs: ts,
+    });
+    comments.push(commentObj);
+    delete drafts[entryId];
+    persist(false);
+    renderNav();
+    refreshCards([targetEntryId]);
+    renderLegacyDraftBanner();
+    renderAside(false);
+    toast(`已转为正式${NOUN}`);
+  }
+
+  function discardLegacyDraft(entryId, source) {
+    if (source === 'imported') {
+      delete importedLegacyDrafts[entryId];
+      renderLegacyDraftBanner();
+      toast('已丢弃该条导入旧草稿');
+      return;
+    }
+    const baseRev = currentDraftServerRev(entryId);
+    delete drafts[entryId];
+    dirtyDraftUpserts.delete(entryId);
+    dirtyDraftConverts.delete(entryId);
+    if (apiUrl) {
+      dirtyDraftClears.set(entryId, { baseRev, editGen: ++editGenCounter });
+      persist(true);
+    } else {
+      persistLocalOnly();
+    }
+    renderLegacyDraftBanner();
+    toast('已丢弃旧版草稿');
+  }
+
+  /* ---------- Right Pane (Zero-Draft Inline Editing) ---------- */
+  function noteHTML(n, showRange) {
+    const isMulti = (n.endEntryId && n.endEntryId !== n.entryId) || (Array.isArray(n.entryIds) && n.entryIds.length > 1);
+    const chip = showRange && isMulti
+      ? `<span class="n-range">${esc(n.rangeLabel || rangeLabelFor(n.entryId, n.endEntryId))}</span>`
+      : '';
+    const q = n.quote ? `<div class="n-quote"><span>${esc(n.quote)}</span></div>` : '';
+    if (editingId === n.id) {
+      return `<div class="note editing" data-note="${esc(n.id)}">${chip}${q}<textarea class="n-edit" data-edit="${esc(n.id)}" rows="1">${esc(n.text)}</textarea><div class="n-foot"><span>${esc(n.created)} · 边写边保存</span><button type="button" class="n-del" data-del="${esc(n.id)}">删除</button></div></div>`;
+    }
+    return `<div class="note" data-note="${esc(n.id)}">${chip}${q}<div class="n-text" data-open="${esc(n.id)}">${esc(n.text)}</div><div class="n-foot"><span>${esc(n.created)}</span><button type="button" class="n-del" data-del="${esc(n.id)}">删除</button></div></div>`;
+  }
+
+  function newNoteHTML() {
+    const r = selRange();
+    const cnt = r ? idsBetween(r[0], r[1]).length : 1;
+    const ph = r && r[0] !== r[1]
+      ? `给这 ${cnt} 段写一条${NOUN}…（边写边保存）`
+      : `写一条新${NOUN}…（可语音输入，边写边保存）`;
+    return `<div class="note new" id="newNote">${pendingQuote ? `<div class="n-quote"><span>${esc(pendingQuote)}</span><button type="button" id="qx" title="移除引用">×</button></div>` : ''}<textarea class="n-edit" id="newText" rows="2" placeholder="${ph}"></textarea></div>`;
+  }
+
+  function autosize(t) {
+    if (!t || !t.style) return;
+    t.style.height = 'auto';
+    if (t.scrollHeight) t.style.height = t.scrollHeight + 'px';
+  }
+
+  function renderAside(focusNew) {
+    const box = $('asideBody');
+    if (!box) return;
+    const r = selRange();
+    if (!r) {
+      box.innerHTML = `<div class="empty-state"><b>点击中间任意段落开始${NOUN}</b>每段可写多条${NOUN}，边写边保存。<br>按住 <kbd>Shift</kbd> 点另一段可框选多段一起${NOUN}。<br>划选台词可「听选区」或「引用到${NOUN}」。<br>快捷键：<kbd>↑</kbd> <kbd>↓</kbd> 换段 · <kbd>空格</kbd> 播停 · <kbd>←</kbd> <kbd>→</kbd> 进退 2s</div>`;
+      return;
+    }
+    const single = r[0] === r[1];
+    const e0 = E(r[0]);
+    const e1 = E(r[1]);
+    const s0 = e0 ? sectionById[e0.chapter] : null;
+    let title = '';
+    let sub = '';
+    let list = [];
+    if (single && e0) {
+      const who = Array.isArray(e0.turns) && e0.turns.length
+        ? [...new Set(e0.turns.map(t => t.speaker))].join('、')
+        : (e0.person || '');
+      title = `第 ${NO(e0.id)} 段 · ${KIND[e0.type] || e0.type}${who ? ' · ' + esc(who) : ''}`;
+      sub = `${s0 ? `第${chNum(s0.id)}章` : ''}${e0.subTitle ? ' · ' + esc(e0.subTitle) : ''}${e0.stamp ? ' · ' + esc(shortTc(e0.stamp)) : ''}`;
+      list = notesOn(e0.id);
+    } else if (e0 && e1) {
+      const ids = idsBetween(r[0], r[1]);
+      const dur = ids.reduce((t, id) => t + (Number(E(id)?.exactSeconds) || 0), 0);
+      title = `${rangeLabelFor(r[0], r[1])} · 共 ${ids.length} 段 · ${mmss1(dur)}`;
+      sub = `${s0 ? `第${chNum(s0.id)}章` : ''}${e0.subTitle ? ' · ' + esc(e0.subTitle) : ''}${e1.subId && e1.subId !== e0.subId ? ' → ' + esc(e1.subTitle || e1.subId) : ''}`;
+      list = comments.filter(n => n.entryId === r[0] && (n.endEntryId || n.entryId) === r[1]);
+    }
+
+    const shown = new Set(list.map(n => n.id));
+    const others = comments
+      .filter(n => {
+        const ent = E(n.entryId);
+        return ent && e0 && ent.chapter === e0.chapter && !shown.has(n.id);
+      })
+      .sort((x, y) => (IDX.get(x.entryId) ?? 0) - (IDX.get(y.entryId) ?? 0));
+
+    box.innerHTML = `
+      <div><div class="ctx-title">${title}</div><div class="ctx-sub">${sub}</div></div>
+      <div>
+        <div class="sec-h">${single ? `本段${NOUN}` : `这个范围的${NOUN}`} <span id="noteCnt">${list.length ? `${list.length} 条 · 点文字可直接修改` : (single ? '' : '会同时标在这几段上')}</span></div>
+        <div id="noteList">${list.map(n => noteHTML(n, single)).join('')}</div>
+        ${newNoteHTML()}
+      </div>
+      <div>
+        <div class="sec-h">${s0 ? `第${chNum(s0.id)}章的其他${NOUN}` : `本章其他${NOUN}`} <span>${others.length} 条</span></div>
+        ${others.length ? others.map(n => {
+          const ent = E(n.entryId);
+          const subHead = ent && ent.subTitle ? ent.subTitle.split(' ')[0] : '';
+          return `<button type="button" class="other" data-go="${esc(n.id)}"><div class="o-where">${esc(n.rangeLabel || rangeLabelFor(n.entryId, n.endEntryId))}${subHead ? ' · ' + esc(subHead) : ''}</div><div class="o-text">${esc(n.text)}</div></button>`;
+        }).join('') : `<div class="o-empty">本章其他段落还没有${NOUN}</div>`}
+      </div>`;
+
+    const ed = typeof box.querySelector === 'function' ? box.querySelector('.n-edit[data-edit]') : null;
+    if (ed) {
+      autosize(ed);
+      if (typeof ed.focus === 'function') ed.focus();
+      if (typeof ed.setSelectionRange === 'function') ed.setSelectionRange(ed.value.length, ed.value.length);
+    } else if (focusNew && $('newText') && typeof $('newText').focus === 'function') {
+      $('newText').focus();
+    }
+  }
+
+  function setSel(a, b, scrollTo) {
+    const before = selRange() ? idsBetween(...selRange()) : [];
+    selA = a;
+    selB = b || a;
+    editingId = null;
+    pendingQuote = '';
+    liveSelRange = null;
+    const after = selRange() ? idsBetween(...selRange()) : [];
+    if (!a || a !== selB || (player && player.id !== a)) stopPlayer();
+    refreshCards([...new Set([...before, ...after])]);
+    if (scrollTo && typeof document.querySelector === 'function') {
+      const el = document.querySelector(`.entry-card[data-id="${scrollTo}"]`);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    }
+    renderConflictBanner();
+    renderLegacyDraftBanner();
+    renderAside(false);
+  }
+
+  /* ---------- Conflict Banner & Local Storage / Tab Recovery ---------- */
   function getActiveConflict() {
     if (!unresolvedConflicts.length) return null;
-    const curKey = selected || '__unselected__';
+    const curKey = selA || '__unselected__';
     return unresolvedConflicts.find(c => c.entryId === curKey) || unresolvedConflicts[0];
   }
-
   function removeConflictByKey(key) {
     const idx = unresolvedConflicts.findIndex(c => c.key === key);
     if (idx >= 0) unresolvedConflicts.splice(idx, 1);
   }
-
   function removeConflictsMatching(predicate) {
     for (let i = unresolvedConflicts.length - 1; i >= 0; i -= 1) {
       if (predicate(unresolvedConflicts[i])) unresolvedConflicts.splice(i, 1);
@@ -894,31 +1756,34 @@
 
   function renderConflictBanner() {
     const banner = $('conflictBanner');
-    if (!banner) return;
+    if (!banner || !banner.classList) return;
     const cf = getActiveConflict();
     if (!cf) {
       banner.classList.remove('show');
       return;
     }
     const moreTxt = unresolvedConflicts.length > 1 ? `（共 ${unresolvedConflicts.length} 项待处理冲突）` : '';
+    const where = cf.entryId && IDX.has(cf.entryId) ? rangeLabelFor(cf.entryId, cf.entryId) : (cf.entryId || '当前段落');
     if (cf.kind === 'comment') {
-      const serverTxt = cf.server_value && cf.server_value.text
-        ? `服务端最新为「${cf.server_value.text.slice(0, 28)}…」`
+      const srvTxt = cf.server_value && cf.server_value.text
+        ? `服务端最新为「${cf.server_value.text.slice(0, 28)}」`
         : '服务端已更新';
-      const localTxt = cf.localComment && cf.localComment.text
-        ? `；本端修改为「${cf.localComment.text.slice(0, 28)}…」`
+      const locTxt = cf.localComment && cf.localComment.text
+        ? `；本端修改为「${cf.localComment.text.slice(0, 28)}」`
         : '';
-      $('conflictText').textContent =
-        `检测到另一端已先修改段落 ${cf.entryId || '当前'} 的已保存批注（${serverTxt}${localTxt}）${moreTxt}。本端修改尚未落盘，请选择保留本端修改重提，或采纳服务端最新版：`;
+      if ($('conflictText')) {
+        $('conflictText').textContent = `检测到另一端已先修改 ${where} 的${NOUN}（${srvTxt}${locTxt}）${moreTxt}。`;
+      }
     } else {
-      const serverTxt = cf.server_value && cf.server_value.text
-        ? `（服务端最新为「${cf.server_value.text.slice(0, 28)}…」）`
-        : '（服务端已被另一端清空或保存）';
-      const localIntent = (cf.action === 'clear' || !cf.localDraft)
-        ? '本端清空操作尚未落盘，请选择保留本端清空重提'
-        : '本端输入尚未落盘，请选择保留本端输入重提';
-      $('conflictText').textContent =
-        `检测到另一端已先更新段落 ${cf.entryId} 的草稿 ${serverTxt}${moreTxt}。${localIntent}，或采纳服务端最新版：`;
+      const srvTxt = cf.server_value && cf.server_value.text
+        ? `服务端最新为「${cf.server_value.text.slice(0, 28)}」`
+        : '服务端已被另一端清空或转存';
+      const locTxt = cf.localDraft && cf.localDraft.text
+        ? `；本端内容为「${cf.localDraft.text.slice(0, 28)}」`
+        : '';
+      if ($('conflictText')) {
+        $('conflictText').textContent = `检测到另一端已先更新 ${where} 的旧草稿（${srvTxt}${locTxt}）${moreTxt}。`;
+      }
     }
     banner.classList.add('show');
   }
@@ -946,12 +1811,9 @@
       store.setItem(KEY, JSON.stringify(comments));
       store.setItem(DRAFT_KEY, JSON.stringify(drafts));
       store.setItem(DEL_KEY, JSON.stringify(deletedIds));
-      if (lastSnapshot) store.setItem(SNAP_KEY, JSON.stringify(lastSnapshot));
-      else store.removeItem(SNAP_KEY);
     } catch (_) {
       ok = false;
     }
-    // Persist ONLY this page instance's dedicated bucket key (zero shared-key RMW race across tabs).
     try {
       const pendingFlag = hasPendingOps();
       tabRecovery.writeBucket(
@@ -969,13 +1831,99 @@
     return ok;
   }
 
-  function liveLabel() {
-    return serverMode === 'lan' ? '● 已连主机实时存档' : '● 已连本机实时存档';
+  function loadLocal() {
+    const store = getSafeLocalStorage();
+    if (!store) return;
+    try {
+      const t = JSON.parse(store.getItem(KEY) || '[]');
+      if (Array.isArray(t)) comments = t.map(normalizeComment).filter(Boolean);
+    } catch (_) {}
+    try {
+      const d = JSON.parse(store.getItem(DRAFT_KEY) || '{}');
+      if (d && typeof d === 'object' && !Array.isArray(d)) drafts = d;
+    } catch (_) {}
+    try {
+      const del = JSON.parse(store.getItem(DEL_KEY) || '[]');
+      if (Array.isArray(del)) deletedIds = del;
+    } catch (_) {}
+    try {
+      const recovered = tabRecovery.loadAndAdopt(store, RECOVERY_BUCKET_PREFIX, TAB_INSTANCE_ID, Date.now());
+      unresolvedConflicts = recovered.conflicts;
+      const pend = recovered.pending;
+      let recoveredMutatedLocal = false;
+      const deletedSet = new Set(deletedIds);
+      for (const cid of pend.commentDeletes) {
+        dirtyCommentDeletes.add(cid);
+        if (!deletedSet.has(cid)) {
+          deletedSet.add(cid);
+          deletedIds.push(cid);
+          recoveredMutatedLocal = true;
+        }
+      }
+      if (deletedSet.size > 0) {
+        const beforeLen = comments.length;
+        comments = comments.filter(c => c && !deletedSet.has(c.id));
+        if (comments.length !== beforeLen) recoveredMutatedLocal = true;
+      }
+      for (const item of pend.commentUpserts) {
+        if (!item || !item.id || !item.op || deletedSet.has(item.id)) continue;
+        const normOp = normalizeComment(item.op);
+        if (!normOp) continue;
+        dirtyCommentUpserts.set(item.id, {
+          op: normOp,
+          baseRev: Number.isInteger(item.baseRev) ? item.baseRev : 0,
+          editGen: ++editGenCounter,
+        });
+        const idx = comments.findIndex(c => c && c.id === item.id);
+        if (idx >= 0) {
+          comments[idx] = { ...comments[idx], ...normOp };
+          recoveredMutatedLocal = true;
+        } else {
+          comments.push({ ...normOp });
+          recoveredMutatedLocal = true;
+        }
+      }
+      for (const item of pend.draftUpserts) {
+        dirtyDraftUpserts.set(item.entryId, {
+          text: String(item.text || ''),
+          status: String(item.status || ''),
+          quote: String(item.quote || ''),
+          baseRev: Number.isInteger(item.baseRev) ? item.baseRev : 0,
+          editGen: ++editGenCounter,
+        });
+        if (item.text) {
+          drafts[item.entryId] = {
+            text: String(item.text),
+            status: String(item.status || ''),
+            quote: String(item.quote || ''),
+            updatedTs: Date.now(),
+          };
+          recoveredMutatedLocal = true;
+        }
+      }
+      for (const item of pend.draftClears) {
+        dirtyDraftClears.set(item.entryId, {
+          baseRev: Number.isInteger(item.baseRev) ? item.baseRev : 0,
+          editGen: ++editGenCounter,
+        });
+        if (!dirtyDraftUpserts.has(item.entryId) && Object.prototype.hasOwnProperty.call(drafts, item.entryId)) {
+          delete drafts[item.entryId];
+          recoveredMutatedLocal = true;
+        }
+      }
+      if (recoveredMutatedLocal) {
+        try {
+          store.setItem(KEY, JSON.stringify(comments));
+          store.setItem(DRAFT_KEY, JSON.stringify(drafts));
+          store.setItem(DEL_KEY, JSON.stringify(deletedIds));
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
 
+  /* ---------- Server Sync Engine ---------- */
   function projectStateFromRemote(remoteState) {
     if (!remoteState || remoteState.package_id !== DATA.package_id) return;
-    // Always advance recorded conflict snapshots to this authoritative server state
     refreshConflictsWithRemote(unresolvedConflicts, remoteState);
 
     const remoteDeleted = new Set(Array.isArray(remoteState.deletedIds) ? remoteState.deletedIds : []);
@@ -984,53 +1932,38 @@
 
     const commentMap = new Map();
     for (const c of (remoteState.comments || [])) {
-      if (c && c.id && !remoteDeleted.has(c.id)) commentMap.set(c.id, c);
+      const nc = normalizeComment(c);
+      if (nc && !remoteDeleted.has(nc.id)) commentMap.set(nc.id, nc);
     }
-    // Re-overlay any un-acknowledged local comment upserts
     for (const [cid, rec] of dirtyCommentUpserts.entries()) {
-      if (!remoteDeleted.has(cid)) commentMap.set(cid, rec.op);
+      if (!remoteDeleted.has(cid)) {
+        const nc = normalizeComment(rec.op);
+        if (nc) commentMap.set(cid, nc);
+      }
     }
     comments = [...commentMap.values()].sort((a, b) => (a.createdTs || 0) - (b.createdTs || 0));
 
     const nextDrafts = { ...(remoteState.drafts || {}) };
     draftClearedRev = { ...(remoteState.draftClearedRev || {}) };
-
-    // Re-overlay any un-acknowledged local draft edits/clears
-    for (const [ek, rec] of dirtyDraftClears.entries()) {
-      delete nextDrafts[ek];
-    }
+    for (const ek of dirtyDraftClears.keys()) delete nextDrafts[ek];
     for (const [ek, rec] of dirtyDraftUpserts.entries()) {
       nextDrafts[ek] = { text: rec.text, status: rec.status, quote: rec.quote, rev: rec.baseRev };
     }
     drafts = nextDrafts;
 
-    // Update current textarea ONLY when not composing, not editing a comment, and no local dirty edit/conflict on current key
-    const curKey = selected || '__unselected__';
-    const hasDraftConflictHere = unresolvedConflicts.some(c => c.kind === 'draft' && c.entryId === curKey);
-    if (!isComposing && !editingId && !dirtyDraftUpserts.has(curKey) && !dirtyDraftClears.has(curKey) && !hasDraftConflictHere) {
-      const targetD = drafts[curKey];
-      const nextVal = targetD && targetD.text ? targetD.text : '';
-      if ($('comment').value !== nextVal) {
-        $('comment').value = nextVal;
-        lastObservedInput = nextVal;
-        if (targetD && targetD.status) $('status').value = targetD.status;
-      }
-    }
-
     persistLocalOnly();
+    updateHeaderSaveState();
     renderConflictBanner();
-    refreshStats();
-    updateDraftMeta();
-    render();
-    panelRender();
+    renderLegacyDraftBanner();
+    renderNav();
+    renderScript(false);
+    if (!editingId && !noteComposing) renderAside(false);
   }
 
   function applyAuthoritativeSnapshot(remoteState, reqSeq) {
     if (!remoteState || remoteState.package_id !== DATA.package_id) return false;
     const rev = Number.isInteger(remoteState.state_revision) ? remoteState.state_revision : 0;
-    if (!orderTracker.shouldApplySnapshot(rev, reqSeq)) {
-      return false;
-    }
+    if (!orderTracker.shouldApplySnapshot(rev, reqSeq)) return false;
     lastRemoteSnapshot = remoteState;
     projectStateFromRemote(remoteState);
     return true;
@@ -1042,16 +1975,22 @@
       deleteCommentIds: [...dirtyCommentDeletes],
       upsertDrafts: [],
       clearDrafts: [],
+      convertDrafts: [],
       meta: {
         commentUpsertGens: new Map(),
         draftUpsertGens: new Map(),
         draftClearGens: new Map(),
+        draftConvertGens: new Map(),
         deletedIds: new Set(dirtyCommentDeletes),
       },
     };
     for (const [cid, rec] of dirtyCommentUpserts.entries()) {
       batch.upsertComments.push({ ...rec.op, baseRev: rec.baseRev });
       batch.meta.commentUpsertGens.set(cid, rec.editGen);
+    }
+    for (const [ek, rec] of dirtyDraftConverts.entries()) {
+      batch.convertDrafts.push({ ...rec.op });
+      batch.meta.draftConvertGens.set(ek, rec.editGen);
     }
     for (const [ek, rec] of dirtyDraftUpserts.entries()) {
       batch.upsertDrafts.push({
@@ -1080,41 +2019,49 @@
       dirtyCommentDeletes,
       dirtyDraftUpserts,
       dirtyDraftClears,
+      dirtyDraftConverts,
       unresolvedConflicts,
     });
+    // Clear importedLegacyDrafts entries only after their upsertComment was server-confirmed without conflict
+    const conflictedCommentIds = new Set(
+      (conflicts || []).filter(c => c && c.kind === 'comment' && c.commentId).map(c => c.commentId)
+    );
+    for (const cid of batch.meta.commentUpsertGens.keys()) {
+      if (pendingImportedConverts.has(cid) && !conflictedCommentIds.has(cid)) {
+        const origKey = pendingImportedConverts.get(cid);
+        pendingImportedConverts.delete(cid);
+        delete importedLegacyDrafts[origKey];
+      }
+    }
     persistLocalOnly();
     renderConflictBanner();
+    renderLegacyDraftBanner();
     return hadConflicts;
   }
 
   async function pullFromServerNow() {
-    if (!apiUrl) return;
+    if (!apiUrl || typeof fetch !== 'function') return;
     const seq = ++reqSeqCounter;
     try {
       const res = await fetch(apiUrl, { cache: 'no-store' });
       if (res.status === 409) {
-        setSyncPill('warn', '检测到新版本，请刷新页面');
-        setSaveMsg('检测到新版本已发布，请按 ⌘R / F5 刷新页面载入最新版（当前未保存输入已本机暂存）。');
+        markSnapshotStale();
         return;
       }
       if (res.status === 403) {
-        setSyncPill('warn', '访问令牌已失效');
-        setSaveMsg('访问令牌失效或会话已过期，请从最新授权链接重新打开页面。');
+        serverOnline = false;
+        updateHeaderSaveState();
+        toast('访问令牌已失效，请从最新授权链接重新打开');
         return;
       }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const remote = await res.json();
       serverOnline = true;
       applyAuthoritativeSnapshot(remote, seq);
-      if (unresolvedConflicts.length) {
-        setSyncPill('warn', '存在并发冲突待处理');
-        renderConflictBanner();
-      } else {
-        setSyncPill('online', liveLabel());
-      }
+      updateHeaderSaveState();
     } catch (_) {
       serverOnline = false;
-      setSyncPill('warn', '实时服务暂未连通（已本机暂存）');
+      updateHeaderSaveState();
     }
   }
 
@@ -1122,7 +2069,7 @@
     if (!apiUrl) return;
     if (!hasPendingOps()) return;
 
-    if (useBeacon && navigator.sendBeacon) {
+    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       const batch = snapshotBatchOps();
       const payloadStr = JSON.stringify({
         format: 'roughcut-annotated-review-live-state-v2',
@@ -1137,6 +2084,7 @@
           deleteCommentIds: batch.deleteCommentIds,
           upsertDrafts: batch.upsertDrafts,
           clearDrafts: batch.clearDrafts,
+          convertDrafts: batch.convertDrafts,
         },
       });
       try {
@@ -1147,11 +2095,12 @@
 
     if (postInFlight) {
       postQueued = true;
+      updateHeaderSaveState();
       return;
     }
 
     postInFlight = true;
-    setSyncPill('saving', '正在保存…');
+    updateHeaderSaveState();
     const seq = ++reqSeqCounter;
     const batch = snapshotBatchOps();
     const payload = {
@@ -1167,6 +2116,7 @@
         deleteCommentIds: batch.deleteCommentIds,
         upsertDrafts: batch.upsertDrafts,
         clearDrafts: batch.clearDrafts,
+        convertDrafts: batch.convertDrafts,
       },
     };
 
@@ -1179,44 +2129,31 @@
       });
       if (res.status === 409) {
         serverOnline = false;
-        setSyncPill('warn', '检测到新版本，请刷新页面');
-        setSaveMsg('检测到新版本已发布，请按 ⌘R / F5 刷新页面载入最新版（当前未保存输入已本机暂存）。');
+        markSnapshotStale();
         return;
       }
       if (res.status === 403) {
         serverOnline = false;
-        setSyncPill('warn', '访问令牌已失效');
-        setSaveMsg('访问令牌失效或会话已过期，请从最新授权链接重新打开页面。');
+        updateHeaderSaveState();
+        toast('访问令牌已失效，请从最新授权链接重新打开');
         return;
       }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const body = await res.json();
       serverOnline = true;
-      // Handle write ack, baseRev advancement & conflicts independently of snapshot ordering
       const hadConflicts = acknowledgeBatchOps(batch, body.conflicts || [], body.state || null);
       const applied = body.state ? applyAuthoritativeSnapshot(body.state, seq) : false;
       if (!applied && lastRemoteSnapshot) {
-        // Re-project from the already-newer authoritative snapshot after evicting acked/conflicted dirty ops.
         projectStateFromRemote(lastRemoteSnapshot);
       }
-      const t = nowHm();
-      if (hadConflicts || unresolvedConflicts.length > 0) {
-        setSyncPill('warn', '存在并发冲突待处理');
-        $('draftSaveStatus').textContent = '存在冲突，尚未落盘（请处理上方提示）';
-        setSaveMsg('检测到另一端已先修改同一内容，本端修改已暂存但尚未落盘，请在上方冲突栏选择保留本端或采纳服务端最新版。');
-      } else {
-        setSyncPill('online', `${liveLabel()} ${t}`);
-        $('draftSaveStatus').textContent = `已落盘保存 ${t}`;
-        if ($('saveMsg').textContent.includes('等待实时存档确认') || $('saveMsg').textContent.includes('尚未落盘')) {
-          setSaveMsg(`已实时落盘保存（${t}）。`);
-        }
+      if (hadConflicts) {
+        toast('存在并发冲突待处理，请在右侧顶部选择保留或采纳');
       }
     } catch (_) {
       serverOnline = false;
-      setSyncPill('warn', '实时服务暂未连通（已本机暂存）');
-      $('draftSaveStatus').textContent = `已浏览器暂存 ${nowHm()}`;
     } finally {
       postInFlight = false;
+      updateHeaderSaveState();
       if (postQueued || (serverOnline && hasPendingOps())) {
         postQueued = false;
         setTimeout(() => pushToServerNow(false), 50);
@@ -1231,69 +2168,76 @@
   }
 
   function persist(immediateServer = false) {
-    const localOk = persistLocalOnly();
-    refreshStats();
+    persistLocalOnly();
+    updateHeaderSaveState();
     if (apiUrl) {
-      if (immediateServer) { clearTimeout(syncTimer); pushToServerNow(false); }
-      else scheduleServerSync(350);
-    } else if (!localOk) {
-      setSaveMsg('当前环境限制本地存储，请及时点右上角导出 JSON。');
-    } else {
-      $('draftSaveStatus').textContent = `已浏览器本地暂存 ${nowHm()}`;
+      if (immediateServer) {
+        clearTimeout(syncTimer);
+        pushToServerNow(false);
+      } else {
+        scheduleServerSync(350);
+      }
     }
   }
 
   function maybeShowIframeBanner() {
-    if (window.self === window.top) return;
+    if (typeof window === 'undefined' || window.self === window.top) return;
     let url = '';
-    if (serverMode === 'lan' && DATA.lan_url) {
-      url = DATA.lan_url;
-    } else if (location.protocol === 'http:' || location.protocol === 'https:') {
-      url = location.href;
-    } else if (DATA.lan_url) {
-      url = DATA.lan_url;
-    }
-    if (!url) return;
-    $('externalUrlText').textContent = url;
-    $('openExternalUrl').href = url;
+    if (serverMode === 'lan' && DATA.lan_url) url = DATA.lan_url;
+    else if (location.protocol === 'http:' || location.protocol === 'https:') url = location.href;
+    else if (DATA.lan_url) url = DATA.lan_url;
+    if (!url || !$('iframeBanner')) return;
+    if ($('externalUrlText')) $('externalUrlText').textContent = url;
+    if ($('openExternalUrl')) $('openExternalUrl').href = url;
     $('iframeBanner').classList.add('show');
-    $('copyExternalUrl').onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(url);
-        $('copyExternalUrl').textContent = '已复制！去浏览器粘贴打开';
-      } catch (_) {
-        prompt('请复制以下地址到系统浏览器打开：', url);
-      }
-    };
+    if ($('copyExternalUrl')) {
+      $('copyExternalUrl').onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(url);
+          $('copyExternalUrl').textContent = '已复制';
+        } catch (_) {
+          toast('请手动复制地址到原生浏览器打开');
+        }
+      };
+    }
   }
 
   async function detectAndSyncServerOnBoot() {
-    if (location.protocol !== 'http:' && location.protocol !== 'https:') {
+    if (typeof location === 'undefined' || (location.protocol !== 'http:' && location.protocol !== 'https:')) {
       apiUrl = '';
       serverMode = 'offline';
-      setSyncPill('', '离线模式 · 浏览器本地暂存');
-      setSaveMsg('当前为离线审阅文件，所有批注自动保存在本机浏览器，完成后请点右上角导出 JSON。');
+      audioEnabled = false;
+      updateHeaderSaveState();
       maybeShowIframeBanner();
       return;
     }
+    if (typeof fetch !== 'function') return;
     try {
       const hRes = await fetch('/api/health', { cache: 'no-store' });
       if (!hRes.ok) throw new Error('no health');
       const health = await hRes.json();
-      if (!health || !health.ok || (health.package_id && health.package_id !== DATA.package_id)) {
-        throw new Error('health mismatch');
+      if (!health || !health.ok) throw new Error('health not ok');
+      if (
+        (health.package_id && health.package_id !== DATA.package_id)
+        || (PAGE_SNAPSHOT_SHA && health.snapshot_sha12 && health.snapshot_sha12 !== PAGE_SNAPSHOT_SHA)
+      ) {
+        markSnapshotStale();
+        return;
       }
       apiUrl = '/api/state';
       serverMode = health.mode === 'lan' ? 'lan' : 'local';
+      audioEnabled = Boolean(health.audio_enabled && PAGE_SNAPSHOT_SHA);
       const dl = $('downloadHtmlLink');
       if (dl) {
         dl.style.display = '';
-        dl.download = DATA.download_filename || `${safeFileStem(DATA.title)}_互动审阅.html`;
+        dl.download = DATA.download_filename || `${safeFileStem(DATA.title)}_台本.html`;
       }
+      if (audioEnabled && isSingle()) refreshCards([selA]);
     } catch (_) {
       apiUrl = '';
       serverMode = 'offline';
-      setSyncPill('', '静态页面 · 浏览器本地暂存');
+      audioEnabled = false;
+      updateHeaderSaveState();
       maybeShowIframeBanner();
       return;
     }
@@ -1304,347 +2248,61 @@
     try {
       const res = await fetch(apiUrl, { cache: 'no-store' });
       if (res.status === 403) {
-        setSyncPill('warn', '访问令牌已失效');
-        setSaveMsg('访问令牌失效或会话已过期，请从最新授权链接重新打开页面。');
+        serverOnline = false;
+        updateHeaderSaveState();
+        toast('访问令牌已失效，请从最新授权链接重新打开');
         return;
       }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const remote = await res.json();
       if (!remote || remote.package_id !== DATA.package_id) {
-        throw new Error('remote package_id mismatch');
+        markSnapshotStale();
+        return;
       }
       serverOnline = true;
 
-      // Refresh persisted unresolved conflicts against latest remote state so refresh never drops them
       const remoteCommentsById = new Map((remote.comments || []).filter(c => c && c.id).map(c => [c.id, c]));
       const remoteDelSet = new Set(remote.deletedIds || []);
-      const remoteDrafts = remote.drafts || {};
-      const remoteCleared = remote.draftClearedRev || {};
       refreshConflictsWithRemote(unresolvedConflicts, remote);
 
-      // Queue any purely offline local comments/drafts not yet on server (never using clock ordering)
       for (const id of (deletedIds || [])) {
         if (!remoteDelSet.has(id)) dirtyCommentDeletes.add(id);
       }
       for (const c of (comments || [])) {
-        if (
-          c && c.id
-          && !remoteDelSet.has(c.id)
-          && !remoteCommentsById.has(c.id)
-          && !dirtyCommentUpserts.has(c.id)
-        ) {
-          dirtyCommentUpserts.set(c.id, { op: c, baseRev: 0, editGen: ++editGenCounter });
-        }
-      }
-      for (const [ek, dv] of Object.entries(drafts || {})) {
-        if (!dv || !String(dv.text || '').trim()) continue;
-        if (!remoteDrafts[ek] && !remoteCleared[ek] && !dirtyDraftUpserts.has(ek)) {
-          dirtyDraftUpserts.set(ek, {
-            text: dv.text,
-            status: dv.status || DEFAULT_STATUS,
-            quote: dv.quote || '',
-            baseRev: 0,
-            editGen: ++editGenCounter,
-          });
+        if (c && c.id && !remoteDelSet.has(c.id) && !remoteCommentsById.has(c.id) && !dirtyCommentUpserts.has(c.id)) {
+          dirtyCommentUpserts.set(c.id, { op: { ...c }, baseRev: 0, editGen: ++editGenCounter });
         }
       }
 
       applyAuthoritativeSnapshot(remote, seq);
-      renderConflictBanner();
-      if (unresolvedConflicts.length) {
-        setSyncPill('warn', '存在并发冲突待处理');
-        $('draftSaveStatus').textContent = '存在冲突，尚未落盘（请处理上方提示）';
-        setSaveMsg('已恢复上次未处理的并发冲突，请在上方冲突栏选择保留本端或采纳服务端最新版。');
-      } else {
-        setSyncPill('online', liveLabel());
-        setSaveMsg(serverMode === 'lan'
-          ? '已直连主机实时落盘存档，审完可直接通知 Agent 读取存档或导出 JSON。'
-          : '已直连本机实时落盘存档，刷新或关闭页面均不丢失。');
-      }
+      updateHeaderSaveState();
       if (hasPendingOps()) pushToServerNow(false);
     } catch (_) {
       serverOnline = false;
-      setSyncPill('warn', '实时服务暂未连通（已本机暂存）');
+      updateHeaderSaveState();
     }
   }
 
-  function saveSnapshot(text, reason) {
-    const t = String(text || '');
-    if (t.trim().length < 2) return;
-    lastSnapshot = { text: t, reason: reason || '上一份输入', ts: nowHm() };
-    persistLocalOnly();
-    renderRestoreBar();
+  /* ---------- Toast ---------- */
+  let toastTimer = null;
+  function toast(msg, undo) {
+    if (!$('toast') || !$('toastText')) return;
+    $('toastText').textContent = msg;
+    if ($('toastUndo')) $('toastUndo').hidden = !undo;
+    $('toast').classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      if ($('toast') && $('toast').classList) $('toast').classList.remove('show');
+    }, undo ? 4200 : 2400);
   }
 
-  function renderRestoreBar() {
-    const bar = $('restoreBar');
-    if (lastSnapshot && lastSnapshot.text && lastSnapshot.text !== $('comment').value) {
-      $('restoreLabel').textContent = `${lastSnapshot.reason}（${lastSnapshot.text.length}字 · ${lastSnapshot.ts}）`;
-      bar.classList.add('show');
-    } else {
-      bar.classList.remove('show');
-    }
-  }
-
-  function activeDraftCount() {
-    return Object.values(drafts).filter(v => v && String(v.text || '').trim().length > 0).length;
-  }
-  function hasDraftFor(id) {
-    const d = drafts[id];
-    return !!(d && String(d.text || '').trim().length > 0);
-  }
-
-  function recordDraftEdit(key, text, status, quote, explicitBaseRev) {
-    if (!key) return;
-    const baseRev = Number.isInteger(explicitBaseRev)
-      ? explicitBaseRev
-      : (dirtyDraftUpserts.has(key) ? dirtyDraftUpserts.get(key).baseRev : currentDraftServerRev(key));
-    if (String(text || '').trim().length > 0) {
-      drafts[key] = { text: String(text), status: status || DEFAULT_STATUS, quote: quote || '', rev: baseRev };
-      dirtyDraftClears.delete(key);
-      dirtyDraftUpserts.set(key, {
-        text: String(text),
-        status: status || DEFAULT_STATUS,
-        quote: quote || '',
-        baseRev,
-        editGen: ++editGenCounter,
-      });
-    } else {
-      clearDraftFor(key, baseRev);
-    }
-  }
-
-  function clearDraftFor(key, explicitBaseRev) {
-    if (!key) return;
-    const hadDraft = !!drafts[key] || dirtyDraftUpserts.has(key);
-    const baseRev = Number.isInteger(explicitBaseRev)
-      ? explicitBaseRev
-      : (dirtyDraftUpserts.has(key) ? dirtyDraftUpserts.get(key).baseRev : currentDraftServerRev(key));
-    delete drafts[key];
-    dirtyDraftUpserts.delete(key);
-    if (hadDraft || baseRev > 0) {
-      dirtyDraftClears.set(key, { baseRev, editGen: ++editGenCounter });
-    }
-  }
-
-  function updateDraftMeta() { $('charCount').textContent = $('comment').value.length + ' 字'; renderRestoreBar(); }
-
-  function refreshStats() {
-    const voiceCnt = entries.filter(e => e.type === '同期声').length;
-    $('counts').textContent = `${entries.length} 条（同期声 ${voiceCnt}）`;
-    $('noteCount').textContent = comments.length;
-    $('draftCount').textContent = activeDraftCount();
-    $('nBlocks').textContent = entries.length;
-    $('nVoice').textContent = voiceCnt;
-    const formatted = fmtMinSec(totalSeconds);
-    $('nTime').textContent = formatted;
-    $('navTime').textContent = formatted;
-  }
-
-  function navRender() {
-    const subTxt = totalSubCount ? ` · ${totalSubCount}小节` : '';
-    let html = `<button type="button" class="nav-btn ${active === 'all' ? 'active' : ''}" data-chapter="all"><span class="nav-title">全部章节 · 按顺序</span><span class="nav-meta">${sections.length}大章${subTxt} · 精确总长 ${fmtMinSec(totalSeconds)}</span></button>`;
-    for (const s of sections) {
-      const secSec = Number(s.exactSeconds) || 0;
-      const pct = totalSeconds > 0 ? Math.round((secSec / totalSeconds) * 1000) / 10 : 0;
-      const subLines = (s.subSections || [])
-        .map(ss => `<div>${esc(ss.id)} · ${fmtMinSec(ss.exactSeconds)}（${ss.count}段）</div>`)
-        .join('');
-      const subBlock = subLines ? `<div class="nav-subs">${subLines}</div>` : '';
-      html += `<button type="button" class="nav-btn ${active === s.id ? 'active' : ''}" data-chapter="${esc(s.id)}"><span class="nav-title">${esc(s.title)}</span><span class="nav-meta">${fmtMinSec(secSec)}（${pct}%）· ${s.excerptCount || 0} 段</span>${subBlock}</button>`;
-    }
-    $('chapterList').innerHTML = html;
-  }
-
-  function render() {
-    navRender();
-    const query = $('search').value.trim().toLowerCase();
-    const only = $('onlyNotes').checked;
-    const audio = $('onlyAudio').checked;
-    const checkOnly = $('onlyCheck').checked;
-    const noun = IS_REF ? '笔记' : '批注';
-    let html = '';
-
-    for (const c of sections) {
-      if (active !== 'all' && active !== c.id) continue;
-      const list = entries
-        .filter(e => e.chapter === c.id)
-        .filter(e => !audio || e.type === '同期声' || e.type === '解说')
-        .filter(e => !only || comments.some(n => n.entryId === e.id) || hasDraftFor(e.id))
-        .filter(e => !checkOnly || (e.audioCheck || (e.corrections && e.corrections.length)))
-        .filter(e => !query || [e.text, e.rawText, e.id, e.draftBlockId, e.paragraph, e.person, e.source, e.checkNote, e.evidence, e.subTitle]
-          .some(x => String(x || '').toLowerCase().includes(query)));
-      if (!list.length) continue;
-
-      const cSec = Number(c.exactSeconds) || 0;
-      const pct = totalSeconds > 0 ? Math.round((cSec / totalSeconds) * 1000) / 10 : 0;
-      html += `<div class="chapter-title"><div class="eyebrow">SECTION ${esc(c.id)} · 精确时长 ${fmtMinSec(cSec)}（占全片 ${pct}%）</div><h2>${esc(c.title)}</h2>${c.desc ? `<p>${esc(c.desc)}</p>` : ''}</div>`;
-
-      let curSub = null;
-      for (const e of list) {
-        if (e.subId && e.subId !== curSub) {
-          curSub = e.subId;
-          const ss = subById[curSub];
-          const ssMeta = ss ? `${fmtMinSec(ss.exactSeconds)} · ${ss.count} 段` : '';
-          html += `<div class="subsec-bar"><span class="subsec-title">${esc(e.subTitle || curSub)}</span><span class="subsec-meta">${esc(ssMeta)}</span></div>`;
-        }
-        const n = comments.filter(x => x.entryId === e.id).length;
-        const hasD = hasDraftFor(e.id);
-        const fixBadge = (e.corrections && e.corrections.length)
-          ? `<span class="fix-badge">已校字：${esc(e.corrections.join('、'))}</span>` : '';
-        const chgBadge = e.changeTag ? `<span class="change-badge">${esc(e.changeTag)}</span>` : '';
-        const draftBadge = hasD ? '<span class="draft-badge">有未保存草稿</span>' : '';
-        const hasDur = (e.type === '同期声' || e.type === '解说') && typeof e.exactSeconds === 'number';
-        const durBadge = hasDur ? `<span class="dur-badge">${e.exactSeconds.toFixed(1)}s</span>` : '';
-        const checkBadge = e.audioCheck ? '<span class="need-check">待核听 / 提示</span>' : '';
-        const checkBox = e.checkNote ? `<div class="check-box">提示：${esc(e.checkNote)}</div>` : '';
-        const metaParts = e.type === '同期声'
-          ? [e.person ? `<b>${esc(e.person)}</b>` : '', esc(e.source || ''), esc(e.stamp || ''), esc(e.paragraph || '')].filter(Boolean).join(' · ')
-          : esc(e.evidence || (e.type === '解说' ? '解说词' : '编辑提示卡'));
-        const original = (e.type === '同期声' && e.fullSourceText)
-          ? `<button type="button" class="source-toggle" data-source="${esc(e.id)}">展开 / 收起原始转录上下文（▶为本段未改原识别）</button><div class="original" id="original-${esc(e.id)}">${esc(e.fullSourceText)}</div>`
-          : '';
-
-        html += `<article class="entry ${selected === e.id ? 'selected' : ''} ${n ? 'annotated' : ''} ${hasD ? 'has-draft' : ''} ${esc(e.type)}" data-id="${esc(e.id)}"><div class="entry-top"><span class="type ${esc(e.type)}">${esc(e.type)}</span><span class="entry-id">${esc(e.id)}</span>${durBadge}${n ? `<span>${noun} ${n}</span>` : ''}${draftBadge}${chgBadge}${fixBadge}${checkBadge}</div><div class="scripttext">${renderScriptBody(e)}</div>${checkBox}<div class="meta">${metaParts}</div>${original}</article>`;
-      }
-    }
-
-    $('draft').innerHTML = html || '<div class="empty">当前筛选无内容。可以清除筛选，或切换到全部章节。</div>';
-  }
-
-  function selectEntry(id, quote = '') {
-    if (!entById[id]) return;
-    const prev = selected;
-    const curText = $('comment').value;
-    const curStatus = $('status').value;
-
-    if (prev === id) {
-      if (quote && quote !== selectedQuote) {
-        selectedQuote = quote;
-        recordDraftEdit(id, curText, curStatus, selectedQuote);
-        persist(false);
-        panelRender();
-      }
-      return;
-    }
-
-    const prevKey = prev || '__unselected__';
-    if (curText.trim()) recordDraftEdit(prevKey, curText, curStatus, selectedQuote);
-    else if (prev && hasDraftFor(prev)) clearDraftFor(prev);
-
-    selected = id;
-    editingId = null;
-    editingBaseRev = 0;
-    renderConflictBanner();
-    const targetDraft = drafts[id];
-    const orphanDraft = drafts['__unselected__'];
-    const noun = IS_REF ? '笔记' : '批注';
-
-    if (targetDraft && String(targetDraft.text || '').trim()) {
-      $('comment').value = targetDraft.text;
-      $('status').value = targetDraft.status || DEFAULT_STATUS;
-      selectedQuote = quote || targetDraft.quote || '';
-      setSaveMsg(`已自动恢复本段未保存草稿，可直接继续输入或点“保存本条${noun}”。`);
-    } else if (!prev && orphanDraft && String(orphanDraft.text || '').trim()) {
-      $('comment').value = orphanDraft.text;
-      $('status').value = orphanDraft.status || DEFAULT_STATUS;
-      selectedQuote = quote || orphanDraft.quote || '';
-      recordDraftEdit(id, orphanDraft.text, $('status').value, selectedQuote);
-      clearDraftFor('__unselected__');
-      setSaveMsg(`已将刚才先输入的草稿自动挂靠到当前段落，点“保存本条${noun}”即可归档。`);
-    } else {
-      $('comment').value = '';
-      $('status').value = DEFAULT_STATUS;
-      selectedQuote = quote;
-    }
-    lastObservedInput = $('comment').value;
-    persist(false);
-    updateDraftMeta();
-    render();
-    panelRender();
-  }
-
-  function panelRender() {
-    const e = entById[selected];
-    const noun = IS_REF ? '笔记' : '批注';
-    if (!e) {
-      $('selectedInfo').textContent = `尚未选择段落（点击左侧任意段落即可查看素材时间码与写${noun}）。`;
-      $('notes').innerHTML = '';
-      return;
-    }
-    const d = selectedQuote ? `<div class="selQuote">选中文字：${esc(selectedQuote)}</div>` : '';
-    const durPart = typeof e.exactSeconds === 'number' ? `（${e.exactSeconds.toFixed(1)}s）` : '';
-    const sub = e.type === '同期声'
-      ? `${esc(e.person || '')} · ${esc(e.stamp || '')}${durPart}`
-      : `${esc(e.type)}条目${durPart}`;
-    const subSecLine = e.subTitle ? `<div class="smalltag">${esc(e.subTitle)}</div>` : '';
-    const chTitle = sectionById[e.chapter] ? sectionById[e.chapter].title : e.chapter;
-    $('selectedInfo').innerHTML = `<strong>${esc(e.id)} · ${esc(e.type)}</strong><div class="smalltag">${esc(chTitle)}</div>${subSecLine}<div class="smalltag">${sub}</div>${d}`;
-
-    const arr = comments.filter(x => x.entryId === selected);
-    $('notes').innerHTML = arr.length
-      ? arr.map(n => `<div class="note"><div class="note-head"><span>${esc(n.status)} · ${esc(n.created)}</span><span class="noteActions"><button type="button" data-edit="${esc(n.id)}">编辑</button><button type="button" data-del="${esc(n.id)}">删除</button></span></div>${n.quote ? `<div class="selQuote">${esc(n.quote)}</div>` : ''}<div class="note-text">${esc(n.text)}</div></div>`).join('')
-      : `<div class="smalltag">本段尚无${noun}。</div>`;
-  }
-
-  function handleCommentInput() {
-    const val = $('comment').value;
-    if (lastObservedInput.trim().length >= 12 && val.trim().length + 12 <= lastObservedInput.trim().length) {
-      saveSnapshot(lastObservedInput, '刚才变动前的输入');
-    }
-    lastObservedInput = val;
-    recordDraftEdit(selected || '__unselected__', val, $('status').value, selectedQuote);
-    updateDraftMeta();
-    if (!isComposing) persist(false);
-    else persistLocalOnly();
-  }
-
-  function save() {
-    const noun = IS_REF ? '笔记' : '批注';
-    if (!selected) { setSaveMsg(`请先点击左侧要添加${noun}的段落。`); return; }
-    const v = $('comment').value.trim();
-    if (!v) { setSaveMsg(`请先填写${noun}内容。`); return; }
-    const now = new Date().toLocaleString('zh-CN', { hour12: false });
-    const ts = Date.now();
-    if (editingId) {
-      const c = comments.find(x => x.id === editingId);
-      if (c) {
-        const baseRev = dirtyCommentUpserts.has(c.id)
-          ? dirtyCommentUpserts.get(c.id).baseRev
-          : (editingBaseRev || currentCommentServerRev(c.id));
-        c.status = $('status').value;
-        c.text = v;
-        c.quote = selectedQuote;
-        c.updated = now;
-        c.updatedTs = ts;
-        dirtyCommentUpserts.set(c.id, { op: { ...c }, baseRev, editGen: ++editGenCounter });
-      }
-    } else {
-      const newObj = {
-        id: 'note-' + ts + '-' + Math.random().toString(36).slice(2, 7),
-        entryId: selected,
-        quote: selectedQuote,
-        status: $('status').value,
-        text: v,
-        created: now,
-        createdTs: ts,
-        updatedTs: ts,
-      };
-      comments.push(newObj);
-      dirtyCommentUpserts.set(newObj.id, { op: { ...newObj }, baseRev: 0, editGen: ++editGenCounter });
-    }
-    clearDraftFor(selected);
-    selectedQuote = '';
-    editingId = null;
-    editingBaseRev = 0;
-    renderConflictBanner();
-    $('comment').value = '';
-    lastObservedInput = '';
-    persist(true);
-    updateDraftMeta();
-    setSaveMsg(apiUrl ? '已提交保存，等待实时存档确认…' : '已保存到本机浏览器！');
-    render();
-    panelRender();
+  /* ---------- Export / Import ---------- */
+  function sortedComments() {
+    return [...comments].sort((x, y) => (
+      (IDX.get(x.entryId) ?? 99999) - (IDX.get(y.entryId) ?? 99999)
+      || (IDX.get(x.endEntryId || x.entryId) ?? 99999) - (IDX.get(y.endEntryId || y.entryId) ?? 99999)
+      || (x.createdTs || 0) - (y.createdTs || 0)
+    ));
   }
 
   function getReport() {
@@ -1658,11 +2316,14 @@
       draft_schema_version: DATA.draft_schema_version || null,
       draft_content_hash: DATA.draft_content_hash || null,
       generated_at: new Date().toISOString(),
-      comments: comments.map(n => {
-        const e = entById[n.entryId] || {};
+      comments: sortedComments().map(n => {
+        const e = E(n.entryId) || {};
         const ch = sectionById[e.chapter];
         return {
           ...n,
+          endEntryId: n.endEntryId || n.entryId,
+          entryIds: Array.isArray(n.entryIds) && n.entryIds.length ? n.entryIds : [n.entryId],
+          rangeLabel: n.rangeLabel || rangeLabelFor(n.entryId, n.endEntryId || n.entryId),
           chapter: ch ? ch.title : (e.chapter || null),
           subSection: e.subTitle || null,
           entryType: e.type || null,
@@ -1677,120 +2338,257 @@
     };
   }
 
-  function download(name, txt, type) {
-    const blob = new Blob([txt], { type });
-    const u = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = u;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 1000);
-  }
-
-  function warnIfPendingDrafts() {
-    const cnt = activeDraftCount();
+  function warnBeforeExport() {
     const cfCnt = unresolvedConflicts.length;
-    const noun = IS_REF ? '笔记' : '批注';
-    if (cfCnt > 0) {
-      if (!confirm(`检测到还有 ${cfCnt} 项未处理的编辑冲突（见顶部提示条）。导出文件只包含当前已确认的${noun}。\n\n点击“确定”继续导出，点击“取消”先回去处理冲突。`)) {
+    const legacyCnt = getAllLegacyDrafts().length;
+    if (cfCnt > 0 && typeof confirm === 'function') {
+      if (!confirm(`检测到还有 ${cfCnt} 项未处理的编辑冲突（见右栏顶部提示条）。导出文件只包含当前已确认的${NOUN}。\n\n点击“确定”继续导出，点击“取消”先回去处理冲突。`)) {
         return false;
       }
     }
-    if (cnt > 0) {
-      return confirm(`检测到还有 ${cnt} 段“未点保存”的草稿。导出文件只包含已保存的${noun}。\n\n点击“确定”继续导出，点击“取消”先回去点保存。`);
+    if (legacyCnt > 0 && typeof confirm === 'function') {
+      if (!confirm(`检测到还有 ${legacyCnt} 段未转存的旧版草稿。导出文件只包含正式${NOUN}。\n\n点击“确定”继续导出，点击“取消”先回去转存或丢弃。`)) {
+        return false;
+      }
     }
     return true;
   }
 
   function reportMd() {
-    const noun = IS_REF ? '剪辑对照笔记' : '审阅批注';
-    const out = [`# ${DATA.title || '成稿'} · ${DATA.version || ''} ${noun}`, '', `绑定版本：${DATA.package_id}`, ''];
-    for (let i = 0; i < comments.length; i += 1) {
-      const n = comments[i];
-      const e = entById[n.entryId] || {};
-      const ch = sectionById[e.chapter];
-      out.push(
-        `## ${i + 1}. ${ch ? ch.title : ''} · ${n.entryId} · ${e.type || ''} ${e.paragraph || ''}`,
-        '',
-        e.subTitle ? `- 所属小节：${e.subTitle}` : null,
-        `- 类型：${n.status}`,
-        e.draftBlockId ? `- 绑定段落：${e.draftBlockId}（${e.source || ''} ${e.stamp || ''}）` : null,
-        `- 对应内容：\n${e.text || ''}`,
-        n.quote ? `- 选中文字：${n.quote}` : null,
-        `- 意见：${n.text}`,
-        ''
-      );
+    const titleNoun = IS_REF ? '定版对照笔记' : '台本批注';
+    let out = `# ${DATA.title || '台本'} · ${titleNoun}\n\n绑定版本：${DATA.package_id}\n\n`;
+    let lastCh = '';
+    for (const n of sortedComments()) {
+      const e0 = E(n.entryId);
+      const s = e0 ? sectionById[e0.chapter] : null;
+      if (s && s.id !== lastCh) {
+        out += `## 第${chNum(s.id)}章 ${chName(s.title)}\n\n`;
+        lastCh = s.id;
+      }
+      const endId = n.endEntryId || n.entryId;
+      const rLabel = n.rangeLabel || rangeLabelFor(n.entryId, endId);
+      out += `### ${rLabel}（${n.entryId}${endId !== n.entryId ? ' → ' + endId : ''}）\n`;
+      const ids = Array.isArray(n.entryIds) && n.entryIds.length ? n.entryIds : idsBetween(n.entryId, endId);
+      for (const id of ids) {
+        const e = E(id);
+        if (!e) continue;
+        out += `> ${NO(id)}｜${KIND[e.type] || e.type}${e.source ? `｜${e.source} ${e.stamp || ''}` : ''}｜${String(e.text || '').replace(/\n/g, ' ')}\n`;
+      }
+      const statusPrefix = n.status ? `[${n.status}] ` : '';
+      out += `\n- ${statusPrefix}${n.quote ? `【引用：${n.quote}】` : ''}${n.text}\n\n`;
     }
-    return out.filter(x => x !== null).join('\n');
+    return out;
   }
 
-  function draftMd() {
-    const out = [
-      `# ${DATA.title || '成稿'}｜${DATA.version || ''}`,
-      '',
-      `绑定版本：${DATA.package_id}`,
-      `精确总长：${fmtMinSec(totalSeconds)}`,
-      '',
-      '说明：展示层逐句前置发言人并标注校字与待核听提示；底层粗剪转录与剪点原封未改。',
-      '',
-    ];
-    for (const c of sections) {
-      out.push(`## ${c.title}（${fmtMinSec(c.exactSeconds)}）`, '', c.desc || '', '');
-      let curSub = null;
-      for (const e of entries.filter(x => x.chapter === c.id)) {
-        if (e.subId && e.subId !== curSub) {
-          curSub = e.subId;
-          out.push(`### 【${e.subTitle || curSub}】`, '');
-        }
-        const durTag = typeof e.exactSeconds === 'number' ? ` · ${e.exactSeconds.toFixed(1)}s` : '';
-        out.push(`#### ${e.id} · ${e.type}${e.person ? ' · ' + e.person : ''}${durTag}`, '', e.text || '', '');
-        if (e.source) out.push(`素材：${e.source}（${e.stamp || ''} · ${e.paragraph || ''}）`, '');
-        else if (e.evidence) out.push(e.evidence, '');
+  function scriptMd() {
+    let out = `# ${DATA.title || '台本'}｜${DATA.version || ''}\n\n绑定版本：${DATA.package_id}\n精确总长：${mmss1(totalSeconds)}\n\n`;
+    let lastCh = '';
+    let lastSub = '';
+    for (const e of entries) {
+      const s = sectionById[e.chapter];
+      if (e.chapter !== lastCh && s) {
+        out += `\n## 第${chNum(s.id)}章 ${chName(s.title)}（${mmss(s.exactSeconds)}）\n`;
+        lastCh = e.chapter;
+        lastSub = '';
+      }
+      if (e.subId && e.subId !== lastSub) {
+        out += `\n### ${e.subTitle || e.subId}\n\n`;
+        lastSub = e.subId;
+      }
+      if ((e.type === '同期声' || e.type === '解说') && Array.isArray(e.turns) && e.turns.length) {
+        out += `**${NO(e.id)}**　` + e.turns.map(t => `**${t.speaker}**　${t.text}`).join('\n') + '\n\n';
+      } else {
+        out += `**${NO(e.id)}**　［${KIND[e.type] || e.type}］${e.text}\n\n`;
       }
     }
-    return out.join('\n');
+    return out;
   }
 
+  function downloadFile(name, text, type) {
+    const blob = new Blob([text], { type });
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = u;
+    a.download = name;
+    if (document.body && typeof document.body.appendChild === 'function') document.body.appendChild(a);
+    a.click();
+    if (typeof a.remove === 'function') a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 1000);
+  }
+
+  function importReviewJsonObject(o) {
+    if (!o || typeof o !== 'object') throw new Error('无效的 JSON 对象');
+    if (o.package_id !== DATA.package_id) throw new Error('文件绑定版本与当前台本不一致，拒绝跨版本导入');
+
+    const incomingRaw = Array.isArray(o.comments)
+      ? o.comments
+      : (Array.isArray(o.notes)
+          ? o.notes.map(x => ({
+              id: x.id || newCommentId(),
+              entryId: x.from_entry_id || x.entry_id || x.entryId,
+              endEntryId: x.to_entry_id || x.endEntryId || x.from_entry_id || x.entry_id,
+              entryIds: x.entryIds,
+              rangeLabel: x.rangeLabel,
+              quote: x.quote || '',
+              status: x.status || '',
+              text: x.text || '',
+              created: x.time || x.created || nowHm(),
+              createdTs: x.createdTs || Date.now(),
+            }))
+          : null);
+
+    if (!incomingRaw) throw new Error('缺少 comments 数组');
+
+    const valid = incomingRaw
+      .filter(n => n && entById[n.entryId] && typeof n.text === 'string' && n.text.trim())
+      .map(n => normalizeComment({
+        id: n.id || newCommentId(),
+        entryId: n.entryId,
+        endEntryId: n.endEntryId && entById[n.endEntryId] ? n.endEntryId : n.entryId,
+        entryIds: Array.isArray(n.entryIds) ? n.entryIds.filter(id => !!entById[id]) : undefined,
+        rangeLabel: n.rangeLabel || '',
+        status: n.status || '',
+        quote: n.quote || '',
+        text: n.text,
+        created: n.created || nowHm(),
+        createdTs: n.createdTs || Date.now(),
+        updatedTs: n.updatedTs || Date.now(),
+      }))
+      .filter(Boolean);
+
+    const legacyDraftMap = {};
+    if (o.drafts && typeof o.drafts === 'object' && !Array.isArray(o.drafts)) {
+      for (const [ek, dv] of Object.entries(o.drafts)) {
+        if (dv && typeof dv === 'object' && String(dv.text || '').trim()) {
+          legacyDraftMap[ek] = {
+            text: String(dv.text),
+            status: String(dv.status || ''),
+            quote: String(dv.quote || ''),
+          };
+        }
+      }
+    }
+    const legacyCount = Object.keys(legacyDraftMap).length;
+
+    if (typeof confirm === 'function') {
+      const extraDraftNote = legacyCount ? `，以及 ${legacyCount} 段旧版未提交草稿` : '';
+      if (!confirm(`检测到 ${valid.length} 条有效${NOUN}${extraDraftNote}。导入将合并到现有记录中，确定？`)) return;
+    }
+
+    const existingIds = new Set(comments.map(x => x.id));
+    const deletedSet = new Set(deletedIds);
+    for (const item of valid) {
+      let toInsert = item;
+      if (deletedSet.has(toInsert.id)) {
+        // Never collide with server delete tombstones: assign fresh unique ID on re-import
+        toInsert = { ...toInsert, id: newCommentId() };
+      }
+      if (!existingIds.has(toInsert.id)) {
+        existingIds.add(toInsert.id);
+        comments.push(toInsert);
+        dirtyCommentUpserts.set(toInsert.id, { op: { ...toInsert }, baseRev: 0, editGen: ++editGenCounter });
+      }
+    }
+
+    if (legacyCount > 0) {
+      if (apiUrl) {
+        // Online mode: isolate imported legacy drafts so they NEVER overwrite server state.drafts
+        Object.assign(importedLegacyDrafts, legacyDraftMap);
+      } else {
+        Object.assign(drafts, legacyDraftMap);
+      }
+    }
+
+    persist(true);
+    renderNav();
+    renderScript(false);
+    renderLegacyDraftBanner();
+    renderAside(false);
+    toast(`已导入 ${valid.length} 条${NOUN}${legacyCount ? `（另含 ${legacyCount} 段旧草稿待确认）` : ''}`);
+  }
+
+  /* ---------- Event Wiring ---------- */
   const stem = safeFileStem(DATA.title);
-  const exportNoun = IS_REF ? '剪辑笔记' : '批注';
+  const exportNoun = IS_REF ? '定版笔记' : '台本批注';
 
-  $('chapterList').addEventListener('click', ev => {
-    const b = ev.target.closest('[data-chapter]');
-    if (b) { active = b.dataset.chapter; render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
-  });
+  if ($('menuBtn') && $('menu')) {
+    $('menuBtn').addEventListener('click', ev => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      $('menu').classList.toggle('open');
+    });
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('click', ev => {
+      if ($('menu') && ev && ev.target && typeof ev.target.closest === 'function' && !ev.target.closest('#menu')) {
+        $('menu').classList.remove('open');
+      }
+    });
+  }
 
-  $('draft').addEventListener('click', ev => {
-    const t = ev.target.closest('[data-source]');
-    if (t) {
-      ev.stopPropagation();
-      const d = $('original-' + t.dataset.source);
-      if (d) d.classList.toggle('show');
-      return;
-    }
-    const e = ev.target.closest('.entry');
-    if (!e) return;
-    const q = window.getSelection()?.toString().trim() || '';
-    if (q && e.contains(window.getSelection()?.anchorNode)) selectEntry(e.dataset.id, q);
-    else selectEntry(e.dataset.id);
-  });
+  if ($('copyMd')) {
+    $('copyMd').addEventListener('click', async () => {
+      if ($('menu') && $('menu').classList) $('menu').classList.remove('open');
+      if (!warnBeforeExport()) return;
+      const txt = reportMd();
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast(`已复制全部 ${comments.length} 条${NOUN}（Markdown）`);
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        if (document.body && document.body.appendChild) document.body.appendChild(ta);
+        if (ta.select) ta.select();
+        try {
+          if (document.execCommand) document.execCommand('copy');
+          toast(`已复制全部 ${comments.length} 条${NOUN}`);
+        } catch (_) {
+          toast('剪贴板受限，请改用「导出」菜单');
+        }
+        if (ta.remove) ta.remove();
+      }
+    });
+  }
+  if ($('exportMd')) {
+    $('exportMd').addEventListener('click', () => {
+      if ($('menu') && $('menu').classList) $('menu').classList.remove('open');
+      if (!warnBeforeExport()) return;
+      downloadFile(`${stem}_${exportNoun}.md`, reportMd(), 'text/markdown;charset=utf-8');
+    });
+  }
+  if ($('exportJson')) {
+    $('exportJson').addEventListener('click', () => {
+      if ($('menu') && $('menu').classList) $('menu').classList.remove('open');
+      if (!warnBeforeExport()) return;
+      downloadFile(`${stem}_${exportNoun}.json`, JSON.stringify(getReport(), null, 2), 'application/json;charset=utf-8');
+    });
+  }
+  if ($('downloadDraft')) {
+    $('downloadDraft').addEventListener('click', () => {
+      if ($('menu') && $('menu').classList) $('menu').classList.remove('open');
+      downloadFile(`${stem}_完整文字稿.md`, scriptMd(), 'text/markdown;charset=utf-8');
+    });
+  }
+  if ($('importBtn') && $('fileImport')) {
+    $('importBtn').addEventListener('click', () => {
+      if ($('menu') && $('menu').classList) $('menu').classList.remove('open');
+      $('fileImport').click();
+    });
+  }
+  if ($('fileImport')) {
+    $('fileImport').addEventListener('change', async ev => {
+      const f = ev && ev.target && ev.target.files ? ev.target.files[0] : null;
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        importReviewJsonObject(parsed);
+      } catch (err) {
+        toast('导入失败：' + (err && err.message ? err.message : '无效 JSON'));
+      }
+      if (ev && ev.target) ev.target.value = '';
+    });
+  }
 
-  $('comment').addEventListener('compositionstart', () => { isComposing = true; });
-  $('comment').addEventListener('compositionend', () => { isComposing = false; handleCommentInput(); });
-  $('comment').addEventListener('input', handleCommentInput);
-  $('comment').addEventListener('change', handleCommentInput);
-  $('comment').addEventListener('blur', () => { if ($('comment').value.trim()) persist(true); });
-  $('comment').addEventListener('keydown', ev => {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); save(); }
-  });
-  $('status').addEventListener('change', () => {
-    if ($('comment').value.trim()) {
-      recordDraftEdit(selected || '__unselected__', $('comment').value, $('status').value, selectedQuote);
-      persist(false);
-    }
-  });
-
+  // Conflict banner buttons
   if ($('conflictKeepLocal')) {
     $('conflictKeepLocal').addEventListener('click', () => {
       const cf = getActiveConflict();
@@ -1798,41 +2596,58 @@
       removeConflictByKey(cf.key);
       renderConflictBanner();
       if (cf.kind === 'comment' && cf.commentId && cf.localComment) {
-        const localObj = { ...cf.localComment };
-        const idx = comments.findIndex(x => x.id === cf.commentId);
-        if (idx >= 0) comments[idx] = localObj;
-        else comments.push(localObj);
-        dirtyCommentUpserts.set(cf.commentId, {
-          op: localObj,
-          baseRev: cf.server_rev,
-          editGen: ++editGenCounter,
-        });
+        const localObj = normalizeComment(cf.localComment);
+        if (localObj) {
+          const idx = comments.findIndex(x => x.id === cf.commentId);
+          if (idx >= 0) comments[idx] = localObj;
+          else comments.push(localObj);
+          dirtyCommentUpserts.set(cf.commentId, {
+            op: { ...localObj },
+            baseRev: cf.server_rev,
+            editGen: ++editGenCounter,
+          });
+        }
         persist(true);
-        render();
-        panelRender();
+        renderNav();
+        renderScript(false);
+        renderAside(false);
         return;
       }
-      if (cf.action === 'clear' || !cf.localDraft) {
-        clearDraftFor(cf.entryId, cf.server_rev);
-        if ((selected || '__unselected__') === cf.entryId) {
-          $('comment').value = '';
-          lastObservedInput = '';
-        }
+      // Draft conflict (legacy or recovered): resolve directly into formal comment or clear
+      if (cf.action === 'clear' || !cf.localDraft || !String(cf.localDraft.text || '').trim()) {
+        delete drafts[cf.entryId];
+        dirtyDraftUpserts.delete(cf.entryId);
+        dirtyDraftClears.set(cf.entryId, { baseRev: cf.server_rev, editGen: ++editGenCounter });
       } else {
-        const localText = cf.localDraft.text;
-        const localStatus = cf.localDraft.status || DEFAULT_STATUS;
-        const localQuote = cf.localDraft.quote || '';
-        recordDraftEdit(cf.entryId, localText, localStatus, localQuote, cf.server_rev);
-        if ((selected || '__unselected__') === cf.entryId) {
-          $('comment').value = localText;
-          $('status').value = localStatus;
-          lastObservedInput = localText;
+        const targetId = IDX.has(cf.entryId) ? cf.entryId : (selA || (entries[0] ? entries[0].id : cf.entryId));
+        const cid = newCommentId();
+        const ts = Date.now();
+        const formal = normalizeComment({
+          id: cid,
+          entryId: targetId,
+          endEntryId: targetId,
+          entryIds: [targetId],
+          rangeLabel: rangeLabelFor(targetId, targetId),
+          quote: cf.localDraft.quote || '',
+          status: cf.localDraft.status || '',
+          text: String(cf.localDraft.text),
+          created: nowHm(),
+          createdTs: ts,
+          updatedTs: ts,
+        });
+        if (formal) {
+          comments.push(formal);
+          dirtyCommentUpserts.set(cid, { op: { ...formal }, baseRev: 0, editGen: ++editGenCounter });
         }
       }
       persist(true);
-      updateDraftMeta();
+      renderNav();
+      renderScript(false);
+      renderLegacyDraftBanner();
+      renderAside(false);
     });
   }
+
   if ($('conflictAcceptServer')) {
     $('conflictAcceptServer').addEventListener('click', () => {
       const cf = getActiveConflict();
@@ -1842,7 +2657,6 @@
       if (cf.kind === 'comment' && cf.commentId) {
         dirtyCommentUpserts.delete(cf.commentId);
         if (deletedIds.includes(cf.commentId)) {
-          // Tombstone always wins: never resurrect an already-deleted comment.
           comments = comments.filter(x => x.id !== cf.commentId);
         } else {
           const idx = comments.findIndex(x => x.id === cf.commentId);
@@ -1850,229 +2664,571 @@
           const existingRev = existing && Number.isInteger(existing.rev) ? existing.rev : 0;
           const cfRev = cf.server_value && Number.isInteger(cf.server_value.rev) ? cf.server_value.rev : (cf.server_rev || 0);
           if (cf.server_value && (!existing || cfRev >= existingRev)) {
-            if (idx >= 0) comments[idx] = { ...cf.server_value };
-            else comments.push({ ...cf.server_value });
+            const normSrv = normalizeComment(cf.server_value);
+            if (normSrv) {
+              if (idx >= 0) comments[idx] = normSrv;
+              else comments.push(normSrv);
+            }
           }
         }
-        if (editingId === cf.commentId) {
-          editingId = null;
-          editingBaseRev = 0;
-        }
+        if (editingId === cf.commentId) editingId = null;
       } else {
         dirtyDraftUpserts.delete(cf.entryId);
         dirtyDraftClears.delete(cf.entryId);
+        dirtyDraftConverts.delete(cf.entryId);
         const curRev = currentDraftServerRev(cf.entryId);
         const cfRev = Number.isInteger(cf.server_rev) ? cf.server_rev : 0;
         if (cfRev >= curRev) {
           if (cf.server_value && cf.server_value.text) drafts[cf.entryId] = { ...cf.server_value };
           else delete drafts[cf.entryId];
         }
-        if ((selected || '__unselected__') === cf.entryId) {
-          const latestDraft = drafts[cf.entryId];
-          const txt = latestDraft && latestDraft.text ? latestDraft.text : '';
-          $('comment').value = txt;
-          lastObservedInput = txt;
-          if (latestDraft && latestDraft.status) $('status').value = latestDraft.status;
-        }
       }
       persistLocalOnly();
-      if (!unresolvedConflicts.length && serverOnline) {
-        setSyncPill('online', liveLabel());
-        $('draftSaveStatus').textContent = `已采纳服务端最新版 ${nowHm()}`;
-      }
-      updateDraftMeta();
-      render();
-      panelRender();
+      updateHeaderSaveState();
+      renderNav();
+      renderScript(false);
+      renderLegacyDraftBanner();
+      renderAside(false);
     });
   }
 
-  $('save').addEventListener('click', save);
-  $('cancelEdit').addEventListener('click', () => {
-    const cur = $('comment').value;
-    if (cur.trim().length >= 15 && !confirm(`当前输入框还有 ${cur.trim().length} 字未保存，确定清空吗？（清空后仍可点上方“恢复内容”找回）`)) return;
-    if (cur.trim()) saveSnapshot(cur, '刚才清空的内容');
-    editingId = null;
-    editingBaseRev = 0;
-    selectedQuote = '';
-    renderConflictBanner();
-    $('comment').value = '';
-    $('status').value = DEFAULT_STATUS;
-    lastObservedInput = '';
-    clearDraftFor(selected || '__unselected__');
-    persist(true);
-    updateDraftMeta();
-    render();
-    panelRender();
-  });
-
-  $('restoreBtn').addEventListener('click', () => {
-    if (!lastSnapshot || !lastSnapshot.text) return;
-    $('comment').value = lastSnapshot.text;
-    lastObservedInput = lastSnapshot.text;
-    recordDraftEdit(selected || '__unselected__', lastSnapshot.text, $('status').value, selectedQuote);
-    persist(false);
-    updateDraftMeta();
-    $('comment').focus();
-    setSaveMsg('已恢复刚才的内容，确认无误后请点保存。');
-  });
-
-  $('notes').addEventListener('click', ev => {
-    const ed = ev.target.closest('[data-edit]');
-    const dl = ev.target.closest('[data-del]');
-    if (ed) {
-      const n = comments.find(x => x.id === ed.dataset.edit);
-      if (!n) return;
-      editingId = n.id;
-      editingBaseRev = currentCommentServerRev(n.id);
-      selectedQuote = n.quote || '';
-      $('status').value = n.status || DEFAULT_STATUS;
-      $('comment').value = n.text;
-      lastObservedInput = n.text;
-      updateDraftMeta();
-      panelRender();
-      $('comment').focus();
-    }
-    if (dl) {
-      if (!confirm('确定删除这一条吗？')) return;
-      const id = dl.dataset.del;
-      comments = comments.filter(x => x.id !== id);
-      if (!deletedIds.includes(id)) deletedIds.push(id);
-      dirtyCommentUpserts.delete(id);
-      dirtyCommentDeletes.add(id);
-      removeConflictsMatching(x => x && x.kind === 'comment' && x.commentId === id);
-      renderConflictBanner();
-      persist(true);
-      render();
-      panelRender();
-    }
-  });
-
-  $('copyMd').addEventListener('click', async () => {
-    if (!warnIfPendingDrafts()) return;
-    const txt = reportMd();
-    try {
-      await navigator.clipboard.writeText(txt);
-      setSaveMsg(`已复制全部 ${comments.length} 条（Markdown）到剪贴板！`);
-    } catch (_) {
-      const ta = document.createElement('textarea');
-      ta.value = txt;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        setSaveMsg(`已复制全部 ${comments.length} 条到剪贴板！`);
-      } catch (err) {
-        alert('自动复制受限，请改用“导出 JSON / Markdown”。');
+  // Legacy draft banner clicks
+  if ($('legacyDraftBanner')) {
+    $('legacyDraftBanner').addEventListener('click', ev => {
+      const t = ev && ev.target;
+      if (!t || typeof t.closest !== 'function') return;
+      const conv = t.closest('[data-convert-draft]');
+      if (conv) {
+        convertLegacyDraft(conv.dataset.convertDraft, conv.dataset.draftSource || 'offline');
+        return;
       }
-      ta.remove();
-    }
-  });
+      const disc = t.closest('[data-discard-draft]');
+      if (disc) {
+        discardLegacyDraft(disc.dataset.discardDraft, disc.dataset.draftSource || 'offline');
+      }
+    });
+  }
 
-  $('exportMd').addEventListener('click', () => {
-    if (!warnIfPendingDrafts()) return;
-    download(`${stem}_${exportNoun}.md`, reportMd(), 'text/markdown;charset=utf-8');
-  });
-
-  $('exportJson').addEventListener('click', () => {
-    if (!warnIfPendingDrafts()) return;
-    download(`${stem}_${exportNoun}.json`, JSON.stringify(getReport(), null, 2), 'application/json;charset=utf-8');
-  });
-
-  $('downloadDraft').addEventListener('click', () => {
-    download(`${stem}_完整文字稿.md`, draftMd(), 'text/markdown;charset=utf-8');
-  });
-
-  $('importBtn').addEventListener('click', () => $('fileImport').click());
-  $('fileImport').addEventListener('change', async ev => {
-    const f = ev.target.files[0];
-    if (!f) return;
-    try {
-      const o = JSON.parse(await f.text());
-      if (o.package_id !== DATA.package_id) throw Error('文件绑定版本与当前稿本不一致，拒绝跨版本导入');
-      if (!Array.isArray(o.comments)) throw Error('缺少 comments 数组');
-      const valid = o.comments
-        .filter(n => entById[n.entryId] && typeof n.text === 'string')
-        .map(n => ({
-          id: n.id || ('import-' + Math.random().toString(36).slice(2)),
-          entryId: n.entryId,
-          status: n.status || DEFAULT_STATUS,
-          quote: n.quote || '',
-          text: n.text,
-          created: n.created || '导入',
-          createdTs: n.createdTs || Date.now(),
-          updatedTs: n.updatedTs || Date.now(),
-        }));
-      if (!confirm(`检测到 ${valid.length} 条有效记录。导入将合并到现有的 ${comments.length} 条中，确定？`)) return;
-      const ids = new Set(comments.map(x => x.id));
-      for (const item of valid) {
-        if (!ids.has(item.id)) {
-          comments.push(item);
-          dirtyCommentUpserts.set(item.id, { op: { ...item }, baseRev: 0, editGen: ++editGenCounter });
+  // Left sidebar nav, filter, and IME-safe search
+  if ($('chapters')) {
+    $('chapters').addEventListener('click', ev => {
+      const t = ev && ev.target;
+      if (!t || typeof t.closest !== 'function') return;
+      const sb = t.closest('[data-sub]');
+      if (sb) {
+        const target = $('sub-' + sb.dataset.sub);
+        if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      const b = t.closest('[data-ch]');
+      if (!b) return;
+      curCh = b.dataset.ch;
+      renderNav();
+      const chEl = $('ch-' + b.dataset.ch);
+      if (chEl && chEl.scrollIntoView) chEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+  if ($('seg')) {
+    $('seg').addEventListener('click', ev => {
+      const b = ev && ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('[data-f]') : null;
+      if (!b) return;
+      filter = b.dataset.f;
+      if ($('seg').children) {
+        for (const x of [...$('seg').children]) {
+          if (x.classList) x.classList.toggle('on', x === b);
         }
       }
-      deletedIds = deletedIds.filter(id => !valid.some(v => v.id === id));
+      renderScript(true);
+    });
+  }
+  function applySearch() {
+    const next = $('q') ? $('q').value : '';
+    if (next === query) return;
+    query = next;
+    renderScript(true);
+  }
+  function clearSearch() {
+    if ($('q')) $('q').value = '';
+    qComposing = false;
+    applySearch();
+  }
+  if ($('q')) {
+    $('q').addEventListener('compositionstart', () => { qComposing = true; });
+    $('q').addEventListener('compositionend', () => { qComposing = false; applySearch(); });
+    $('q').addEventListener('input', () => { if (!qComposing) applySearch(); });
+    $('q').addEventListener('change', () => { qComposing = false; applySearch(); });
+    $('q').addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') { qComposing = false; applySearch(); }
+      if (ev.key === 'Escape') { clearSearch(); if ($('q').blur) $('q').blur(); }
+    });
+  }
+  if ($('qClear')) $('qClear').addEventListener('click', clearSearch);
+  if ($('qReset')) {
+    $('qReset').addEventListener('click', () => {
+      filter = 'all';
+      if ($('seg') && $('seg').children) {
+        for (const x of [...$('seg').children]) {
+          if (x.classList) x.classList.toggle('on', x.dataset && x.dataset.f === 'all');
+        }
+      }
+      clearSearch();
+    });
+  }
+
+  // Audio progress bar scrubbing
+  let scrubbing = null;
+  function scrubAt(trackEl, clientX, autoPlay) {
+    if (!trackEl || typeof trackEl.getBoundingClientRect !== 'function') return;
+    const rect = trackEl.getBoundingClientRect();
+    const ratio = (clientX - rect.left) / Math.max(1, rect.width);
+    seekByRatio(trackEl.dataset.track, ratio, autoPlay);
+  }
+  if ($('script')) {
+    $('script').addEventListener('pointerdown', ev => {
+      const tr = ev && ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('.pl-track') : null;
+      if (!tr) return;
+      if (ev.preventDefault) ev.preventDefault();
+      scrubbing = tr;
+      tr.classList.add('scrubbing');
+      if (tr.setPointerCapture) try { tr.setPointerCapture(ev.pointerId); } catch (_) {}
+      scrubAt(tr, ev.clientX, true);
+    });
+    $('script').addEventListener('mousedown', ev => {
+      const t = ev && ev.target;
+      if (!t || typeof t.closest !== 'function') return;
+      if (ev.shiftKey && t.closest('.entry-card')) {
+        if (ev.preventDefault) ev.preventDefault();
+        return;
+      }
+      const tog = t.closest('[data-toggle]');
+      if (tog) {
+        if (ev.preventDefault) ev.preventDefault();
+        const sel = typeof getSelection === 'function' ? getSelection() : null;
+        const resolved = resolveSelectionAudioRange(sel, entById);
+        if (resolved && resolved.sameCard && resolved.entryId === tog.dataset.toggle && resolved.audioRange) {
+          liveSelRange = resolved;
+        } else {
+          liveSelRange = null;
+        }
+      }
+    });
+    $('script').addEventListener('click', ev => {
+      const t = ev && ev.target;
+      if (!t) return;
+      if (t.id === 'switchAllBtn') {
+        filter = 'all';
+        if ($('seg') && $('seg').children) {
+          for (const x of [...$('seg').children]) {
+            if (x.classList) x.classList.toggle('on', x.dataset && x.dataset.f === 'all');
+          }
+        }
+        renderScript(true);
+        return;
+      }
+      if (typeof t.closest === 'function') {
+        if (t.closest('.pl-track')) return;
+        const clr = t.closest('[data-clearsub]');
+        if (clr) { resetSubRange(clr.dataset.clearsub); return; }
+        const tog = t.closest('[data-toggle]');
+        if (tog) { togglePlay(tog.dataset.toggle); return; }
+        const ln = t.closest('[data-line]');
+        if (ln) {
+          const [id, i] = ln.dataset.line.split('|');
+          const e = E(id);
+          if (e && canPlayEntry(e) && e.fullSourceText) {
+            const line = String(e.fullSourceText).split('\n')[+i] || '';
+            const m = line.match(/\|\s*([\d:.]+)[–—-]([\d:.]+)\s*\|/);
+            if (m) playSegment(id, toSec(m[1]), toSec(m[2]), '单句');
+          }
+          return;
+        }
+      }
+      if (t.dataset && t.dataset.orig) {
+        const box = $('o-' + t.dataset.orig);
+        if (box && box.classList) {
+          const show = box.classList.toggle('show');
+          t.textContent = show ? '收起原始转录上下文' : '展开原始转录上下文';
+        }
+        return;
+      }
+      if (t.dataset && t.dataset.copy) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(t.dataset.copy).catch(() => {});
+        }
+        toast('已复制文件名');
+        return;
+      }
+      if (t.classList && t.classList.contains('ch-desc')) {
+        t.classList.toggle('open');
+        return;
+      }
+      const card = typeof t.closest === 'function' ? t.closest('.entry-card') : null;
+      if (!card || !card.dataset || !card.dataset.id) return;
+      const id = card.dataset.id;
+      if (ev.shiftKey && selA) {
+        const s = typeof getSelection === 'function' ? getSelection() : null;
+        if (s && s.removeAllRanges) s.removeAllRanges();
+        setSel(selA, id);
+        return;
+      }
+      const selStr = typeof getSelection === 'function' ? String(getSelection() || '').trim() : '';
+      if (selStr) return;
+      if (!(isSingle() && selA === id)) setSel(id, id);
+    });
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('pointermove', ev => {
+      if (!scrubbing) return;
+      scrubAt(scrubbing, ev.clientX, false);
+    });
+    document.addEventListener('pointerup', () => {
+      if (!scrubbing) return;
+      scrubbing.classList.remove('scrubbing');
+      scrubbing = null;
+    });
+  }
+
+  // Text selection floating bar
+  const fb = $('floatBar');
+  let activeFloatSelection = null;
+  if (typeof document.addEventListener === 'function' && fb) {
+    document.addEventListener('mouseup', ev => {
+      if ((typeof fb.contains === 'function' && fb.contains(ev.target)) || ev.shiftKey || scrubbing) return;
+      setTimeout(() => {
+        const sel = typeof getSelection === 'function' ? getSelection() : null;
+        const resolved = resolveSelectionAudioRange(sel, entById);
+        if (!resolved || !resolved.sameCard) {
+          fb.classList.remove('show');
+          activeFloatSelection = null;
+          return;
+        }
+        const e = E(resolved.entryId);
+        const canPlaySeg = Boolean(e && canPlayEntry(e) && resolved.audioRange);
+        if ($('fbPlay')) $('fbPlay').style.display = canPlaySeg ? '' : 'none';
+        if ($('fbSep')) $('fbSep').style.display = canPlaySeg ? '' : 'none';
+        const r = sel.getRangeAt(0).getBoundingClientRect();
+        const winW = typeof innerWidth === 'number' ? innerWidth : 1024;
+        fb.style.left = Math.max(12, Math.min(winW - 200, r.left + r.width / 2 - 80)) + 'px';
+        fb.style.top = Math.max(60, r.top - 38) + 'px';
+        activeFloatSelection = resolved;
+        fb.classList.add('show');
+      }, 0);
+    });
+    fb.addEventListener('mousedown', ev => { if (ev.preventDefault) ev.preventDefault(); });
+  }
+  if ($('fbPlay')) {
+    $('fbPlay').addEventListener('click', () => {
+      const info = activeFloatSelection;
+      if (fb && fb.classList) fb.classList.remove('show');
+      const s = typeof getSelection === 'function' ? getSelection() : null;
+      if (s && s.removeAllRanges) s.removeAllRanges();
+      if (!info || !info.sameCard || !info.audioRange) return;
+      if (!(isSingle() && selA === info.entryId)) setSel(info.entryId, info.entryId);
+      playSegment(info.entryId, info.audioRange[0], info.audioRange[1], '选区');
+    });
+  }
+  if ($('fbQuote')) {
+    $('fbQuote').addEventListener('click', () => {
+      const info = activeFloatSelection;
+      if (fb && fb.classList) fb.classList.remove('show');
+      const s = typeof getSelection === 'function' ? getSelection() : null;
+      if (s && s.removeAllRanges) s.removeAllRanges();
+      if (!info || !info.sameCard) return;
+      if (!inSel(info.entryId)) setSel(info.entryId, info.entryId);
+      pendingQuote = info.text.slice(0, 140);
+      editingId = null;
+      renderAside(true);
+    });
+  }
+
+  // Main scroll spy
+  let scrollRaf = 0;
+  if ($('main')) {
+    $('main').addEventListener('scroll', () => {
+      if (fb && fb.classList) fb.classList.remove('show');
+      if (scrollRaf || typeof requestAnimationFrame !== 'function') return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        const top = $('main').scrollTop + 60;
+        let c = curCh;
+        if (typeof document.querySelectorAll === 'function') {
+          document.querySelectorAll('.chapter').forEach(h => {
+            if (h.offsetTop - $('main').offsetTop <= top) c = h.dataset.chap;
+          });
+        }
+        if (c !== curCh) { curCh = c; renderNav(); }
+      });
+    });
+  }
+
+  // Right pane inline note creation, editing, deletion, and undo (fresh ID!)
+  function createNoteFromNewText(t) {
+    if (!t || !String(t.value || '').trim()) return;
+    const r = selRange();
+    if (!r) return;
+    const ts = Date.now();
+    const ids = idsBetween(r[0], r[1]);
+    const n = normalizeComment({
+      id: newCommentId(),
+      entryId: r[0],
+      endEntryId: r[1],
+      entryIds: ids,
+      rangeLabel: rangeLabelFor(r[0], r[1]),
+      text: t.value,
+      quote: pendingQuote,
+      status: '',
+      created: nowHm(),
+      createdTs: ts,
+      updatedTs: ts,
+    });
+    comments.push(n);
+    dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev: 0, editGen: ++editGenCounter });
+    pendingQuote = '';
+    editingId = n.id;
+
+    const box = $('newNote');
+    if (box && box.classList && typeof box.insertAdjacentHTML === 'function') {
+      box.classList.remove('new');
+      box.classList.add('editing');
+      box.removeAttribute('id');
+      box.dataset.note = n.id;
+      const qx = box.querySelector && box.querySelector('#qx');
+      if (qx && qx.remove) qx.remove();
+      t.removeAttribute('id');
+      t.dataset.edit = n.id;
+      t.placeholder = '';
+      box.insertAdjacentHTML('beforeend', `<div class="n-foot"><span>${esc(n.created)} · 边写边保存</span><button type="button" class="n-del" data-del="${esc(n.id)}">删除</button></div>`);
+      box.insertAdjacentHTML('afterend', newNoteHTML());
+    }
+    persist(false);
+    refreshCards(ids);
+    renderNav();
+  }
+
+  function deleteCommentById(cid, withToast) {
+    const idx = comments.findIndex(x => x.id === cid);
+    if (idx < 0) return;
+    const removed = comments[idx];
+    const affectedIds = Array.isArray(removed.entryIds) && removed.entryIds.length
+      ? removed.entryIds
+      : idsBetween(removed.entryId, removed.endEntryId || removed.entryId);
+    comments.splice(idx, 1);
+    if (!deletedIds.includes(cid)) deletedIds.push(cid);
+    dirtyCommentUpserts.delete(cid);
+    dirtyCommentDeletes.add(cid);
+    removeConflictsMatching(x => x && x.kind === 'comment' && x.commentId === cid);
+    editingId = null;
+    lastDeleted = { ...removed };
+    persist(true);
+    refreshCards(affectedIds);
+    renderNav();
+    renderConflictBanner();
+    renderAside(false);
+    if (withToast) toast(`已删除 1 条${NOUN}`, true);
+  }
+
+  if ($('asideBody')) {
+    $('asideBody').addEventListener('compositionstart', () => { noteComposing = true; });
+    $('asideBody').addEventListener('compositionend', ev => {
+      noteComposing = false;
+      const t = ev && ev.target;
+      if (!t) return;
+      if (t.id === 'newText') {
+        autosize(t);
+        createNoteFromNewText(t);
+      } else if (t.dataset && t.dataset.edit) {
+        const n = NOTE(t.dataset.edit);
+        if (!n) return;
+        const baseRev = dirtyCommentUpserts.has(n.id) ? dirtyCommentUpserts.get(n.id).baseRev : currentCommentServerRev(n.id);
+        n.text = t.value;
+        n.updated = nowHm();
+        n.updatedTs = Date.now();
+        dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev, editGen: ++editGenCounter });
+        autosize(t);
+        persist(false);
+      }
+    });
+    $('asideBody').addEventListener('input', ev => {
+      const t = ev && ev.target;
+      if (!t) return;
+      autosize(t);
+      if (noteComposing) return;
+      if (t.id === 'newText') {
+        createNoteFromNewText(t);
+        return;
+      }
+      if (t.dataset && t.dataset.edit) {
+        const n = NOTE(t.dataset.edit);
+        if (!n) return;
+        const baseRev = dirtyCommentUpserts.has(n.id) ? dirtyCommentUpserts.get(n.id).baseRev : currentCommentServerRev(n.id);
+        n.text = t.value;
+        n.updated = nowHm();
+        n.updatedTs = Date.now();
+        dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev, editGen: ++editGenCounter });
+        persist(false);
+      }
+    });
+    $('asideBody').addEventListener('keydown', ev => {
+      const t = ev && ev.target;
+      if (t && t.dataset && t.dataset.edit && (ev.key === 'Escape' || ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter'))) {
+        if (ev.preventDefault) ev.preventDefault();
+        const next = ev.key === 'Enter';
+        if (t.blur) t.blur();
+        if (next) setTimeout(() => { if ($('newText') && $('newText').focus) $('newText').focus(); }, 0);
+      }
+    });
+    $('asideBody').addEventListener('focusout', ev => {
+      const t = ev && ev.target;
+      if (!t || !t.dataset || !t.dataset.edit) return;
+      const id = t.dataset.edit;
+      setTimeout(() => {
+        if (editingId !== id) return;
+        editingId = null;
+        const n = NOTE(id);
+        if (n && !String(n.text || '').trim()) {
+          deleteCommentById(id, false);
+          return;
+        }
+        if (apiUrl && dirtyCommentUpserts.has(id)) persist(true);
+        const focusNew = typeof document !== 'undefined' && document.activeElement && document.activeElement.id === 'newText';
+        renderAside(focusNew);
+      }, 0);
+    });
+    $('asideBody').addEventListener('click', ev => {
+      const t = ev && ev.target;
+      if (!t) return;
+      const open = typeof t.closest === 'function' ? t.closest('[data-open]') : null;
+      if (open) {
+        editingId = open.dataset.open;
+        renderAside(false);
+        return;
+      }
+      if (t.dataset && t.dataset.del) {
+        deleteCommentById(t.dataset.del, true);
+        return;
+      }
+      if (t.id === 'qx') {
+        pendingQuote = '';
+        renderAside(true);
+        return;
+      }
+      const go = typeof t.closest === 'function' ? t.closest('[data-go]') : null;
+      if (go) {
+        const n = NOTE(go.dataset.go);
+        if (n) setSel(n.entryId, n.endEntryId || n.entryId, n.entryId);
+      }
+    });
+  }
+
+  // Undo deletion: ALWAYS creates a brand-new unique commentId (never reuses tombstoned old ID!)
+  if ($('toastUndo')) {
+    $('toastUndo').addEventListener('click', () => {
+      if (!lastDeleted) return;
+      const old = lastDeleted;
+      lastDeleted = null;
+      if ($('toast') && $('toast').classList) $('toast').classList.remove('show');
+      const ts = Date.now();
+      const restored = normalizeComment({
+        id: newCommentId(),
+        entryId: old.entryId,
+        endEntryId: old.endEntryId || old.entryId,
+        entryIds: Array.isArray(old.entryIds) && old.entryIds.length ? [...old.entryIds] : idsBetween(old.entryId, old.endEntryId || old.entryId),
+        rangeLabel: old.rangeLabel || rangeLabelFor(old.entryId, old.endEntryId || old.entryId),
+        quote: old.quote || '',
+        status: old.status || '',
+        text: old.text,
+        created: old.created || nowHm(),
+        createdTs: ts,
+        updatedTs: ts,
+      });
+      if (!restored) return;
+      comments.push(restored);
+      dirtyCommentUpserts.set(restored.id, { op: { ...restored }, baseRev: 0, editGen: ++editGenCounter });
       persist(true);
-      render();
-      panelRender();
-      alert('导入完成！');
-    } catch (e) {
-      alert('导入失败：' + e.message);
-    }
-    ev.target.value = '';
-  });
+      refreshCards(restored.entryIds);
+      renderNav();
+      renderAside(false);
+    });
+  }
 
-  $('search').addEventListener('input', render);
-  $('onlyNotes').addEventListener('change', render);
-  $('onlyAudio').addEventListener('change', render);
-  $('onlyCheck').addEventListener('change', render);
-  $('resetFilter').addEventListener('click', () => {
-    active = 'all';
-    $('search').value = '';
-    $('onlyNotes').checked = false;
-    $('onlyAudio').checked = false;
-    $('onlyCheck').checked = false;
-    render();
-  });
+  // Keyboard shortcuts: ↑/↓ change segment, Space play/pause, ←/→ seek ±2s, Esc deselect
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', ev => {
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag && /INPUT|TEXTAREA/.test(tag)) return;
+      if (ev.key === 'Escape' && selA) {
+        setSel(null, null);
+        return;
+      }
+      if (ev.code === 'Space' && isSingle() && canPlayEntry(E(selA))) {
+        if (ev.preventDefault) ev.preventDefault();
+        const sel = typeof getSelection === 'function' ? getSelection() : null;
+        const resolved = resolveSelectionAudioRange(sel, entById);
+        if (resolved && resolved.sameCard && resolved.entryId === selA && resolved.audioRange) {
+          liveSelRange = resolved;
+        }
+        togglePlay(selA);
+        return;
+      }
+      if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && isSingle() && canPlayEntry(E(selA))) {
+        if (ev.preventDefault) ev.preventDefault();
+        seekByDelta(ev.key === 'ArrowRight' ? 2 : -2);
+        return;
+      }
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+      const vis = entries.filter(visible);
+      if (!vis.length) return;
+      if (ev.preventDefault) ev.preventDefault();
+      const step = ev.key === 'ArrowDown' ? 1 : -1;
+      const cur = ev.shiftKey ? selB : selA;
+      let i = vis.findIndex(x => x.id === cur);
+      i = i < 0 ? 0 : Math.max(0, Math.min(vis.length - 1, i + step));
+      if (ev.shiftKey && selA) setSel(selA, vis[i].id, vis[i].id);
+      else setSel(vis[i].id, vis[i].id, vis[i].id);
+    });
+  }
 
-  window.addEventListener('focus', () => {
-    if (apiUrl) pullFromServerNow();
-  });
-  window.addEventListener('visibilitychange', () => {
-    if (!apiUrl) return;
-    if (document.visibilityState === 'hidden') pushToServerNow(true);
-    else if (document.visibilityState === 'visible') pullFromServerNow();
-  });
-  window.addEventListener('pagehide', () => {
-    const store = getSafeLocalStorage();
-    if (store) {
-      try { tabRecovery.markClosed(store, RECOVERY_BUCKET_PREFIX, TAB_INSTANCE_ID, Date.now()); } catch (_) {}
-    }
-    if (apiUrl) pushToServerNow(true);
-  });
-  window.addEventListener('beforeunload', () => {
-    const store = getSafeLocalStorage();
-    if (store) {
-      try { tabRecovery.markClosed(store, RECOVERY_BUCKET_PREFIX, TAB_INSTANCE_ID, Date.now()); } catch (_) {}
-    }
-    if (apiUrl) pushToServerNow(true);
-  });
+  // Lifecycle & cross-tab recovery hooks
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', () => {
+      if (apiUrl) pullFromServerNow();
+    });
+    window.addEventListener('visibilitychange', () => {
+      if (!apiUrl) return;
+      if (document.visibilityState === 'hidden') pushToServerNow(true);
+      else if (document.visibilityState === 'visible') pullFromServerNow();
+    });
+    window.addEventListener('pagehide', () => {
+      const store = getSafeLocalStorage();
+      if (store) {
+        try { tabRecovery.markClosed(store, RECOVERY_BUCKET_PREFIX, TAB_INSTANCE_ID, Date.now()); } catch (_) {}
+      }
+      if (apiUrl) pushToServerNow(true);
+    });
+    window.addEventListener('beforeunload', () => {
+      const store = getSafeLocalStorage();
+      if (store) {
+        try { tabRecovery.markClosed(store, RECOVERY_BUCKET_PREFIX, TAB_INSTANCE_ID, Date.now()); } catch (_) {}
+      }
+      if (apiUrl) pushToServerNow(true);
+    });
+  }
+
   setInterval(() => {
     if (unresolvedConflicts.length > 0 || hasPendingOps()) {
       persistLocalOnly();
     }
   }, 5000);
 
+  // Boot
   initChrome();
   loadLocal();
-  if (drafts['__unselected__'] && drafts['__unselected__'].text) {
-    $('comment').value = drafts['__unselected__'].text;
-    $('status').value = drafts['__unselected__'].status || DEFAULT_STATUS;
-    lastObservedInput = $('comment').value;
-  }
-  refreshStats();
-  updateDraftMeta();
+  renderNav();
+  renderScript(false);
   renderConflictBanner();
-  render();
-  panelRender();
+  renderLegacyDraftBanner();
+  renderAside(false);
+  updateHeaderSaveState();
   detectAndSyncServerOnBoot();
 })();

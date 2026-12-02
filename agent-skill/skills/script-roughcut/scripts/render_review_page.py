@@ -15,11 +15,14 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 ALLOWED_ENTRY_TYPES = {"同期声", "画面", "字幕", "解说"}
 ALLOWED_MODES = {"review", "reference"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+STAMP_SPLIT_RE = re.compile(r"\s*[–—-]\s*")
 
 SCHEMA_EXAMPLE: Dict[str, Any] = {
     "package_id": "myproject-draft_001",
@@ -30,7 +33,7 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
     "version_label": "V1",
     "draft_anchor_id": "draft_001",
     "title": "《示例人物专题》",
-    "version": "V1｜初稿审阅版（独立终审通过）",
+    "version": "V1｜台本审阅版（独立终审通过）",
     "mode": "review",
     "target_range_seconds": [600, 660],
     "duration_status": "within_target",
@@ -65,6 +68,8 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
             "subTitle": "1.1 现场引子",
             "type": "同期声",
             "draftBlockId": "blk_01_01",
+            "source_id": "src_01",
+            "original_file": "A机-广角/C0011.MP4",
             "turns": [
                 {"speaker": "主人公", "text": "大家好，这里就是我每天工作的地方。"}
             ],
@@ -76,7 +81,16 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
             "source": "01_现场介绍_主收声",
             "paragraph": "素材01 · seg_000010..seg_000012",
             "stamp": "00:12.40–00:18.20",
+            "startSeconds": 12.4,
+            "endSeconds": 18.2,
             "exactSeconds": 5.8,
+            "audioSegments": [
+                {
+                    "startSeconds": 12.4,
+                    "endSeconds": 18.2,
+                    "text": "大家好，这里就是我每天工作的地方。",
+                }
+            ],
             "fullSourceText": "  [seg_000009 | 00:09.10–00:12.00 | 编导] 给我们介绍一下吧。\n▶ [seg_000010 | 00:12.40–00:18.20 | 主人公] 大家好，这里就是我每天工作的地方。",
         },
     ],
@@ -84,14 +98,115 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
 
 
 def _safe_inline_json(obj: Any) -> str:
-    """Serialize JSON safely for embedding inside an HTML <script> block."""
+    """Serialize RFC 8259-compliant JSON safely for embedding inside an HTML <script> block."""
     raw = json.dumps(obj, ensure_ascii=False)
     return (
         raw.replace("</", "<\\/")
-        .replace("<!--", "<\\!--")
+        .replace("<!--", "<\\u0021--")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
+
+
+def _strip_token_query_params(url: str) -> str:
+    """Strip any 'token' query parameter (case-insensitive / percent-encoded) from a URL."""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if not parsed.query:
+        return text
+    kept_pairs: List[str] = []
+    for pair in parsed.query.split("&"):
+        if not pair:
+            continue
+        raw_key = pair.split("=", 1)[0]
+        if unquote(raw_key).strip().lower() == "token":
+            continue
+        kept_pairs.append(pair)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "&".join(kept_pairs), parsed.fragment))
+
+
+def _scrub_sensitive_keys(obj: Any) -> Any:
+    """Recursively remove access_token / authorized_* keys and strip token= params from URLs."""
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key_lower = str(k).strip().lower()
+            if key_lower == "access_token" or key_lower.startswith("authorized_"):
+                continue
+            if isinstance(v, str) and (
+                key_lower in ("lan_url", "mdns_url", "local_url")
+                or (v.startswith(("http://", "https://")) and "token" in unquote(v).lower())
+            ):
+                cleaned[k] = _strip_token_query_params(v)
+            else:
+                cleaned[k] = _scrub_sensitive_keys(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_scrub_sensitive_keys(item) for item in obj]
+    return obj
+
+
+def _sanitize_original_file(raw: Any) -> Optional[str]:
+    """Sanitize original_file so no absolute path prefix or parent traversal leaks into offline HTML."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.lower().startswith("file://"):
+        try:
+            text = unquote(urlsplit(text).path)
+        except Exception:
+            pass
+    is_abs_or_unsafe = (
+        text.startswith(("/", "\\", "~"))
+        or bool(WIN_DRIVE_RE.match(text))
+        or ".." in text.replace("\\", "/").split("/")
+    )
+    norm = text.replace("\\", "/")
+    norm = WIN_DRIVE_RE.sub("", norm)
+    parts = [seg.strip() for seg in norm.split("/") if seg.strip() and seg.strip() not in (".", "..")]
+    if not parts:
+        return None
+    if is_abs_or_unsafe:
+        tail = parts[-2:] if len(parts) >= 2 else parts[-1:]
+        if len(tail) == 2 and tail[0].lower() in ("users", "volumes", "home"):
+            tail = tail[-1:]
+        return "/".join(tail)
+    return "/".join(parts)
+
+
+def _parse_timecode_to_seconds(raw: str) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    try:
+        if len(parts) == 2:
+            sec = int(parts[0]) * 60 + float(parts[1])
+        elif len(parts) == 3:
+            sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        else:
+            return None
+    except ValueError:
+        return None
+    return round(sec, 3) if sec >= 0 else None
+
+
+def _parse_stamp_range(stamp: Any) -> Optional[Tuple[float, float]]:
+    text = str(stamp or "").strip()
+    if not text:
+        return None
+    parts = STAMP_SPLIT_RE.split(text)
+    if len(parts) != 2:
+        return None
+    start = _parse_timecode_to_seconds(parts[0])
+    end = _parse_timecode_to_seconds(parts[1])
+    if start is None or end is None or end < start:
+        return None
+    return start, end
 
 
 def _short_draft_id(draft_id: str) -> str:
@@ -247,6 +362,75 @@ def normalize_and_validate(
         elif etype == "同期声":
             ecopy["exactSeconds"] = 0.0
 
+        # Optional audio/source metadata (all backward-compatible)
+        if "source_id" in ecopy:
+            raw_sid = ecopy.get("source_id")
+            if raw_sid is None or str(raw_sid).strip() == "":
+                ecopy.pop("source_id", None)
+            else:
+                ecopy["source_id"] = str(raw_sid).strip()
+
+        if "original_file" in ecopy:
+            sanitized_orig = _sanitize_original_file(ecopy.get("original_file"))
+            if sanitized_orig is None:
+                ecopy.pop("original_file", None)
+            else:
+                ecopy["original_file"] = sanitized_orig
+
+        has_start = ecopy.get("startSeconds") is not None
+        has_end = ecopy.get("endSeconds") is not None
+        if has_start or has_end:
+            if not (has_start and has_end):
+                raise ValueError(f"Entry {eid!r}: 'startSeconds' and 'endSeconds' must both be provided.")
+            s_val = float(ecopy["startSeconds"])
+            e_val = float(ecopy["endSeconds"])
+            if s_val < 0 or e_val < s_val:
+                raise ValueError(
+                    f"Entry {eid!r}: invalid startSeconds/endSeconds range ({s_val}, {e_val})."
+                )
+            ecopy["startSeconds"] = round(s_val, 3)
+            ecopy["endSeconds"] = round(e_val, 3)
+        elif ecopy.get("stamp"):
+            derived_range = _parse_stamp_range(ecopy.get("stamp"))
+            if derived_range is not None:
+                ecopy["startSeconds"], ecopy["endSeconds"] = derived_range
+
+        if "audioSegments" in ecopy and ecopy["audioSegments"] is not None:
+            raw_segs = ecopy["audioSegments"]
+            if not isinstance(raw_segs, list):
+                raise ValueError(f"Entry {eid!r}: 'audioSegments' must be a list.")
+            norm_segs: List[Dict[str, Any]] = []
+            prev_start = -1.0
+            for seg_idx, seg in enumerate(raw_segs):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"Entry {eid!r}: audioSegments[{seg_idx}] must be an object.")
+                if seg.get("startSeconds") is None or seg.get("endSeconds") is None:
+                    raise ValueError(
+                        f"Entry {eid!r}: audioSegments[{seg_idx}] requires startSeconds and endSeconds."
+                    )
+                ss = float(seg["startSeconds"])
+                se = float(seg["endSeconds"])
+                if ss < 0 or se < ss:
+                    raise ValueError(
+                        f"Entry {eid!r}: audioSegments[{seg_idx}] has invalid range ({ss}, {se})."
+                    )
+                if ss < prev_start:
+                    raise ValueError(
+                        f"Entry {eid!r}: audioSegments must be ordered by non-decreasing startSeconds."
+                    )
+                prev_start = ss
+                seg_rec: Dict[str, Any] = {
+                    "startSeconds": round(ss, 3),
+                    "endSeconds": round(se, 3),
+                }
+                if seg.get("text") is not None:
+                    seg_rec["text"] = str(seg["text"])
+                norm_segs.append(seg_rec)
+            ecopy["audioSegments"] = norm_segs
+
+        if "nonContiguousAudio" in ecopy:
+            ecopy["nonContiguousAudio"] = bool(ecopy["nonContiguousAudio"])
+
         sec_obj = sec_by_id[chapter]
         if etype in ("同期声", "解说"):
             d_val = float(ecopy.get("exactSeconds") or 0.0)
@@ -328,8 +512,11 @@ def normalize_and_validate(
         out["version_badge"] = _short_draft_id(did)
 
     if lan_url:
-        out["lan_url"] = lan_url
+        cleaned_lan = _strip_token_query_params(lan_url)
+        if cleaned_lan:
+            out["lan_url"] = cleaned_lan
 
+    out = _scrub_sensitive_keys(out)
     return out
 
 
