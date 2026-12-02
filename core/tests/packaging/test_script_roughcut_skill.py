@@ -2640,10 +2640,10 @@ def test_serve_review_audio_contract_snapshot_meta_range_isolation_and_hotswap(
         assert st1.returncode == 0, st1.stderr
         i1 = json.loads(st1.stdout)
         origin = f"http://127.0.0.1:{i1['port']}"
-        # Create a marker file inside session audio_cache to verify stop cleans it up
+        # Create an owned clip marker file inside session audio_cache to verify stop cleans it up
         cache_dir = reg / "audio_cache" / srv_mod._stable_id_slug("sess_hs_aud", "default")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / "dummy.m4a").write_bytes(b"cache")
+        (cache_dir / "rcclip_s01_001_000000000001.m4a").write_bytes(b"cache")
 
         # Hot-swap to V2 WITHOUT repeating --project -> must inherit project_dir
         st2 = _run_py(
@@ -2929,6 +2929,36 @@ def test_audio_cache_symlink_fail_closed_and_scoped_lru_eviction(tmp_path: Path,
     assert symlink_clip.is_symlink(), "Symlink inside cache dir must NEVER be unlinked or followed"
     assert orig_media.is_file() and orig_media.read_bytes() == b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE"
 
+    # 4. Round 2 P0: Bidirectional path isolation rejects cache dir that is an ANCESTOR of mapped media dir
+    nested_media = cache_root / "nested_user_media"
+    nested_media.mkdir()
+    nested_footage = nested_media / "CAM_A_ORIG.mp4"
+    nested_footage.write_bytes(b"NESTED_ORIGINAL_FOOTAGE_MUST_SURVIVE")
+    with pytest.raises(ValueError, match="Refusing to place"):
+        srv_mod._assert_audio_cache_safe(
+            cache_root.parent,
+            cache_root,
+            pkg_dir,
+            project_dir=None,
+            media_dirs=[nested_media],
+        )
+
+    # 5. Round 2 P0: _cleanup_owned_audio_cache (used by `stop`) deletes ONLY rcclip_* & .rcclip_*.tmp, NEVER non-owned media or non-empty dirs
+    owned_tmp = pkg_dir / ".rcclip_s01_002_000000000002_abcdef12.tmp"
+    owned_tmp.write_bytes(b"TMP")
+    empty_pkg_dir = cache_root / "pkg_empty"
+    empty_pkg_dir.mkdir()
+    empty_pkg_clip = empty_pkg_dir / "rcclip_s01_009_000000000009.m4a"
+    empty_pkg_clip.write_bytes(b"CLIP")
+
+    srv_mod._cleanup_owned_audio_cache(cache_root.parent, cache_root)
+    assert not new_clip.exists() and not owned_tmp.exists() and not empty_pkg_clip.exists()
+    assert not empty_pkg_dir.exists(), "Empty package cache dir should be removed via rmdir"
+    assert foreign_file.is_file(), "Non-owned footage inside cache dir must survive stop cleanup"
+    assert foreign_m4a.is_file(), "Non-owned .m4a inside cache dir must survive stop cleanup"
+    assert nested_footage.is_file() and nested_footage.read_bytes() == b"NESTED_ORIGINAL_FOOTAGE_MUST_SURVIVE"
+    assert orig_media.is_file() and orig_media.read_bytes() == b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE"
+
 
 def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(tmp_path: Path) -> None:
     """Finding #2 [P0] + [P1 #6]: Recursive list/string token scrubbing and /download/html original_file sanitization."""
@@ -2938,6 +2968,8 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
     data["intro_summary"] = [
         "请勿分享 http://192.168.1.5:8765/?token=SECRET_INTRO_TOK&keep=1 授权地址",
         "备用 https://studio.local:8765/review?a=1&token=SECRET_SECOND_TOK",
+        "HTML实体 http://192.168.1.5:8765/?view=1&amp;token=SECRET_ENTITY_TOK&amp;keep2=2",
+        "数值实体 http://192.168.1.5:8765/?view=1&#38;token=SECRET_NUM_ENT_TOK",
     ]
     data["footer_notes"] = ["日志地址 http://10.0.0.2:8765/api/state?token=SECRET_FOOTER_TOK"]
     data["access_token"] = "TOP_LEVEL_SECRET"
@@ -2950,12 +2982,21 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
     assert r_ren.returncode == 0, r_ren.stderr
     rendered = out_html.read_text(encoding="utf-8")
 
-    for secret in ("SECRET_INTRO_TOK", "SECRET_SECOND_TOK", "SECRET_FOOTER_TOK", "SECRET_DEEP_TOK", "TOP_LEVEL_SECRET"):
+    for secret in (
+        "SECRET_INTRO_TOK",
+        "SECRET_SECOND_TOK",
+        "SECRET_ENTITY_TOK",
+        "SECRET_NUM_ENT_TOK",
+        "SECRET_FOOTER_TOK",
+        "SECRET_DEEP_TOK",
+        "TOP_LEVEL_SECRET",
+    ):
         assert secret not in rendered, f"Rendered HTML leaked token {secret}"
     assert "keep=1" in rendered
     assert "a=1" in rendered
+    assert "keep2=2" in rendered
 
-    # Legacy/historical HTML snapshot with BOTH list-embedded token AND raw Unix/Windows/UNC original_file paths
+    # Legacy/historical HTML snapshot with BOTH list-embedded token, HTML-entity <a href>, AND raw Unix/Windows/UNC original_file paths
     unix_abs = "/home/example/shoot/CamA/C0001.MP4"
     win_abs = "D:\\Shoot\\CamB\\B0002.MP4"
     unc_abs = "//fileserver/share/CamC/C0003.MP4"
@@ -2964,7 +3005,10 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
         "version": "V1",
         "mode": "review",
         "package_id": "pkg-legacy-snap",
-        "intro_summary": ["历史链接 http://192.168.1.5:8765/?token=LEGACY_LIST_SECRET"],
+        "intro_summary": [
+            "历史链接 http://192.168.1.5:8765/?token=LEGACY_LIST_SECRET",
+            "实体链接 http://192.168.1.5:8765/?view=1&amp;token=LEGACY_ENTITY_LIST_SECRET",
+        ],
         "lan_url": "http://192.168.1.5:8765/?token=LEGACY_LAN_SECRET",
         "sections": [{"id": "S01", "title": "第一章"}],
         "entries": [
@@ -2975,6 +3019,8 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
     }
     legacy_html = (
         "<!DOCTYPE html><html><head><title>t</title></head><body>\n"
+        '<a href="http://192.168.1.5:8765/?view=1&amp;token=LEGACY_HREF_AMP_SECRET&amp;ok=1">打开</a>\n'
+        '<a href="/review?view=2&amp;&#116;oken=LEGACY_HREF_NUM_SECRET">相对</a>\n'
         "<script>\n"
         f"const DATA = {json.dumps(legacy_data, ensure_ascii=False)};\n"
         "</script>\n</body></html>"
@@ -2982,8 +3028,15 @@ def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(
 
     sanitized_bytes = srv_mod._sanitize_html_for_download(legacy_html)
     sanitized_text = sanitized_bytes.decode("utf-8")
-    assert "LEGACY_LIST_SECRET" not in sanitized_text
-    assert "LEGACY_LAN_SECRET" not in sanitized_text
+    for leak in (
+        "LEGACY_LIST_SECRET",
+        "LEGACY_ENTITY_LIST_SECRET",
+        "LEGACY_LAN_SECRET",
+        "LEGACY_HREF_AMP_SECRET",
+        "LEGACY_HREF_NUM_SECRET",
+    ):
+        assert leak not in sanitized_text, f"/download/html leaked token {leak}"
+    assert "ok=1" in sanitized_text
     assert "/home/example" not in sanitized_text
     assert "D:\\\\Shoot" not in sanitized_text and "D:\\Shoot" not in sanitized_text
     assert "fileserver" not in sanitized_text
@@ -3032,7 +3085,19 @@ def test_strict_rfc9110_byte_range_rejects_signed_offsets(tmp_path: Path) -> Non
     """Finding #8 [P2]: Strict RFC 9110 byte range parser rejects signed/whitespace offsets with HTTP 416."""
     srv_mod = _load_module("serve_review_range_strict", SERVE_SCRIPT)
 
-    for bad_hdr in ("bytes=+2-+4", "bytes=+0-5", "bytes=0-+5", "bytes= 0-5", "bytes=0 -5", "bytes=-+4", "bytes=a-b"):
+    huge_num = "9" * 5000
+    for bad_hdr in (
+        "bytes=+2-+4",
+        "bytes=+0-5",
+        "bytes=0-+5",
+        "bytes= 0-5",
+        "bytes=0 -5",
+        "bytes=-+4",
+        "bytes=a-b",
+        f"bytes={huge_num}-",
+        f"bytes=0-{huge_num}",
+        f"bytes=-{huge_num}",
+    ):
         status, rng = srv_mod._parse_single_byte_range(bad_hdr, 100)
         assert status == "unsatisfiable" and rng is None, f"Header {bad_hdr!r} must be unsatisfiable, got {(status, rng)}"
 
@@ -3414,6 +3479,46 @@ const flush = () => new Promise(r => setTimeout(r, 15));
   const persistedImp = JSON.parse(sharedStorage.get('rc_script_review:pkg-r1:imported_drafts') || '{}');
   if (Object.keys(persistedImp).length !== 0) {
     throw new Error('Finding #4: persisted imported_drafts must be empty after ack: ' + JSON.stringify(persistedImp));
+  }
+
+  // --- Round 2 P1: Importing a 2nd legacy draft for the SAME entryId while 1st convert is in-flight MUST NOT be wiped by 1st ack ---
+  const r2Storage = new Map();
+  const h4c = createHarness({ protocol: 'http:', data: baseData, storageMap: r2Storage, deferPost: true });
+  await flush();
+  h4c.elements.get('fileImport').dispatch('change', {
+    target: {
+      files: [{ text: () => Promise.resolve(JSON.stringify({ package_id: 'pkg-r1', comments: [], drafts: { 'S01-001': { text: '第一份导入旧稿', status: '', quote: '' } } })) }],
+      value: 'imp1.json',
+    },
+  });
+  await flush();
+  // Start converting 1st draft (POST is deferred/in-flight)
+  h4c.elements.get('legacyDraftBanner').dispatch('click', {
+    target: { closest: sel => (sel === '[data-convert-draft]' ? { dataset: { convertDraft: 'S01-001', draftSource: 'imported' } } : null) },
+  });
+  // While 1st convert is still awaiting server ack, import a 2nd JSON with a DIFFERENT legacy draft on the SAME entryId!
+  h4c.elements.get('fileImport').dispatch('change', {
+    target: {
+      files: [{ text: () => Promise.resolve(JSON.stringify({ package_id: 'pkg-r1', comments: [], drafts: { 'S01-001': { text: '第二份新导入旧稿', status: '', quote: '' } } })) }],
+      value: 'imp2.json',
+    },
+  });
+  await flush();
+  // Resolve 1st convert ack -> ONLY 1st draft clears, 2nd draft MUST remain visible AND persisted!
+  if (!h4c.deferredPostResolvers.length) throw new Error('Round 2 P1 setup: expected deferred POST for 1st draft');
+  h4c.deferredPostResolvers.shift()();
+  await flush();
+  if (!h4c.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Round 2 P1 failed: 1st ack hid banner and dropped 2nd imported draft!');
+  }
+  const r2BannerHtml = h4c.elements.get('legacyDraftList').innerHTML;
+  if (!r2BannerHtml.includes('第二份新导入旧稿') || r2BannerHtml.includes('第一份导入旧稿')) {
+    throw new Error('Round 2 P1 failed: unexpected banner after 1st ack: ' + r2BannerHtml);
+  }
+  const r2Persisted = JSON.parse(r2Storage.get('rc_script_review:pkg-r1:imported_drafts') || '{}');
+  const r2Vals = Object.values(r2Persisted);
+  if (r2Vals.length !== 1 || r2Vals[0].text !== '第二份新导入旧稿') {
+    throw new Error('Round 2 P1 failed: 2nd imported draft not preserved in localStorage: ' + JSON.stringify(r2Persisted));
   }
 
   // --- Finding #7: Stale loadedmetadata ignored after card switch and Escape ---

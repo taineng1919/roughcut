@@ -1508,16 +1508,56 @@
   }
 
   /* ---------- Legacy Drafts (3-Path Safe Explicit Transition) ---------- */
+  function newImportedDraftId() {
+    return 'imp_' + Date.now().toString(36) + '_' + (++editGenCounter) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function normalizeImportedLegacyDrafts(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [k, dv] of Object.entries(raw)) {
+      if (!dv || typeof dv !== 'object' || !String(dv.text || '').trim()) continue;
+      const entryId = String(dv.entryId || k);
+      const importId = String(dv.importId || k);
+      const rec = {
+        importId,
+        entryId,
+        text: String(dv.text),
+        status: String(dv.status || ''),
+        quote: String(dv.quote || ''),
+      };
+      if (dv.pendingCommentId) rec.pendingCommentId = String(dv.pendingCommentId);
+      out[importId] = rec;
+    }
+    return out;
+  }
+
+  function resolveImportedDraftKey(keyOrEntryId) {
+    if (Object.prototype.hasOwnProperty.call(importedLegacyDrafts, keyOrEntryId)) {
+      return keyOrEntryId;
+    }
+    let fallbackConverting = null;
+    for (const [impKey, dv] of Object.entries(importedLegacyDrafts || {})) {
+      if (!dv || !String(dv.text || '').trim()) continue;
+      const eid = String(dv.entryId || impKey);
+      if (eid === keyOrEntryId) {
+        if (!isLegacyDraftConverting(impKey, 'imported', dv)) return impKey;
+        if (!fallbackConverting) fallbackConverting = impKey;
+      }
+    }
+    return fallbackConverting;
+  }
+
   function getAllLegacyDrafts() {
     const list = [];
     for (const [ek, dv] of Object.entries(drafts || {})) {
       if (dv && String(dv.text || '').trim()) {
-        list.push({ entryId: ek, source: apiUrl ? 'server' : 'offline', draft: dv });
+        list.push({ key: ek, entryId: ek, source: apiUrl ? 'server' : 'offline', draft: dv });
       }
     }
-    for (const [ek, dv] of Object.entries(importedLegacyDrafts || {})) {
+    for (const [impKey, dv] of Object.entries(importedLegacyDrafts || {})) {
       if (dv && String(dv.text || '').trim()) {
-        list.push({ entryId: ek, source: 'imported', draft: dv });
+        list.push({ key: impKey, entryId: String(dv.entryId || impKey), source: 'imported', draft: dv });
       }
     }
     // Sort current selection first
@@ -1529,14 +1569,14 @@
     return list;
   }
 
-  function isLegacyDraftConverting(entryId, source, draftObj) {
-    const key = `${source}:${entryId}`;
+  function isLegacyDraftConverting(draftKey, source, draftObj) {
+    const key = `${source}:${draftKey}`;
     if (convertingLegacyKeys.has(key)) return true;
     if (source === 'imported') {
       const pid = draftObj && draftObj.pendingCommentId ? String(draftObj.pendingCommentId) : '';
       if (pid && (pendingImportedConverts.has(pid) || dirtyCommentUpserts.has(pid))) return true;
     } else if (source === 'server') {
-      if (dirtyDraftConverts.has(entryId)) return true;
+      if (dirtyDraftConverts.has(draftKey)) return true;
     }
     return false;
   }
@@ -1557,13 +1597,13 @@
       $('legacyDraftList').innerHTML = list.map(item => {
         const label = IDX.has(item.entryId) ? rangeLabelFor(item.entryId, item.entryId) : item.entryId;
         const srcTag = item.source === 'imported' ? '导入旧草稿' : (item.source === 'server' ? '历史存档草稿' : '本地旧草稿');
-        const busy = isLegacyDraftConverting(item.entryId, item.source, item.draft);
+        const busy = isLegacyDraftConverting(item.key, item.source, item.draft);
         return `<div class="legacy-item">
           <div class="legacy-item-head"><span>${esc(label)} · ${esc(srcTag)}</span></div>
           <div class="legacy-item-text">${esc(item.draft.text)}</div>
           <div class="legacy-item-actions">
-            <button type="button" class="btn small primary" data-convert-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}"${busy ? ' disabled' : ''}>${busy ? '转存中…' : `转为正式${NOUN}`}</button>
-            <button type="button" class="btn small" data-discard-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}"${busy ? ' disabled' : ''}>丢弃草稿</button>
+            <button type="button" class="btn small primary" data-convert-draft="${esc(item.key)}" data-draft-source="${esc(item.source)}"${busy ? ' disabled' : ''}>${busy ? '转存中…' : `转为正式${NOUN}`}</button>
+            <button type="button" class="btn small" data-discard-draft="${esc(item.key)}" data-draft-source="${esc(item.source)}"${busy ? ' disabled' : ''}>丢弃草稿</button>
           </div>
         </div>`;
       }).join('');
@@ -1571,15 +1611,18 @@
     banner.classList.add('show');
   }
 
-  function convertLegacyDraft(entryId, source) {
-    const targetEntryId = IDX.has(entryId) ? entryId : (selA || (entries[0] ? entries[0].id : entryId));
+  function convertLegacyDraft(keyOrEntryId, source) {
     const ts = Date.now();
     const created = nowHm();
 
     if (source === 'imported') {
-      const dv = importedLegacyDrafts[entryId];
+      const impKey = resolveImportedDraftKey(keyOrEntryId);
+      if (!impKey) return;
+      const dv = importedLegacyDrafts[impKey];
       if (!dv || !String(dv.text || '').trim()) return;
-      if (isLegacyDraftConverting(entryId, 'imported', dv)) return;
+      if (isLegacyDraftConverting(impKey, 'imported', dv)) return;
+      const rawEntryId = String(dv.entryId || impKey);
+      const targetEntryId = IDX.has(rawEntryId) ? rawEntryId : (selA || (entries[0] ? entries[0].id : rawEntryId));
       const cid = dv.pendingCommentId || newCommentId();
       const commentObj = normalizeComment({
         id: cid,
@@ -1597,12 +1640,12 @@
       if (!NOTE(cid)) comments.push(commentObj);
       if (apiUrl) {
         dv.pendingCommentId = cid;
-        convertingLegacyKeys.add('imported:' + entryId);
+        convertingLegacyKeys.add('imported:' + impKey);
         dirtyCommentUpserts.set(cid, { op: { ...commentObj }, baseRev: 0, editGen: ++editGenCounter });
-        pendingImportedConverts.set(cid, entryId);
+        pendingImportedConverts.set(cid, impKey);
         persist(true);
       } else {
-        delete importedLegacyDrafts[entryId];
+        delete importedLegacyDrafts[impKey];
         persist(false);
       }
       renderNav();
@@ -1613,6 +1656,8 @@
       return;
     }
 
+    const entryId = keyOrEntryId;
+    const targetEntryId = IDX.has(entryId) ? entryId : (selA || (entries[0] ? entries[0].id : entryId));
     const dv = drafts[entryId];
     if (!dv || !String(dv.text || '').trim()) return;
     if (isLegacyDraftConverting(entryId, source, dv)) return;
@@ -1668,17 +1713,20 @@
     toast(`已转为正式${NOUN}`);
   }
 
-  function discardLegacyDraft(entryId, source) {
+  function discardLegacyDraft(keyOrEntryId, source) {
     if (source === 'imported') {
-      const dv = importedLegacyDrafts[entryId];
-      if (dv && isLegacyDraftConverting(entryId, 'imported', dv)) return;
-      convertingLegacyKeys.delete('imported:' + entryId);
-      delete importedLegacyDrafts[entryId];
+      const impKey = resolveImportedDraftKey(keyOrEntryId);
+      if (!impKey) return;
+      const dv = importedLegacyDrafts[impKey];
+      if (dv && isLegacyDraftConverting(impKey, 'imported', dv)) return;
+      convertingLegacyKeys.delete('imported:' + impKey);
+      delete importedLegacyDrafts[impKey];
       persistLocalOnly();
       renderLegacyDraftBanner();
       toast('已丢弃该条导入旧草稿');
       return;
     }
+    const entryId = keyOrEntryId;
     const baseRev = currentDraftServerRev(entryId);
     convertingLegacyKeys.delete('server:' + entryId);
     delete drafts[entryId];
@@ -1914,7 +1962,9 @@
     } catch (_) {}
     try {
       const imp = JSON.parse(store.getItem(IMPORTED_DRAFT_KEY) || '{}');
-      if (imp && typeof imp === 'object' && !Array.isArray(imp)) importedLegacyDrafts = imp;
+      if (imp && typeof imp === 'object' && !Array.isArray(imp)) {
+        importedLegacyDrafts = normalizeImportedLegacyDrafts(imp);
+      }
     } catch (_) {}
     try {
       const del = JSON.parse(store.getItem(DEL_KEY) || '[]');
@@ -2127,7 +2177,10 @@
         convertingLegacyKeys.delete('imported:' + origKey);
         if (!conflictedCommentIds.has(cid)) {
           pendingImportedConverts.delete(cid);
-          delete importedLegacyDrafts[origKey];
+          const curDraft = importedLegacyDrafts[origKey];
+          if (curDraft && curDraft.pendingCommentId === cid) {
+            delete importedLegacyDrafts[origKey];
+          }
         }
       }
     }
@@ -2593,8 +2646,27 @@
 
     if (legacyCount > 0) {
       if (apiUrl) {
-        // Online mode: isolate imported legacy drafts so they NEVER overwrite server state.drafts
-        Object.assign(importedLegacyDrafts, legacyDraftMap);
+        // Online mode: isolate each imported legacy draft by unique importId so concurrent imports never overwrite in-flight conversions
+        for (const [ek, dv] of Object.entries(legacyDraftMap)) {
+          const duplicateIdle = Object.entries(importedLegacyDrafts).some(([impKey, cur]) => (
+            cur
+            && String(cur.entryId || impKey) === ek
+            && String(cur.text || '') === String(dv.text || '')
+            && String(cur.status || '') === String(dv.status || '')
+            && String(cur.quote || '') === String(dv.quote || '')
+            && !isLegacyDraftConverting(impKey, 'imported', cur)
+          ));
+          if (!duplicateIdle) {
+            const impKey = newImportedDraftId();
+            importedLegacyDrafts[impKey] = {
+              importId: impKey,
+              entryId: ek,
+              text: String(dv.text),
+              status: String(dv.status || ''),
+              quote: String(dv.quote || ''),
+            };
+          }
+        }
       } else {
         Object.assign(drafts, legacyDraftMap);
       }

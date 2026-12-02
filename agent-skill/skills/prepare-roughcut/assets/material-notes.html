@@ -814,17 +814,34 @@ function closeTagCtxMenu(){
 }
 
 /* Audio-driven Sync Group Main/Aux Resolver */
+function columnSlotId(colIdx){
+  const col=p&&Array.isArray(p.columns)?p.columns[colIdx]:null;
+  if(col&&typeof col.id==='string'&&col.id.trim())return col.id.trim();
+  return 'c'+(colIdx+1);
+}
+
 function ensureSyncSides(g,proj){
   const assets=(proj&&proj.assets)||[];
   const byId=function(id){return assets.find(function(a){return a.asset_id===id})};
   if(!Array.isArray(g.camera_sides)||!g.camera_sides.length){
     g.camera_sides=[];
-    if(Array.isArray(g.main_asset_ids)&&g.main_asset_ids.length)g.camera_sides.push(g.main_asset_ids.slice());
-    if(Array.isArray(g.aux_asset_ids)&&g.aux_asset_ids.length)g.camera_sides.push(g.aux_asset_ids.slice());
+    g.camera_side_cols=[];
+    if(Array.isArray(g.main_asset_ids)&&g.main_asset_ids.length){g.camera_sides.push(g.main_asset_ids.slice());g.camera_side_cols.push(null)}
+    if(Array.isArray(g.aux_asset_ids)&&g.aux_asset_ids.length){g.camera_sides.push(g.aux_asset_ids.slice());g.camera_side_cols.push(null)}
   }
-  g.camera_sides=g.camera_sides
-    .map(function(side){return Array.isArray(side)?Array.from(new Set(side.filter(function(id){return !!byId(id)}))):[]})
-    .filter(function(side){return side.length>0});
+  const prevCols=Array.isArray(g.camera_side_cols)?g.camera_side_cols:[];
+  const nextSides=[];
+  const nextCols=[];
+  g.camera_sides.forEach(function(side,idx){
+    const cleaned=Array.isArray(side)?Array.from(new Set(side.filter(function(id){return !!byId(id)}))):[];
+    if(cleaned.length>0){
+      nextSides.push(cleaned);
+      const colId=typeof prevCols[idx]==='string'&&prevCols[idx].trim()?prevCols[idx].trim():null;
+      nextCols.push(colId);
+    }
+  });
+  g.camera_sides=nextSides;
+  g.camera_side_cols=nextCols;
 }
 
 function reconcileSyncGroup(g,proj,announce){
@@ -1392,7 +1409,18 @@ function removeAssetFromSync(assetId){
       g.main_asset_ids=(g.main_asset_ids||[]).filter(function(x){return x!==assetId});
       g.aux_asset_ids=(g.aux_asset_ids||[]).filter(function(x){return x!==assetId});
       if(Array.isArray(g.camera_sides)){
-        g.camera_sides=g.camera_sides.map(function(side){return side.filter(function(x){return x!==assetId})}).filter(function(side){return side.length>0});
+        const prevCols=Array.isArray(g.camera_side_cols)?g.camera_side_cols:[];
+        const keptSides=[];
+        const keptCols=[];
+        g.camera_sides.forEach(function(side,idx){
+          const filtered=side.filter(function(x){return x!==assetId});
+          if(filtered.length>0){
+            keptSides.push(filtered);
+            keptCols.push(typeof prevCols[idx]==='string'&&prevCols[idx].trim()?prevCols[idx].trim():null);
+          }
+        });
+        g.camera_sides=keptSides;
+        g.camera_side_cols=keptCols;
       }
       if((!g.main_asset_ids.length&&!g.aux_asset_ids.length)||(Array.isArray(g.camera_sides)&&g.camera_sides.length<2)){
         g.main_asset_ids.concat(g.aux_asset_ids).forEach(function(remId){
@@ -1762,6 +1790,8 @@ function doSyncBind(){
     if(sharedContent)g.content_label=sharedContent;
     const claimedSideIdx=new Set();
     const resolvedTargets=new Array(info.sides.length).fill(-1);
+    const sideSlotIds=info.sides.map(function(s){return columnSlotId(s.colIdx)});
+    // Pass 1: exact existing asset membership in a side
     info.sides.forEach(function(s,si){
       const idx=g.camera_sides.findIndex(function(side,idx2){
         return !claimedSideIdx.has(idx2)&&s.ids.some(function(id){return side.includes(id)});
@@ -1769,8 +1799,22 @@ function doSyncBind(){
       if(idx>=0){
         claimedSideIdx.add(idx);
         resolvedTargets[si]=idx;
+        if(!g.camera_side_cols[idx])g.camera_side_cols[idx]=sideSlotIds[si];
       }
     });
+    // Pass 2: explicit UI camera column slot ID match (immune to card-folder switches or shared root)
+    info.sides.forEach(function(s,si){
+      if(resolvedTargets[si]>=0)return;
+      const sColId=sideSlotIds[si];
+      const idx=g.camera_sides.findIndex(function(side,idx2){
+        return !claimedSideIdx.has(idx2)&&g.camera_side_cols[idx2]&&g.camera_side_cols[idx2]===sColId;
+      });
+      if(idx>=0){
+        claimedSideIdx.add(idx);
+        resolvedTargets[si]=idx;
+      }
+    });
+    // Pass 3: legacy JSON fallback ONLY for sides without recorded camera_side_cols
     info.sides.forEach(function(s,si){
       if(resolvedTargets[si]>=0)return;
       const col=p.columns[s.colIdx];
@@ -1779,7 +1823,7 @@ function doSyncBind(){
         const sharedFolderCols=p.columns.filter(function(c){return c.folder===col.folder}).length;
         if(sharedFolderCols===1){
           matched=g.camera_sides.findIndex(function(side,idx2){
-            return !claimedSideIdx.has(idx2)&&side.some(function(eid){return assetInColumnFolder(assetById(eid),col)});
+            return !claimedSideIdx.has(idx2)&&!g.camera_side_cols[idx2]&&side.some(function(eid){return assetInColumnFolder(assetById(eid),col)});
           });
         }
       }
@@ -1796,7 +1840,7 @@ function doSyncBind(){
           });
           if(!claimedHasDir){
             matched=g.camera_sides.findIndex(function(side,idx2){
-              return !claimedSideIdx.has(idx2)&&side.some(function(eid){
+              return !claimedSideIdx.has(idx2)&&!g.camera_side_cols[idx2]&&side.some(function(eid){
                 const ea=assetById(eid);return ea&&parent(ea.relative_path)===targetDir;
               });
             });
@@ -1806,11 +1850,16 @@ function doSyncBind(){
       if(matched>=0){
         claimedSideIdx.add(matched);
         resolvedTargets[si]=matched;
+        if(!g.camera_side_cols[matched])g.camera_side_cols[matched]=sideSlotIds[si];
       }
     });
     info.sides.forEach(function(s,si){
       let targetSide=resolvedTargets[si]>=0?g.camera_sides[resolvedTargets[si]]:null;
-      if(!targetSide){targetSide=[];g.camera_sides.push(targetSide)}
+      if(!targetSide){
+        targetSide=[];
+        g.camera_sides.push(targetSide);
+        g.camera_side_cols.push(sideSlotIds[si]);
+      }
       s.ids.forEach(function(id){
         const a=assetById(id);if(!a)return;
         if(a.sync_group_id&&a.sync_group_id!==g.group_id)removeAssetFromSync(id);
@@ -1834,6 +1883,7 @@ function doSyncBind(){
       kind:'pair',
       content_label:sharedContent,
       camera_sides:info.sides.map(function(s){return s.ids.slice()}),
+      camera_side_cols:info.sides.map(function(s){return columnSlotId(s.colIdx)}),
       main_asset_ids:[],
       aux_asset_ids:[],
       note:note
@@ -2256,7 +2306,9 @@ $('add-col').onclick=function(){
   const opts=leaf.length?leaf:allOpts.filter(function(o){return o.value!=='__ALL__'}).map(function(o){return o.value});
   const used=new Set(p.columns.map(function(c){return c.folder}));
   const pick=opts.find(function(x){return !used.has(x)})||opts[0]||'__ALL__';
-  p.columns.push({id:'c'+Date.now(),folder:pick,sort:'date_asc',filter:'all',query:'',sel:[]});
+  const usedIds=new Set(p.columns.map(function(c){return c.id}));
+  const nextId=['c1','c2','c3'].find(function(x){return !usedIds.has(x)})||('c'+(p.columns.length+1));
+  p.columns.push({id:nextId,folder:pick,sort:'date_asc',filter:'all',query:'',sel:[]});
   save();renderColumns();
   toast('已新增 机位 '+p.columns.length);
 };

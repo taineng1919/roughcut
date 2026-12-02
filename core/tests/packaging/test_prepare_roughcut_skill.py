@@ -1384,7 +1384,7 @@ function extractFn(src, name) {
 }
 
 const fns = [
-  'parent', 'makeFolders', 'analyzeSelection', 'assetInColumnFolder',
+  'parent', 'makeFolders', 'analyzeSelection', 'assetInColumnFolder', 'columnSlotId',
   'ensureSyncSides', 'reconcileSyncGroup', 'removeAssetFromSync', 'nextSyncNo', 'doSyncBind',
 ].map(n => extractFn(scriptSrc, n)).join('\n');
 
@@ -1414,7 +1414,7 @@ function makeProj(colFolders) {
     project_id: 'proj_append',
     root_name: 'shoot_root',
     sync_groups: [],
-    columns: colFolders.map(f => ({ folder: f, sel: [] })),
+    columns: colFolders.map((f, idx) => ({ id: 'c' + (idx + 1), folder: f, sel: [] })),
     assets: [
       { asset_id: 'a1', relative_path: 'Cam1/A001.mp4', filename: 'A001.mp4', camera_stem: 'A001', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
       { asset_id: 'b1', relative_path: 'Cam2/B001.mp4', filename: 'B001.mp4', camera_stem: 'B001', role: 'unassigned', sync_group_id: null, is_audio_main: true, content_label: '', user_note: '' },
@@ -1462,7 +1462,7 @@ if (JSON.stringify(g1.camera_sides) !== JSON.stringify([['a1'], ['b1', 'b2'], ['
   throw new Error('Distinct 3rd camera failed to create 3rd side: ' + JSON.stringify(g1.camera_sides));
 }
 
-// Case 2: __ALL__ columns fallback (still merges same camera parent folder Cam2)
+// Case 2: __ALL__ columns fallback (still merges same camera column slot)
 const proj2 = makeProj(['__ALL__', '__ALL__']);
 proj2.columns[0].sel = ['a1'];
 proj2.columns[1].sel = ['b1'];
@@ -1475,6 +1475,64 @@ if (JSON.stringify(proj2.sync_groups[0].camera_sides) !== JSON.stringify([['a1']
 }
 if (proj2.sync_groups[0].partial_audio_side !== true) {
   throw new Error('Expected partial_audio_side === true in __ALL__ fallback');
+}
+
+// Case 3: Round 2 P1 — Switching Cam 2 from Cam2/Card1 to Cam2/Card2 and appending non-audio B2 MUST merge into Cam 2's side!
+const proj3 = {
+  project_id: 'proj_card_switch',
+  root_name: 'shoot_root',
+  sync_groups: [],
+  columns: [
+    { id: 'c1', folder: 'Cam1', sel: ['a1'] },
+    { id: 'c2', folder: 'Cam2/Card1', sel: ['b1'] },
+  ],
+  assets: [
+    { asset_id: 'a1', relative_path: 'Cam1/A001.mp4', filename: 'A001.mp4', camera_stem: 'A001', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+    { asset_id: 'b1', relative_path: 'Cam2/Card1/B001.mp4', filename: 'B001.mp4', camera_stem: 'B001', role: 'unassigned', sync_group_id: null, is_audio_main: true, content_label: '', user_note: '' },
+    { asset_id: 'b2', relative_path: 'Cam2/Card2/B002.mp4', filename: 'B002.mp4', camera_stem: 'B002', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+  ],
+};
+sandbox.p = proj3;
+sandbox.makeFolders();
+sandbox.doSyncBind();
+// Switch column 2 to Cam2/Card2 and append A1 + B2
+proj3.columns[1].folder = 'Cam2/Card2';
+proj3.columns[0].sel = ['a1'];
+proj3.columns[1].sel = ['b2'];
+sandbox.doSyncBind();
+if (JSON.stringify(proj3.sync_groups[0].camera_sides) !== JSON.stringify([['a1'], ['b1', 'b2']])) {
+  throw new Error('Card-switch append split Cam 2 into two sides: ' + JSON.stringify(proj3.sync_groups[0].camera_sides));
+}
+if (proj3.sync_groups[0].partial_audio_side !== true) {
+  throw new Error('Expected partial_audio_side === true after Cam 2 card-switch append');
+}
+
+// Case 4: Round 2 P1 — Both columns pointing at shared root folder '' MUST still track column slot & trigger partial_audio_side!
+const proj4 = {
+  project_id: 'proj_shared_root',
+  root_name: 'shoot_root',
+  sync_groups: [],
+  columns: [
+    { id: 'c1', folder: '', sel: ['r1'] },
+    { id: 'c2', folder: '', sel: ['r2'] },
+  ],
+  assets: [
+    { asset_id: 'r1', relative_path: 'A001.mp4', filename: 'A001.mp4', camera_stem: 'A001', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+    { asset_id: 'r2', relative_path: 'B001.mp4', filename: 'B001.mp4', camera_stem: 'B001', role: 'unassigned', sync_group_id: null, is_audio_main: true, content_label: '', user_note: '' },
+    { asset_id: 'r3', relative_path: 'B002.mp4', filename: 'B002.mp4', camera_stem: 'B002', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+  ],
+};
+sandbox.p = proj4;
+sandbox.makeFolders();
+sandbox.doSyncBind();
+proj4.columns[0].sel = ['r1'];
+proj4.columns[1].sel = ['r3'];
+sandbox.doSyncBind();
+if (JSON.stringify(proj4.sync_groups[0].camera_sides) !== JSON.stringify([['r1'], ['r2', 'r3']])) {
+  throw new Error('Shared-root append split column 2 into two sides: ' + JSON.stringify(proj4.sync_groups[0].camera_sides));
+}
+if (proj4.sync_groups[0].partial_audio_side !== true) {
+  throw new Error('Expected partial_audio_side === true on shared-root column 2 append');
 }
 
 console.log(JSON.stringify(exportedForBridge));

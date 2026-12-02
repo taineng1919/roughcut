@@ -28,6 +28,7 @@ import copy
 import datetime
 import hashlib
 import hmac
+import html as html_lib
 import ipaddress
 import json
 import os
@@ -169,21 +170,21 @@ def _assert_write_path_isolated(
     project_dir: Optional[Path] = None,
     media_dirs: Sequence[Path] = (),
 ) -> None:
-    """Enforce that review state, backups, registry, cache, and ready-json never live inside Roughcut projects or mapped media dirs."""
+    """Enforce bidirectional isolation: review state/backups/registry/cache/ready-json must neither live inside nor contain Roughcut projects or mapped media dirs."""
     _assert_not_inside_roughcut_project(path, label)
     resolved = path.expanduser().resolve()
     if project_dir is not None:
         proj_res = project_dir.expanduser().resolve()
-        if resolved == proj_res or proj_res in resolved.parents:
+        if resolved == proj_res or proj_res in resolved.parents or resolved in proj_res.parents:
             raise ValueError(
-                f"Refusing to place {label} inside Roughcut project directory ({proj_res}). "
+                f"Refusing to place {label} overlapping Roughcut project directory ({proj_res}). "
                 "Store review service state, cache, and registry outside Roughcut projects."
             )
     for mdir in media_dirs:
         m_res = mdir.expanduser().resolve()
-        if resolved == m_res or m_res in resolved.parents:
+        if resolved == m_res or m_res in resolved.parents or resolved in m_res.parents:
             raise ValueError(
-                f"Refusing to place {label} inside mapped source media directory ({m_res}). "
+                f"Refusing to place {label} overlapping mapped source media directory ({m_res}). "
                 "Store review service state, cache, and registry outside source media folders."
             )
 
@@ -245,9 +246,45 @@ def _parse_embedded_data_json(raw_json: str) -> Dict[str, Any]:
 
 
 INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+REL_URL_QUERY_RE = re.compile(r"(?:[A-Za-z0-9_./:-]*)(?:\?|&#0*63;|&#x0*3f;)[^\s\"'<>()\[\]]+", re.IGNORECASE)
+ENTITY_QUERY_PARAM_RE = re.compile(
+    r"(\?|&#0*63;|&#x0*3f;|&amp;|&#0*38;|&#x0*26;|&)([^=&#?\"'\s<>]+)=([^&#\"'\s<>]*)",
+    re.IGNORECASE,
+)
+HTML_ATTR_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_:-]*\s*=\s*)(["'])([^"']*)\2""")
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=([0-9]*)-([0-9]*)$", re.IGNORECASE)
+SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=([0-9]{0,20})-([0-9]{0,20})$", re.IGNORECASE)
 AUDIO_CACHE_CLIP_RE = re.compile(r"^rcclip_[A-Za-z0-9._-]+_[0-9a-f]{12}\.(?:m4a|wav)$")
+AUDIO_CACHE_TMP_RE = re.compile(r"^\.rcclip_[A-Za-z0-9._-]+_[0-9a-f]{12}_[0-9a-f]{8}(?:_wav)?\.tmp$")
+
+
+def _cleanup_owned_audio_cache(audio_cache_root: Path, session_cache_dir: Path) -> None:
+    """Safely remove ONLY service-generated audio clip/tmp files and empty subdirs; NEVER calls rmtree."""
+    if (
+        audio_cache_root.is_symlink()
+        or session_cache_dir.is_symlink()
+        or not session_cache_dir.is_dir()
+    ):
+        return
+    for dirpath, dirnames, filenames in os.walk(session_cache_dir, topdown=False, followlinks=False):
+        cur_dir = Path(dirpath)
+        if cur_dir.is_symlink():
+            continue
+        for fname in filenames:
+            if not (AUDIO_CACHE_CLIP_RE.fullmatch(fname) or AUDIO_CACHE_TMP_RE.fullmatch(fname)):
+                continue
+            p = cur_dir / fname
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            # rmdir() only removes a directory if it is completely empty (never touches non-owned files/dirs).
+            cur_dir.rmdir()
+        except OSError:
+            pass
 
 
 def _assert_audio_cache_safe(
@@ -295,22 +332,65 @@ def _sanitize_original_file(raw: Any) -> Optional[str]:
     return "/".join(parts[-2:]) if len(parts) > 2 else "/".join(parts)
 
 
+def _unescape_html_twice(text: str) -> str:
+    decoded = text
+    for _ in range(2):
+        nxt = html_lib.unescape(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    return decoded
+
+
 def _strip_token_from_url(url_str: str) -> str:
     text = str(url_str or "").strip()
     if not text:
         return ""
-    parsed = urlsplit(text)
+    uses_amp_entity = "&amp;" in text.lower()
+    decoded = _unescape_html_twice(text)
+    parsed = urlsplit(decoded)
     if not parsed.query:
         return text
     kept: List[str] = []
+    removed = False
     for pair in parsed.query.split("&"):
         if not pair:
             continue
         raw_key = pair.split("=", 1)[0]
         if unquote(raw_key).strip().lower() == "token":
+            removed = True
             continue
         kept.append(pair)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "&".join(kept), parsed.fragment))
+    if not removed:
+        return text
+    joiner = "&amp;" if uses_amp_entity else "&"
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, joiner.join(kept), parsed.fragment))
+
+
+def _scrub_string_tokens(text: str, access_token: Optional[str] = None) -> str:
+    val = text
+    decoded = _unescape_html_twice(val)
+    if ("?" in decoded or "&" in decoded) and "token" in unquote(decoded).lower():
+        val = INLINE_URL_RE.sub(lambda m: _strip_token_from_url(m.group(0)), val)
+        decoded_after = _unescape_html_twice(val)
+        if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+            val = REL_URL_QUERY_RE.sub(lambda m: _strip_token_from_url(m.group(0)), val)
+            decoded_after = _unescape_html_twice(val)
+        if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+            def _mask_rel_token(m: re.Match[str]) -> str:
+                if unquote(_unescape_html_twice(m.group(2))).strip().lower() == "token":
+                    return f"{m.group(1)}{m.group(2)}=REDACTED"
+                return m.group(0)
+            val = ENTITY_QUERY_PARAM_RE.sub(_mask_rel_token, val)
+    if access_token:
+        val = val.replace(access_token, "REDACTED")
+        enc_tok = quote(access_token, safe="")
+        if enc_tok and enc_tok != access_token:
+            val = val.replace(enc_tok, "REDACTED")
+        html_tok = html_lib.escape(access_token, quote=True)
+        if html_tok and html_tok != access_token:
+            val = val.replace(html_tok, "REDACTED")
+    return val
 
 
 def _scrub_data_obj(obj: Any, access_token: Optional[str] = None) -> Any:
@@ -325,36 +405,29 @@ def _scrub_data_obj(obj: Any, access_token: Optional[str] = None) -> Any:
     if isinstance(obj, list):
         return [_scrub_data_obj(item, access_token=access_token) for item in obj]
     if isinstance(obj, str):
-        val = obj
-        if ("?" in val or "&" in val) and "token" in unquote(val).lower():
-            val = INLINE_URL_RE.sub(lambda m: _strip_token_from_url(m.group(0)), val)
-            if ("?" in val or "&" in val) and "token" in unquote(val).lower():
-                def _mask_rel_token(m: re.Match[str]) -> str:
-                    if unquote(m.group(2)).strip().lower() == "token":
-                        return f"{m.group(1)}{m.group(2)}=REDACTED"
-                    return m.group(0)
-                val = SAFE_QUERY_PARAM_RE.sub(_mask_rel_token, val)
-        if access_token:
-            val = val.replace(access_token, "REDACTED")
-            enc_tok = quote(access_token, safe="")
-            if enc_tok and enc_tok != access_token:
-                val = val.replace(enc_tok, "REDACTED")
-        return val
+        return _scrub_string_tokens(obj, access_token=access_token)
     return obj
 
 
 def _sanitize_outside_data(segment: str, access_token: Optional[str] = None) -> str:
-    def _mask_safe_query(m: re.Match[str]) -> str:
-        if unquote(m.group(2)).strip().lower() == "token":
-            return f"{m.group(1)}{m.group(2)}=REDACTED"
-        return m.group(0)
+    def _scrub_attr(m: re.Match[str]) -> str:
+        prefix, quote_ch, raw_val = m.group(1), m.group(2), m.group(3)
+        unesc = _unescape_html_twice(raw_val)
+        needs_scrub = (
+            ("?" in unesc or "&" in unesc) and "token" in unquote(unesc).lower()
+        ) or (bool(access_token) and access_token in unesc)
+        if not needs_scrub:
+            return m.group(0)
+        scrubbed_val = _scrub_string_tokens(unesc, access_token=access_token)
+        escaped = html_lib.escape(scrubbed_val, quote=False)
+        if quote_ch == '"':
+            escaped = escaped.replace('"', "&quot;")
+        else:
+            escaped = escaped.replace("'", "&#x27;")
+        return f"{prefix}{quote_ch}{escaped}{quote_ch}"
 
-    cleaned = SAFE_QUERY_PARAM_RE.sub(_mask_safe_query, segment)
-    if access_token:
-        cleaned = cleaned.replace(access_token, "REDACTED")
-        enc_tok = quote(access_token, safe="")
-        if enc_tok and enc_tok != access_token:
-            cleaned = cleaned.replace(enc_tok, "REDACTED")
+    cleaned = HTML_ATTR_RE.sub(_scrub_attr, segment)
+    cleaned = _scrub_string_tokens(cleaned, access_token=access_token)
     return cleaned
 
 
@@ -664,28 +737,31 @@ def _parse_single_byte_range(range_header: Optional[str], total_size: int) -> Tu
         return "unsatisfiable", None
     start_s, end_s = m.group(1), m.group(2)
 
-    if start_s == "" and end_s != "":
-        # bytes=-suffix
-        suffix = int(end_s)
-        if suffix <= 0:
-            return "unsatisfiable", None
-        first = max(0, total_size - suffix)
-        return "ok", (first, total_size - 1)
+    try:
+        if start_s == "" and end_s != "":
+            # bytes=-suffix
+            suffix = int(end_s)
+            if suffix <= 0:
+                return "unsatisfiable", None
+            first = max(0, total_size - suffix)
+            return "ok", (first, total_size - 1)
 
-    if start_s != "" and end_s == "":
-        # bytes=start-
-        first = int(start_s)
-        if first >= total_size:
-            return "unsatisfiable", None
-        return "ok", (first, total_size - 1)
+        if start_s != "" and end_s == "":
+            # bytes=start-
+            first = int(start_s)
+            if first >= total_size:
+                return "unsatisfiable", None
+            return "ok", (first, total_size - 1)
 
-    if start_s != "" and end_s != "":
-        # bytes=start-end (clamp end to total_size - 1 when start < total_size)
-        first = int(start_s)
-        last = int(end_s)
-        if last < first or first >= total_size:
-            return "unsatisfiable", None
-        return "ok", (first, min(last, total_size - 1))
+        if start_s != "" and end_s != "":
+            # bytes=start-end (clamp end to total_size - 1 when start < total_size)
+            first = int(start_s)
+            last = int(end_s)
+            if last < first or first >= total_size:
+                return "unsatisfiable", None
+            return "ok", (first, min(last, total_size - 1))
+    except ValueError:
+        return "unsatisfiable", None
 
     return "unsatisfiable", None
 
@@ -880,7 +956,7 @@ class AudioClipManager:
 
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 nonce = secrets.token_hex(4)
-                tmp_m4a = self.cache_dir / f".{entry_slug}_{key_hash}_{nonce}.tmp"
+                tmp_m4a = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}.tmp"
                 cmd_aac = [
                     self.ffmpeg_path,
                     "-nostdin",
@@ -919,7 +995,7 @@ class AudioClipManager:
                         tmp_m4a.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    tmp_wav = self.cache_dir / f".{entry_slug}_{key_hash}_{nonce}_wav.tmp"
+                    tmp_wav = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}_wav.tmp"
                     cmd_wav = [
                         self.ffmpeg_path,
                         "-nostdin",
@@ -978,8 +1054,12 @@ class AudioClipManager:
             procs = list(self._active_procs)
         for proc in procs:
             self._terminate_proc(proc)
-        if self.cache_dir.is_dir():
-            for tmp in self.cache_dir.glob("*.tmp"):
+        if not self.cache_dir.is_symlink() and self.cache_dir.is_dir():
+            for tmp in self.cache_dir.iterdir():
+                if tmp.is_symlink() or not tmp.is_file():
+                    continue
+                if not AUDIO_CACHE_TMP_RE.fullmatch(tmp.name):
+                    continue
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
@@ -3006,12 +3086,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 pass
             audio_cache_root = registry_dir / "audio_cache"
             session_audio_cache = audio_cache_root / _stable_id_slug(session_key, "default")
-            if (
-                not audio_cache_root.is_symlink()
-                and not session_audio_cache.is_symlink()
-                and session_audio_cache.is_dir()
-            ):
-                shutil.rmtree(session_audio_cache, ignore_errors=True)
+            _cleanup_owned_audio_cache(audio_cache_root, session_audio_cache)
     except SessionLockBusyError as exc:
         print(
             json.dumps(

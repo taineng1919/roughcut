@@ -109,43 +109,67 @@ def _safe_inline_json(obj: Any) -> str:
 
 
 INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
-SAFE_QUERY_PARAM_RE = re.compile(r"([?&])([^=&#?\"\'\s<>]+)=([^&#\"\'\s<>]*)")
+REL_URL_QUERY_RE = re.compile(r"(?:[A-Za-z0-9_./:-]*)(?:\?|&#0*63;|&#x0*3f;)[^\s\"'<>()\[\]]+", re.IGNORECASE)
+ENTITY_QUERY_PARAM_RE = re.compile(
+    r"(\?|&#0*63;|&#x0*3f;|&amp;|&#0*38;|&#x0*26;|&)([^=&#?\"'\s<>]+)=([^&#\"'\s<>]*)",
+    re.IGNORECASE,
+)
+
+
+def _unescape_html_twice(text: str) -> str:
+    decoded = text
+    for _ in range(2):
+        nxt = html.unescape(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    return decoded
 
 
 def _strip_token_query_params(url: str) -> str:
-    """Strip any 'token' query parameter (case-insensitive / percent-encoded) from a URL."""
+    """Strip any 'token' query parameter (case-insensitive, percent-encoded, or HTML-entity-encoded) from a URL."""
     text = str(url or "").strip()
     if not text:
         return ""
-    parsed = urlsplit(text)
+    uses_amp_entity = "&amp;" in text.lower()
+    decoded = _unescape_html_twice(text)
+    parsed = urlsplit(decoded)
     if not parsed.query:
         return text
     kept_pairs: List[str] = []
+    removed = False
     for pair in parsed.query.split("&"):
         if not pair:
             continue
         raw_key = pair.split("=", 1)[0]
         if unquote(raw_key).strip().lower() == "token":
+            removed = True
             continue
         kept_pairs.append(pair)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "&".join(kept_pairs), parsed.fragment))
+    if not removed:
+        return text
+    joiner = "&amp;" if uses_amp_entity else "&"
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, joiner.join(kept_pairs), parsed.fragment))
 
 
 def _scrub_string_tokens(text: str) -> str:
-    """Strip token query parameters from any URL or query string embedded inside arbitrary strings."""
+    """Strip token query parameters from any URL or query string embedded inside arbitrary strings (including HTML entities)."""
     if not text:
         return text
-    if "?" not in text and "&" not in text:
-        return text
-    if "token" not in unquote(text).lower():
+    decoded = _unescape_html_twice(text)
+    if ("?" not in decoded and "&" not in decoded) or "token" not in unquote(decoded).lower():
         return text
     cleaned = INLINE_URL_RE.sub(lambda m: _strip_token_query_params(m.group(0)), text)
-    if ("?" in cleaned or "&" in cleaned) and "token" in unquote(cleaned).lower():
+    decoded_after = _unescape_html_twice(cleaned)
+    if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
+        cleaned = REL_URL_QUERY_RE.sub(lambda m: _strip_token_query_params(m.group(0)), cleaned)
+        decoded_after = _unescape_html_twice(cleaned)
+    if ("?" in decoded_after or "&" in decoded_after) and "token" in unquote(decoded_after).lower():
         def _mask_rel_token(m: re.Match[str]) -> str:
-            if unquote(m.group(2)).strip().lower() == "token":
+            if unquote(_unescape_html_twice(m.group(2))).strip().lower() == "token":
                 return f"{m.group(1)}{m.group(2)}=REDACTED"
             return m.group(0)
-        cleaned = SAFE_QUERY_PARAM_RE.sub(_mask_rel_token, cleaned)
+        cleaned = ENTITY_QUERY_PARAM_RE.sub(_mask_rel_token, cleaned)
     return cleaned
 
 
