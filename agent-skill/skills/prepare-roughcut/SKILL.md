@@ -1,30 +1,31 @@
 ---
 name: prepare-roughcut
-description: Optional pre-import media organization and offline material-notes workbench for Roughcut. Use when the user asks to organize footage first, open the material notes page (素材备注台), consume an exported local-material-notes JSON, optionally apply reversible video renaming, or build material_index.json before starting roughcut import.
+description: Optional pre-import media organization and offline Roughcut / 场记 workbench for Roughcut. Use when the user asks to organize footage first, open Roughcut / 场记 (场记 / 整理素材 / 素材备注台), consume an exported local-material-notes JSON, optionally apply reversible video renaming, or build material_index.json before starting roughcut import.
 ---
 
-# Prepare Roughcut Media (`prepare-roughcut`)
+# Prepare Roughcut Media (`prepare-roughcut` · `Roughcut / 场记`)
 
-本 Skill 是 `roughcut` 总入口下的**可选前置素材整理模块**，服务于「进入 Roughcut 粗剪项目之前」的看片备注、对轨分组、可选可逆重命名与全库素材索引产出。本 Skill 不新增对外斜杠命令，也不新增 Core 确认门。
+本 Skill 是 `roughcut` 总入口下的**可选前置素材整理模块**（主称 `Roughcut / 场记`，兼容“素材整理 / 素材备注台”），服务于「进入 Roughcut 粗剪项目之前」的看片场记、对轨分组、可选可逆重命名与全库素材索引产出。本 Skill 不新增对外斜杠命令，也不新增 Core 确认门。
 
 开始涉及 Roughcut 协议字段或后续导入衔接时，始终以 `references/tool-contract.md` 为准；本阶段**不创建 Roughcut 项目、不调用 `source_add`、不启动转录、不上传任何素材**。
 
-## 入口 A：用户想先看片整理素材（打开素材备注台）
+## 入口 A：用户想先看片整理素材（打开 `Roughcut / 场记`）
 
-当用户说“先整理素材 / 打开素材备注台 / 给素材做备注和对轨”时：
+当用户说“打开场记 / 先整理素材 / 打开素材备注台 / 给素材做备注和对轨”时：
 
-1. 告诉用户本 Skill 内置了单文件离线版 `assets/material-notes.html`（仅在存放素材的本机浏览器中离线打开，不上传文件、不修改原片、不做跨局域网远程视频流）。
+1. 告诉用户本 Skill 内置了单文件离线版 `assets/material-notes.html`（`Roughcut / 场记`，仅在存放素材的本机浏览器中离线打开，不上传文件、不修改原片、不做跨局域网远程视频流）。
 2. 提供 `assets/material-notes.html` 的本地路径（本机交互环境可直接用系统默认浏览器打开该文件）。
-3. 简明提醒 3 个要点：
-   - 填写「素材根目录」真实绝对路径，使用 1–3 栏绑定主/副机位对轨并标注规范标签（内容短名、收声、方言、空镜、资料、不用、可选主景别）；
+3. 简明提醒 4 个要点：
+   - 填写「素材根目录」真实绝对路径，使用 1–3 栏中性机位（`机位 1 / 2 / 3`，可点 `+ 加机位`）绑定对轨；**只认「收声」定本组主轨**——同一对轨组中，恰有一边全部成员标了「收声」时，该边自动成为本组主轨，其余边自动成为副轨；两边都未标「收声」的组仅作精剪参考，不进入 Roughcut ASR/对轨交接；若两边均标了「收声」（`dual_audio_sides`）或同边仅部分标了「收声」（`partial_audio_side`），页面会醒目报黄提醒先修正再导出；
+   - 进文件名的规范标签支持内容短名、内置用途（`收声 / 方言 / 空镜 / 资料 / 不用`）、内置景别（`远景 / 全景 / 中景 / 近景 / 特写`），以及末尾 `+ 添加` 的**自定义用途与自定义景别标签**（悬停右上角 `×` 删除、双击或右键重命名；自定义用途可与收声/空镜叠加且绝不影响转录范围，禁止含 `__方言` 以防误触发云端转录）；
    - 同级 `XML/`（或 `xml` / `metadata` / `sidecar`）子目录内的伴随 `.XML` 会被页面自动读取用于拍摄时间排序，无需混放回视频目录；
-   - 详细口述写在「详细备注」区（不进文件名），整理完点「导出备注」得到 `local-material-notes` JSON 并交给 Agent。
+   - 详细口述写在「详细备注」区（不进文件名），整理完点「导出场记」得到 `local-material-notes` JSON 并交给 Agent。
 
 ## 入口 B：用户交来导出的 `local-material-notes` JSON
 
 按以下 6 步严格执行，所有磁盘校验与文件操作均通过 `scripts/material_notes_bridge.py` 完成（零第三方依赖，纯 Python 标准库）：
 
-### 第 1 步：只读核验与外部工程引用扫描
+### 第 1 步：只读核验、收声冲突检查与外部工程引用扫描
 
 运行：
 
@@ -36,7 +37,8 @@ python3 "<skill-dir>/scripts/material_notes_bridge.py" inspect \
 ```
 
 如实向用户汇报：
-- 总素材数、主收声数（含方言条数）、副机位数、显式对轨数、多主多副组池数、空镜/资料/不用数；
+- 总素材数、主收声数（含方言条数）、副机位数、显式对轨数、多主多副组池数、空镜/资料/不用数，以及自定义标签（如有）；
+- `sync_audio_conflicts`（双收声 `dual_audio_sides` 或半边收声 `partial_audio_side` 冲突）：**若非空，`rename_eligible` 自动为 `false`，`build-index`、`apply-rename` 与 `recover-rename` 均会 fail-closed 返回 `sync_audio_conflict`**，必须先请用户在 `Roughcut / 场记` 中修正收声标记并重新导出后再继续；
 - 缺失或大小不匹配的文件（原样保留并报告，绝不用同名文件替代）；
 - 检测到的同级目录或 `XML/` 子目录伴随文件；
 - `project_markers_in_root` 与 `external_project_references` 扫描结果。

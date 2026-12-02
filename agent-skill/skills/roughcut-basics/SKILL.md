@@ -6,10 +6,12 @@ description: Confirm roughcut source scope, safely reuse existing results, and o
 # Roughcut basics
 
 Use the versioned local roughcut tools. Do not edit project JSON or invoke
-FFmpeg directly (the sole read-only exception is `script-roughcut`'s `prep_scene_media.py`,
-which only reads source media into a fresh exclusive temporary run directory outside Roughcut
-projects and source folders for scene visual perception, never replacing Roughcut proxies or
-exports). Keep internal IDs, revisions, stages, hashes, receipts, bases,
+FFmpeg directly (the sole read-only exceptions are `script-roughcut`'s
+`prep_scene_media.py` for scene visual perception and `serve_review.py` for
+on-demand read-only audio audition clips during `Roughcut / 台本` review, both
+reading source media into isolated temporary/session cache directories strictly
+outside Roughcut projects and source folders, never replacing Roughcut proxies
+or exports). Keep internal IDs, revisions, stages, hashes, receipts, bases,
 refs, schemas, action names and artifact names out of normal user guidance.
 
 ## 面向用户的引导
@@ -20,7 +22,7 @@ refs, schemas, action names and artifact names out of normal user guidance.
 1. 新项目先请用户只提供每个机位素材文件夹或明确文件路径，不要求重命名原文件。推荐目录名是
    `A_主收声`、`B_副机位`、`C_副机位`；需要友好名称时只保存显示名，不改名、移动或覆盖媒体，
    尤其不破坏同名 XML、字幕或其他 sidecar。人物或内容不确定时写“待确认”，不要猜测。
-   若用户此前已用 `prepare-roughcut`（素材备注台）完成前置整理并交来 `material_index.json`（未使用时照旧直接提供目录，零额外负担），可直接读取其记录：将 `main_asr_assets`（含 `dialect: true` 显式写入 `asr:cloud`）、`aux_sync_assets`、`explicit_source_pairs`、`many_to_many_sync_groups` 以及各条目的 `content_label / shot_size / user_note`（映射为 Source 的 `display_name / tags / note`）汇总进下面现有的那一次素材确认摘要，**不新增确认门**；同时将 `broll / archive / reject` 自动隔离在 ASR 之外但保留完整 `user_note` 供下游 `script-roughcut` 画面提示卡与 NLE 精剪参考。前置整理阶段仅在未导入任何现有工程且经用户明确二选一确认时才允许可逆重命名原视频；一旦进入 Roughcut 项目导入起，严格禁止再重命名、移动或覆盖硬盘原素材。
+   若用户此前已用 `prepare-roughcut`（`Roughcut / 场记` / 素材备注台）完成前置整理并交来 `material_index.json`（未使用时照旧直接提供目录，零额外负担），可直接读取其记录：将 `main_asr_assets`（含 `dialect: true` 显式写入 `asr:cloud`）、`aux_sync_assets`、`explicit_source_pairs`、`many_to_many_sync_groups` 以及各条目的 `content_label / shot_size / user_note`（映射为 Source 的 `display_name / tags / note`）汇总进下面现有的那一次素材确认摘要，**不新增确认门**；若 `material_index.json` 含 `legacy_notes_unverified: true` 或任一配对的 `confirmation != "user_explicit"`，须在这同一次素材确认摘要中将对应多机位配对一并列为待复核，待用户明确确认后再作为已确认配对交接（同样不新增确认轮次）；同时将 `broll / archive / reject` 自动隔离在 ASR 之外但保留完整 `user_note` 供下游 `script-roughcut` 画面提示卡与 NLE 精剪参考。前置整理阶段仅在未导入任何现有工程且经用户明确二选一确认时才允许可逆重命名原视频；一旦进入 Roughcut 项目导入起，严格禁止再重命名、移动或覆盖硬盘原素材。
 2. 取得路径后，Agent 只读枚举和 probe，形成候选素材清单，回读文件清单与数量、顺序、总时长、是否有音轨、
    `内容主线/主收声机位：A / B / C / 待确认`、`主收声全程稳定：是 / 否 / 不确定`、
    ASR/代理/对轨磁盘估算、Project 所在卷可用空间和预计运行时间。用户可见的候选可写作

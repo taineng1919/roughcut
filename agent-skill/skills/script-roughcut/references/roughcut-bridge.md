@@ -7,7 +7,7 @@
 ## 一、管线位置与软护栏进入/退出契约
 
 ```text
-prepare-roughcut (可选前置素材整理与素材备注台)
+prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
   → roughcut-basics (导入/ASR)
     → create-roughcut (说话人映射 / Brief / Outline 提交与确认)
       ═══► [进入 script-roughcut（默认软护栏，非 Core 硬门）]：
@@ -15,7 +15,7 @@ prepare-roughcut (可选前置素材整理与素材备注台)
            → 零历史独立只读终审（最多 2 轮收敛，按宿主能力降级或经用户跳过）
       ◄═══ [交回 create-roughcut / revise-roughcut]：
            workflow_action(submit_draft) → 从 receipt.mutation 读取精确三元组
-           → content_draft_read 真值回读 → 互动审阅页交付（附三态独立评审回执）
+           → content_draft_read 真值回读 → Roughcut / 台本交付（附三态独立评审回执）
     → 导演明确确认当前精确可见版本并通过四项核验后，直接 workflow_action(approve_draft)
     → 粗剪生成、多机位对轨与采用 → render-roughcut 正式导出
 ```
@@ -51,15 +51,17 @@ prepare-roughcut (可选前置素材整理与素材备注台)
 
 ---
 
-## 三、审阅面分工（方案 A：互动审阅页为默认主面，老页按需兜底）
+## 三、审阅面分工（方案 A：`Roughcut / 台本` 为默认主面，老页按需兜底）
 
-1. **`script-roughcut` 交互批注审阅页（默认初稿人机审阅面）**：
-   - 使用 `scripts/render_review_page.py --require-roughcut-binding` 渲染（页头醒目呈现 `version_label · 短 draft_id`），由 `scripts/serve_review.py start` 以独立后台守护进程托管（脱离 Agent 前台，不卡住对话）：
-     - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 一键下载离线 HTML（沿用友好文件名）供终稿精剪对照；
+1. **`Roughcut / 台本`（`script-roughcut` 默认初稿人机审阅面，兼容“初稿 / 互动审阅页”）**：
+   - 使用 `scripts/render_review_page.py --require-roughcut-binding` 渲染（页头醒目呈现 `version_label · 短 draft_id`），由 `scripts/serve_review.py start --project <project_dir>` 以独立后台守护进程托管（脱离 Agent 前台，不卡住对话）：
+     - 传入 `--project <project_dir>`（或 `--media-map`）即可通过白名单只读 `/api/audio` 按需切片，支持段级与划词选区原声试听（离线单文件 `file://` 自动隐藏试听按钮，零报错）；
+     - 零草稿态实时自动保存与跨段批注（每条批注可带可选 `endEntryId` / `entryIds` / `rangeLabel` 与可选状态，删除后支持撤销，并在导入/加载历史存档旧 `drafts` 时提供一键转存为正式批注）；
+     - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 一键下载脱敏离线 HTML（零令牌、零本机绝对路径、沿用友好文件名）供终稿精剪对照；
      - 默认监听本机 `127.0.0.1`（`--open` 自动拉起本机默认浏览器，零防火墙弹窗）；
-     - 用户用自然语言要求局域网/另一台电脑打开时启用 `--lan` 双栈 `[::]`，配随机 `access_token`（仅 `start --lan` 单次 JSON stdout 返回 `authorized_mdns_url` 与 `authorized_lan_url` 供 Agent 直接在对话中交给控制机用户首次点击，访问后换发按 session 隔离的 `HttpOnly; SameSite=Strict` Cookie 并清掉地址栏 `?token=`；常规 `status`、`/api/health` 与全部日志严格脱敏不泄令牌；同会话 V1→V2 热切换自动继承 `mode`、`port`、`access_token`）；
+     - 用户用自然语言要求局域网/另一台电脑打开时启用 `--lan` 双栈 `[::]`，配随机 `access_token`（仅 `start --lan` 单次 JSON stdout 返回 `authorized_mdns_url` 与 `authorized_lan_url` 供 Agent 直接在对话中交给控制机用户首次点击，访问后换发按 session 隔离的 `HttpOnly; SameSite=Strict` Cookie 并清掉地址栏 `?token=`；常规 `status`、`/api/health` 与全部日志严格脱敏不泄令牌；同会话 V1→V2 热切换自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`）；
      - 服务端基于单调递增 `state_revision` 与逐项 `baseRev` 执行无时钟依赖结构化合并，客户端以 `state_revision` 优先处理乱序响应并独立处理写入确认与冲突提示。
-   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本并通过四项绑定核验（`workflow_status` run/stage/outline 正常、`content_draft_read` 确认候选 `current` 且 `confirmed_by_user == False`、精确三元组与最新审阅页一致、实时存档无未处理批注或非空草稿、且用户明确确认可见版本号）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
+   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本并通过四项绑定核验（`workflow_status` run/stage/outline 正常、`content_draft_read` 确认候选 `current` 且 `confirmed_by_user == False`、精确三元组与最新审阅页一致、各端均已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户明确确认可见版本号）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
 2. **Roughcut 原生 `roughcut review` 页面（按需兜底）**：
    - 保留完整可用，仅在用户明确要求浏览器内直接拖选删移文字、网页内试听原片视频、或在浏览器中连续播放 Virtual Timeline 粗剪预览时按需启动。
 
@@ -68,8 +70,8 @@ prepare-roughcut (可选前置素材整理与素材备注台)
 ## 四、导演批注回读闭环
 
 当导演通知已写完批注（读盘实时存档 `*_state.json`）或导出批注 JSON 时：
-1. 先核对 `package_id` / `draft_id` 与当前 Roughcut 活动候选稿精确一致（若不一致立即停止并向导演确认，防止跨版本误改）；
-2. 同时检查 `comments[]`（已保存批注）和 `drafts{}`（若有未点保存的非空草稿，主动向导演确认是否一并纳入，不默默忽略也不擅自执行）；
+1. 先核对 `package_id` / `draft_id` 与当前 Roughcut 活动候选稿精确一致（若不一致立即停止并向导演确认，防止跨版本误改），并确认各端已显示 `已保存` 且无未处理冲突；
+2. 同时回读 `comments[]`（含单段与跨段 `endEntryId` / `entryIds` / `rangeLabel` 批注）与任何残留旧版 `drafts{}`（若有未转存的非空旧草稿，主动向导演确认是否一并纳入，不默默忽略也不擅自执行）；
 3. 将全部确认批注编号整理为「本轮改稿核销清单」，进入 Step 1（若批注涉及现场画面核验）→ Step 2（局部改稿 + 邻域防断层）→ Step 3（独立终审逐条核销）→ Step 4（回写不可变子稿、从新 `receipt.mutation` 提取三元组重新渲染并热切审阅会话）。
 
 ---
@@ -77,7 +79,7 @@ prepare-roughcut (可选前置素材整理与素材备注台)
 ## 五、只读 FFmpeg 规则澄清
 
 Roughcut 既有 Skill 中“不要直接调用 FFmpeg”旨在禁止 Agent 绕过 Core 自行剪辑、转码代理或导出成片。
-本 Skill 的 `scripts/prep_scene_media.py` 严格限定为：
-- **只读**访问源素材；
-- 仅在 **Roughcut 项目目录与源素材目录之外**的外部临时目录中每次新建独占运行子目录（`run_<时间戳>_<随机后缀>`），FFmpeg 强制 `-n` 禁止覆盖、清单以独占 `"x"` 模式写出、拒绝符号链接逃逸；
-- 仅服务于 Step 1 画面感知与切点编导决策，不产出任何项目交付物，也不触碰 Roughcut Project 状态。
+本 Skill 允许的两处受限只读调用严格限定为：
+- `scripts/prep_scene_media.py`：**只读**访问源素材，仅在 **Roughcut 项目目录与源素材目录之外**的外部临时目录中每次新建独占运行子目录（`run_<时间戳>_<随机后缀>`），FFmpeg 强制 `-n` 禁止覆盖、清单以独占 `"x"` 模式写出、拒绝符号链接逃逸；仅服务于 Step 1 画面感知与切点编导决策；
+- `scripts/serve_review.py`（`/api/audio`）：**只读**访问白名单源素材，仅在 **Roughcut 项目目录与源素材目录之外**的独立会话缓存目录中按需切取短音频试听片段（`-protocol_whitelist file`、受限于会话缓存配额并在 `stop` 时清理），仅服务于 `Roughcut / 台本` 审阅期原声核听；
+- 两者均不产出任何项目交付物，不替代 Roughcut 代理或导出，也不触碰 Roughcut Project 状态。

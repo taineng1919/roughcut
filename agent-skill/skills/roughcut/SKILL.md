@@ -1,6 +1,6 @@
 ---
 name: roughcut
-description: Start or continue a roughcut workflow. Use when the user says “开始粗剪”, “创建粗剪项目”, “整理素材”, “素材备注台”, “做初稿并评审”, “审阅初稿”, “继续初稿”, “调整粗剪”, or asks to prepare a formal roughcut export.
+description: Start or continue a roughcut workflow. Use when the user says “开始粗剪”, “创建粗剪项目”, “整理素材”, “场记”, “素材备注台”, “台本”, “审台本”, “做初稿并评审”, “审阅初稿”, “继续初稿”, “调整粗剪”, or asks to prepare a formal roughcut export.
 ---
 
 # Roughcut
@@ -31,10 +31,10 @@ Decision、Render 的用户名称；`submitted/approved` 说成“已准备好�
 `stale` 说成“内容状态已更新，请重新打开当前版本”。action、schema、ref、hash、receipt 和
 candidate ID 只放进“复制诊断信息”，不作为普通导航或确认话术。
 
-0. Optional pre-import footage organization, opening the offline material notes workbench (“整理素材” / “素材备注台”), or consuming an exported `local-material-notes` JSON before import: route to `prepare-roughcut`.
+0. Optional pre-import footage organization, opening the offline `Roughcut / 场记` workbench (“场记” / “整理素材” / “素材备注台”), or consuming an exported `local-material-notes` JSON before import: route to `prepare-roughcut`.
 1. New project or user-confirmed material scope (with or without `material_index.json` from `prepare-roughcut`): route to `roughcut-basics`, then `create-roughcut` after preparation.
 2. Existing initial draft or a request to continue drafting: route to `create-roughcut`.
-   2b. Editorial drafting after outline approval, dynamic scene perception, zero-history independent read-only review, or delivering/updating the interactive draft review page (“做初稿并评审” / “审阅初稿” / “按批注改稿”): route to `script-roughcut` (soft guardrail integrated with `create-roughcut` and `revise-roughcut`, without adding Core hard gates).
+   2b. Editorial drafting after outline approval, dynamic scene perception, zero-history independent read-only review, or delivering/updating the `Roughcut / 台本` interactive review page (“台本” / “审台本” / “做初稿并评审” / “审阅初稿” / “按批注改稿”): route to `script-roughcut` (soft guardrail integrated with `create-roughcut` and `revise-roughcut`, without adding Core hard gates).
 3. A request to adjust an initial draft or roughcut preview: route to `revise-roughcut`.
 4. A request to formally export an already adopted roughcut: route to `render-roughcut`. MP4 and editable NLE handoff are separate actions; NLE must use `approve_nle_export` and never be inferred from `approve_export`.
 5. A request to export an authorized transcript for an external editor/model and import the returned final script: route to `handoff-roughcut`; its package is transcript-only and still passes the current Brief, Outline and Draft gates.

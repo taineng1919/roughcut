@@ -1,11 +1,11 @@
 ---
 name: script-roughcut
-description: Editorial drafting, dynamic scene visual perception, zero-history independent read-only review, and interactive draft review page delivery for Roughcut. Use when the user asks to write or refine an initial draft with editorial review (做初稿并评审 / 按大纲组初稿 / 审阅初稿 / 按批注改稿), inspect live scene footage before choosing cut points, or open the interactive draft review page locally or over LAN.
+description: Editorial drafting, dynamic scene visual perception, zero-history independent read-only review, and Roughcut / 台本 interactive review page delivery for Roughcut. Use when the user asks to write or refine an initial draft with editorial review (台本 / 审台本 / 做初稿并评审 / 按大纲组初稿 / 审阅初稿 / 按批注改稿), inspect live scene footage before choosing cut points, or open the Roughcut / 台本 review page locally or over LAN.
 ---
 
-# Script Roughcut（大纲到成稿编导质控与互动审阅）
+# Script Roughcut（`Roughcut / 台本` · 大纲到成稿编导质控与互动审阅）
 
-本 Skill 是 **Roughcut 粗剪管线的编导成稿、独立质控与默认互动审阅伴生模块**，不是第二套粗剪状态机，也不在 Core 中新增硬门。它服务于「大纲已确认 → 多轮审稿定版」阶段，并始终以 `references/tool-contract.md` 的 Roughcut 工具与工作流契约为准。
+本 Skill 是 **Roughcut 粗剪管线的编导成稿、独立质控与默认 `Roughcut / 台本`（兼容“初稿 / 互动审阅页”）伴生模块**，不是第二套粗剪状态机，也不在 Core 中新增硬门。它服务于「大纲已确认 → 多轮审稿定版」阶段，并始终以 `references/tool-contract.md` 的 Roughcut 工具与工作流契约为准。
 
 ## 一、核心边界（不可逾越）
 
@@ -13,8 +13,8 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
 2. **零模型配置文件，按能力与口头指令适配**：不引入个人模型偏好文件，不写死任何厂商或模型型号。默认由当前执行 Agent 担任主组稿；独立评审按宿主能力自动拉起**零历史上下文、只读权限**的子代理/独立会话（有高推理/异构模型优先用，单模型宿主开全新干净上下文，无子代理宿主输出静态审阅包供用户另开干净会话或降级提示）；若用户口头指定本次分工，优先服从用户指定。
 3. **展示层与底层严格双轨解耦**：
    - **底层回写（`submit_draft`）**：100% 原始 exact refs、连续不跳段（省略 `canonical_text`）、保留 `continuous_ranges` 语义；纯画面提示与叠压字卡绝不冒充 `narration` 占时长；以 `content_draft_read` 返回的 `duration_acceptance` 为唯一时长真值。
-   - **导演展示层（互动审阅页）**：章内二级分层、逐句发言人色标、展示层 `已校字` / `待核听`、画面卡、字幕卡、前后原始转录上下文展开，并与底层精确三元组及 `draftBlockId` 绑定。
-4. **只读 FFmpeg 隔离边界**：仅允许通过 `scripts/prep_scene_media.py` 只读源素材，在 Roughcut 项目目录与源素材目录之外每次新建独占运行子目录产出低清预览/故事板供 Step 1 画面感知，绝不替代 Roughcut 代理或导出。
+   - **导演展示层（`Roughcut / 台本`）**：章内二级分层、逐句发言人色标、展示层 `已校字` / `待核听`、画面卡、字幕卡、前后原始转录上下文展开、只读原声试听、零草稿态实时保存与跨段批注，并与底层精确三元组及 `draftBlockId` 绑定。
+4. **只读 FFmpeg 隔离边界**：仅允许通过 `scripts/prep_scene_media.py`（Step 1 画面感知）与 `scripts/serve_review.py`（台本审阅期按需切取只读短音频片段供原声试听）只读源素材，所有输出严格落在 Roughcut 项目目录与源素材目录之外的独立临时/会话缓存目录，绝不替代 Roughcut 代理或导出。
 
 ---
 
@@ -52,25 +52,26 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
 2. 宿主支持子代理/独立会话时，派零历史、严格只读评审者按三维度（大纲与红线、导演批注逐条核销、零剧情记忆顺读猎杀 6 类 P0）输出 `PASS` 或 `REVISE`；最多跑 2 轮收敛，2 轮后仍余分歧或未通过项直接整理成清晰选项与风险交导演拍板；
 3. 宿主不支持独立子代理时，仍生成该静态审阅包文件供用户另开干净会话审阅，或在交付回执中如实标注跳过原因。
 
-### Step 4｜精确三元组提交、互动审阅页托管与如实三态回执
+### Step 4｜精确三元组提交、`Roughcut / 台本` 托管与如实三态回执
 
 1. **回写与精确三元组提取**：
    - 调用 `workflow_action(submit_draft)` 后，**必须从本次返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段如路径字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 替代 V2/V3 修订子稿）；
    - 调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`、`status`、`confirmed_by_user`（校验候选自身与直系父稿），并调用 `workflow_status` 读回当前 `run_id` 与 `presented_subjects.draft_anchor_ref`。
-2. **渲染绑定互动审阅页**：
-   - 构造 `review_data.json`（含 `draft_id`、`draft_schema_version`、`draft_content_hash`、`run_id`、`version_label`、可选 `draft_anchor_id`，且所有同期声与映射 Core block 的解说条目携带非空 `draftBlockId`），调用：
+2. **渲染绑定 `Roughcut / 台本` 审阅页**：
+   - 构造 `review_data.json`（含 `draft_id`、`draft_schema_version`、`draft_content_hash`、`run_id`、`version_label`、可选 `draft_anchor_id`，且所有同期声与映射 Core block 的解说条目携带非空 `draftBlockId`；需要原声试听时补充每段 `source_id` / `original_file` / `startSeconds` / `endSeconds` / `audioSegments`），调用：
      ```sh
      python3 "<skill-dir>/scripts/render_review_page.py" \
        --input "<review_data.json>" \
        --output "<review.html>" \
        --require-roughcut-binding
      ```
-3. **启动或热切换独立后台审阅服务（脱离 Agent 前台）**：
+3. **启动或热切换独立后台审阅服务（脱离 Agent 前台，传入 `--project` 开启只读原声试听）**：
    - **默认本机模式**：
      ```sh
      python3 "<skill-dir>/scripts/serve_review.py" start \
        --session "<session_key>" \
        --html "<review.html>" \
+       --project "<project_dir>" \
        --open
      ```
    - **局域网跨电脑模式**（当用户自然语言要求在另一台电脑/局域网打开时追加 `--lan`，绝不传 `--open`）：
@@ -78,10 +79,11 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
      python3 "<skill-dir>/scripts/serve_review.py" start \
        --session "<session_key>" \
        --html "<review.html>" \
+       --project "<project_dir>" \
        --lan
      ```
-     启动成功后，必须从 `start` 返回的单次 JSON stdout 中取出 `authorized_mdns_url`（主用）与 `authorized_lan_url`（IP 备用），**直接交给控制机上的用户点击在系统默认浏览器打开**（后续同一会话热切新版时，服务自动继承 `mode`、`port`、`access_token`，用户刷新同一标签页即可；若用户要求重发链接，显式调用 `serve_review.py status --session <session_key> --show-authorized-urls`）。
-   - 查看或停止会话：`serve_review.py status --session <session_key>` / `serve_review.py stop --session <session_key>`。
+     启动成功后，必须从 `start` 返回的单次 JSON stdout 中取出 `authorized_mdns_url`（主用）与 `authorized_lan_url`（IP 备用），**直接交给控制机上的用户点击在系统默认浏览器打开**（后续同一会话热切新版时，服务自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`，用户刷新同一标签页即可；若用户要求重发链接，显式调用 `serve_review.py status --session <session_key> --show-authorized-urls`）。
+   - 查看或停止会话：`serve_review.py status --session <session_key>` / `serve_review.py stop --session <session_key>`（停止时自动清理会话音频试听缓存）。
 4. **交付摘要顶部固定三态评审回执（严禁伪造 `已通过`）**：
    - `独立评审：已通过（模型 / 第 N 轮，修复 X 处 P0）`
    - `独立评审：已执行·待导演拍板（模型 / 已完成 2 轮，剩余 M 处待决或未通过项：<逐条列出选项与风险，待导演决定继续改稿或确认>）`
@@ -92,9 +94,9 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
 
 ## 三、导演对话批准初稿前的四项核验（直通 `approve_draft`）
 
-当用户在对话中表示“确认初稿 / 定版”时，**不需要强制打开老版 `roughcut review` 页面**，但调用 `workflow_action(approve_draft)` 前必须完成以下四项核验：
+当用户在对话中表示“确认初稿 / 确认台本 / 定版”时，**不需要强制打开老版 `roughcut review` 页面**，但调用 `workflow_action(approve_draft)` 前必须完成以下四项核验：
 
 1. 调用 `workflow_status` 确认当前仍是同一 `run_id`、处于 `draft_review`、`outline` 批准为 `current` 且存在 `draft_anchor_ref`；同时调用 `content_draft_read(candidate_id)` 确认候选 `status == "current"` 且 `confirmed_by_user == False`（多代改稿如 V3→V2→V1 若需预检祖先，可沿 `parent_draft_id` 向上 `content_draft_read` 校验至 `draft_anchor_ref.artifact_id`；权威的完整祖先链与逐代哈希校验由 Core `workflow_action(approve_draft)` 执行）；
-2. 核对目标候选的 `artifact_id`、`schema_version`、`content_hash` 三元组与最近交付审阅页绑定的 `receipt.mutation` `content_draft_ref` 完全一致；
-3. 读取该版本对应的实时存档状态文件，确认无未处理的最新保存批注或非空未保存草稿（若有，先列出请用户确认是否先改稿或明确忽略）；
+2. 核对目标候选的 `artifact_id`、`schema_version`、`content_hash` 三元组与最近交付 `Roughcut / 台本` 绑定的 `receipt.mutation` `content_draft_ref` 完全一致；
+3. 确认各审阅端页头均已显示 `已保存` 且无未解决并发冲突，并读取该版本对应的实时存档状态文件（含单段与跨段 `endEntryId` / `entryIds` / `rangeLabel` 批注），确认无未处理的最新保存批注或残留旧草稿（若有，先列出请用户确认是否先改稿或明确忽略）；
 4. **防旧标签页误批**：核实用户明确确认了当前页头可见的 `version_label` / 短 `draft_id`（例如“确认 V2 定版”）；若用户只说了模糊的“确认/定版”且此前发生过同会话热切换，必须先复述最新版的 `version_label`、短 `draft_id`、精确时长与最新改动摘要，待用户明确确认该可见版本后，再传入精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 调用 `workflow_action(approve_draft)`。
