@@ -543,8 +543,14 @@ def test_serve_review_lifecycle_same_path_overwrite_and_rollback(tmp_path: Path,
         )
         assert bad_start.returncode == 1
         assert json.loads(bad_start.stderr)["previous_session_untouched"] is True
+        srv_check = _load_module("serve_review_rb_check", SERVE_SCRIPT)
+        v1_sha12 = hashlib.sha256(v1_bytes).hexdigest()[:12]
+        expected_served_v1 = srv_check._inject_snapshot_meta(v1_bytes, v1_sha12)
         with opener.open(f"{origin}/", timeout=5) as resp:
-            assert resp.read() == v1_bytes
+            assert resp.headers.get("X-Roughcut-Snapshot-Sha") == v1_sha12
+            assert resp.read() == expected_served_v1
+        with opener.open(f"{origin}/download/html", timeout=5) as resp:
+            assert resp.read() == srv_check._sanitize_html_for_download(v1_bytes)
         with opener.open(f"{origin}/api/state", timeout=5) as resp:
             st_data = json.loads(resp.read().decode("utf-8"))
             assert len(st_data["comments"]) == 1 and st_data["comments"][0]["text"] == "V1批注"
@@ -568,7 +574,7 @@ def test_serve_review_lifecycle_same_path_overwrite_and_rollback(tmp_path: Path,
         assert rc == 1
         monkeypatch.undo()
 
-        # Verify restored session serves EXACT V1 HTML bytes & EXACT V1 live state
+        # Verify restored session serves EXACT V1 snapshot HTML & EXACT V1 live state
         status_res = _run_py(SERVE_SCRIPT, "status", "--session", "sess_rb", "--registry-dir", str(registry))
         assert status_res.returncode == 0
         status_data = json.loads(status_res.stdout)
@@ -576,7 +582,10 @@ def test_serve_review_lifecycle_same_path_overwrite_and_rollback(tmp_path: Path,
         assert status_data["package_id"] == "pkg-v1"
         restored_origin = f"http://127.0.0.1:{status_data['port']}"
         with opener.open(f"{restored_origin}/", timeout=5) as resp:
-            assert resp.read() == v1_bytes
+            assert resp.headers.get("X-Roughcut-Snapshot-Sha") == v1_sha12
+            assert resp.read() == expected_served_v1
+        with opener.open(f"{restored_origin}/download/html", timeout=5) as resp:
+            assert resp.read() == srv_check._sanitize_html_for_download(v1_bytes)
         with opener.open(f"{restored_origin}/api/state", timeout=5) as resp:
             restored_state = json.loads(resp.read().decode("utf-8"))
             assert len(restored_state["comments"]) == 1
@@ -1644,7 +1653,7 @@ const createAppHarness = (storage, { confirmFn = () => true, entries = null } = 
   }
 }
 
-// Case I (Post-R5 fix #3): Saving the first of TWO distinct recovered draft conflicts on S01-001 MUST preserve the second conflict!
+// Case I (Zero-draft unified UI): Keeping the first of TWO distinct recovered draft conflicts on S01-001 MUST preserve the second conflict and persist both as formal comments!
 {
   const makeWebStorage = () => {
     const m = new Map();
@@ -1679,31 +1688,23 @@ const createAppHarness = (storage, { confirmFn = () => true, entries = null } = 
   }));
 
   const { elements, getLastExport } = createAppHarness(store);
-  // Select S01-001 via clicking entry in #draft
-  elements.get('draft').dispatch('click', {
+  // Select S01-001 via clicking entry card in #script
+  elements.get('script').dispatch('click', {
     target: {
-      closest: sel => (sel === '.entry' ? { dataset: { id: 'S01-001' }, contains: () => false } : null),
+      closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-001' }, contains: () => false } : null),
     },
   });
   if (!elements.get('conflictBanner').classList.contains('show')) {
     throw new Error('Expected conflictBanner to be shown with 2 recovered draft conflicts');
   }
-  // Keep local on conflict #1 -> loads 草稿版本A -> click Save!
+  // Keep local on conflict #1 -> directly converts 草稿版本A into a formal comment!
   elements.get('conflictKeepLocal').click();
-  if (elements.get('comment').value !== '草稿版本A') {
-    throw new Error('Expected conflict #1 draft text 草稿版本A, got: ' + elements.get('comment').value);
-  }
-  elements.get('save').click();
 
   // Conflict #2 (草稿版本B) MUST STILL BE PRESENT in the conflict banner!
   if (!elements.get('conflictBanner').classList.contains('show')) {
-    throw new Error('Saving conflict #1 must NOT wipe the remaining distinct draft conflict #2 on S01-001');
+    throw new Error('Keeping conflict #1 must NOT wipe the remaining distinct draft conflict #2 on S01-001');
   }
   elements.get('conflictKeepLocal').click();
-  if (elements.get('comment').value !== '草稿版本B') {
-    throw new Error('Expected remaining conflict #2 text 草稿版本B after saving #1, got: ' + elements.get('comment').value);
-  }
-  elements.get('save').click();
   if (elements.get('conflictBanner').classList.contains('show')) {
     throw new Error('Banner should clear once BOTH conflicts have been resolved');
   }
@@ -1711,6 +1712,35 @@ const createAppHarness = (storage, { confirmFn = () => true, entries = null } = 
   const savedTexts = JSON.parse(getLastExport()).comments.map(c => c.text).sort();
   if (JSON.stringify(savedTexts) !== JSON.stringify(['草稿版本A', '草稿版本B'])) {
     throw new Error('Both saved conflicting drafts must appear in exported comments, got: ' + JSON.stringify(savedTexts));
+  }
+
+  // Cross-paragraph range fields (endEntryId / entryIds / rangeLabel) preserved in makeConflictKey, tab recovery & JSON export!
+  const kSingle = makeConflictKey({
+    kind: 'comment', commentId: 'cx', entryId: 'S01-001', server_rev: 1,
+    localComment: { id: 'cx', entryId: 'S01-001', endEntryId: 'S01-002', entryIds: ['S01-001', 'S01-002'], rangeLabel: 'S01-001～S01-002', text: '跨段删' },
+  });
+  const kOtherRange = makeConflictKey({
+    kind: 'comment', commentId: 'cx', entryId: 'S01-001', server_rev: 1,
+    localComment: { id: 'cx', entryId: 'S01-001', endEntryId: 'S01-003', entryIds: ['S01-001', 'S01-002', 'S01-003'], rangeLabel: 'S01-001～S01-003', text: '跨段删' },
+  });
+  if (kSingle === kOtherRange) {
+    throw new Error('makeConflictKey must differentiate distinct cross-paragraph range fields');
+  }
+  const storeRange = makeWebStorage();
+  const rangeComment = {
+    id: 'c-range-1', entryId: 'S01-001', endEntryId: 'S01-002',
+    entryIds: ['S01-001', 'S01-002'], rangeLabel: 'S01-001～S01-002',
+    status: '', text: '跨段合并压缩', quote: '跨段原文', baseRev: 0,
+  };
+  storeRange.setItem(bucketPrefix + 'inst-range', JSON.stringify({
+    updatedAt: 1200, closed: true, conflicts: [],
+    pending: { commentUpserts: [{ id: 'c-range-1', baseRev: 0, op: rangeComment }], commentDeletes: [], draftUpserts: [], draftClears: [] },
+  }));
+  const hRange = createAppHarness(storeRange);
+  hRange.elements.get('exportJson').click();
+  const expRange = JSON.parse(hRange.getLastExport()).comments.find(c => c.id === 'c-range-1');
+  if (!expRange || expRange.endEntryId !== 'S01-002' || JSON.stringify(expRange.entryIds) !== JSON.stringify(['S01-001', 'S01-002']) || expRange.rangeLabel !== 'S01-001～S01-002') {
+    throw new Error('Cross-paragraph range fields must survive tab recovery and JSON export, got: ' + JSON.stringify(expRange));
   }
 }
 
@@ -1833,3 +1863,1773 @@ console.log('SYNC_OK');
     assert "CANONICAL_CONTRACT.read_bytes()" in val_text
     assert "skill_contract.read_bytes() != contract" in val_text
     assert "contract_destination.read_bytes()" in val_text
+
+
+def test_offline_html_zero_token_abs_path_and_legacy_comment_escape_sanitization(tmp_path: Path) -> None:
+    srv_mod = _load_module("serve_review_sanitize", SERVE_SCRIPT)
+
+    # 1. render_review_page.py scrubs absolute original_file, token= URLs, authorized_* keys, and escapes <!-- as <\u0021--
+    data = _sample_review_data(package_id="pkg-clean-offline")
+    data["lan_url"] = "http://192.168.1.50:9900/?token=TOPSECRET_JSON&view=1"
+    data["mdns_url"] = "http://myhost.local:9900/?token=MDNS_SECRET"
+    data["access_token"] = "RAW_ACCESS_TOKEN"
+    data["authorized_lan_url"] = "http://192.168.1.50:9900/?token=AUTH_SECRET"
+    data["entries"][0]["original_file"] = "/private/media/root/CamA/C0001.mp4"
+    data["entries"][0]["text"] = "正文含 <!-- HTML注释 --> 与 </script> 防注入"
+    in_path = tmp_path / "dirty_input.json"
+    out_path = tmp_path / "clean_output.html"
+    in_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    res = _run_py(
+        RENDER_SCRIPT,
+        "--input",
+        str(in_path),
+        "--output",
+        str(out_path),
+        "--lan-url",
+        "http://192.168.1.50:9900/?token=CLI_LAN_SECRET&foo=bar",
+        "--require-roughcut-binding",
+    )
+    assert res.returncode == 0, res.stderr
+    rendered = out_path.read_text(encoding="utf-8")
+    for secret in ("TOPSECRET_JSON", "MDNS_SECRET", "RAW_ACCESS_TOKEN", "AUTH_SECRET", "CLI_LAN_SECRET", "/private/media/root/"):
+        assert secret not in rendered
+    assert r"<\u0021--" in rendered
+    assert "<!--" not in rendered.split("const DATA = ", 1)[1].split(";\n", 1)[0]
+    m_embed = srv_mod.DATA_EMBED_RE.search(rendered)
+    assert m_embed is not None
+    parsed = json.loads(m_embed.group(1))
+    assert parsed["entries"][0]["original_file"] == "CamA/C0001.mp4"
+    assert "authorized_lan_url" not in parsed
+    assert "access_token" not in parsed
+    assert parsed["lan_url"] == "http://192.168.1.50:9900/?foo=bar"
+
+    # 2. /download/html on a legacy HTML containing BOTH legacy <\!-- escape AND trailing token= in DATA + active LAN token
+    legacy_html = rendered.replace(r"<\u0021--", r"<\!--").replace(
+        '"lan_url": "http://192.168.1.50:9900/?foo=bar"',
+        '"lan_url": "http://192.168.1.50:9900/?token=SECRET_LEGACY_TOK&keep=1", "authorized_mdns_url": "http://h.local/?token=DROPME"',
+    )
+    legacy_path = tmp_path / "legacy.html"
+    legacy_path.write_text(legacy_html, encoding="utf-8")
+
+    reg = tmp_path / "dl_reg"
+    try:
+        st = _run_py(
+            SERVE_SCRIPT,
+            "start",
+            "--session",
+            "sess_dl_clean",
+            "--html",
+            str(legacy_path),
+            "--port",
+            "0",
+            "--lan",
+            "--registry-dir",
+            str(reg),
+        )
+        assert st.returncode == 0, st.stderr
+        info = json.loads(st.stdout)
+        active_tok = info["authorized_local_url"].split("?token=", 1)[1]
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        with opener.open(info["authorized_local_url"], timeout=5) as r0:
+            assert r0.status == 200
+        with opener.open(f"http://127.0.0.1:{info['port']}/download/html", timeout=5) as r_dl:
+            dl_bytes = r_dl.read()
+        dl_text = dl_bytes.decode("utf-8")
+        assert "SECRET_LEGACY_TOK" not in dl_text
+        assert "DROPME" not in dl_text
+        assert active_tok not in dl_text
+        assert '<meta name="roughcut-snapshot-sha"' not in dl_text
+        m_dl = srv_mod.DATA_EMBED_RE.search(dl_text)
+        assert m_dl is not None
+        dl_data = json.loads(m_dl.group(1))
+        assert dl_data["package_id"] == "pkg-clean-offline"
+        assert "authorized_mdns_url" not in dl_data
+        assert dl_data["lan_url"] == "http://192.168.1.50:9900/?keep=1"
+        meta_dl = srv_mod.extract_metadata_from_bytes(dl_bytes)
+        assert meta_dl["package_id"] == "pkg-clean-offline"
+    finally:
+        _run_py(SERVE_SCRIPT, "stop", "--session", "sess_dl_clean", "--registry-dir", str(reg))
+
+
+def test_cross_paragraph_comments_undo_fresh_id_and_atomic_convert_drafts(tmp_path: Path) -> None:
+    srv_mod = _load_module("serve_review_xpara", SERVE_SCRIPT)
+    meta = {"package_id": "pkg-xp", "draft_id": "d_xp", "title": "跨段测试", "version": "V1", "mode": "review"}
+    store = srv_mod.ReviewStateStore(tmp_path / "state.json", tmp_path / "bak", meta)
+
+    def _apply(ops: dict[str, Any]):
+        return store.apply_client_ops({"package_id": "pkg-xp", "client_ops": ops})
+
+    # 1. Cross-paragraph comment with empty status merges, persists & detects conflict cleanly
+    s1, cf1 = _apply(
+        {
+            "upsertComments": [
+                {
+                    "id": "c_xp1",
+                    "entryId": "S01-001",
+                    "endEntryId": "S01-002",
+                    "entryIds": ["S01-001", "S01-002"],
+                    "rangeLabel": "S01-001～S01-002",
+                    "status": "",
+                    "text": "跨两段压缩",
+                    "quote": "跨段摘录",
+                    "baseRev": 0,
+                }
+            ]
+        }
+    )
+    assert cf1 == []
+    assert s1["comments"][0]["status"] == ""
+    assert s1["comments"][0]["endEntryId"] == "S01-002"
+    assert s1["comments"][0]["entryIds"] == ["S01-001", "S01-002"]
+    assert s1["comments"][0]["rangeLabel"] == "S01-001～S01-002"
+
+    # Stale update on c_xp1 produces conflict
+    _, cf_stale = _apply(
+        {"upsertComments": [{"id": "c_xp1", "entryId": "S01-001", "status": "修改", "text": "旧基线", "baseRev": 0}]}
+    )
+    assert len(cf_stale) == 1 and cf_stale[0]["commentId"] == "c_xp1"
+
+    # 2. Delete + Undo with fresh ID is NOT swallowed by tombstone
+    s_del, cf_del = _apply({"deleteCommentIds": ["c_xp1"]})
+    assert cf_del == []
+    assert s_del["comments"] == []
+    assert "c_xp1" in s_del["deletedIds"]
+    # Re-sending deleted id is swallowed by tombstone
+    s_tomb, _ = _apply(
+        {"upsertComments": [{"id": "c_xp1", "entryId": "S01-001", "status": "", "text": "复活旧ID", "baseRev": 0}]}
+    )
+    assert s_tomb["comments"] == []
+    # Undo using a fresh ID persists cleanly
+    s_undo, cf_undo = _apply(
+        {
+            "upsertComments": [
+                {
+                    "id": "c_xp1_undo_fresh",
+                    "entryId": "S01-001",
+                    "endEntryId": "S01-002",
+                    "entryIds": ["S01-001", "S01-002"],
+                    "rangeLabel": "S01-001～S01-002",
+                    "status": "",
+                    "text": "跨两段压缩",
+                    "baseRev": 0,
+                }
+            ]
+        }
+    )
+    assert cf_undo == []
+    assert len(s_undo["comments"]) == 1 and s_undo["comments"][0]["id"] == "c_xp1_undo_fresh"
+
+    # 3. Atomic client_ops.convertDrafts:
+    # Seed a legacy server draft
+    s_d, _ = _apply(
+        {"upsertDrafts": {"S01-002": {"text": "历史未存草稿", "status": "核实", "quote": "原句", "baseRev": 0}}}
+    )
+    draft_rev = s_d["drafts"]["S01-002"]["rev"]
+
+    # (a) Conflict (stale baseRev) MUST NOT delete server draft
+    s_bad_cv, cf_bad_cv = _apply(
+        {
+            "convertDrafts": [
+                {
+                    "entryId": "S01-002",
+                    "baseRev": draft_rev - 1,
+                    "commentId": "c_cv_bad",
+                    "status": "核实",
+                    "text": "历史未存草稿",
+                    "quote": "原句",
+                }
+            ]
+        }
+    )
+    assert len(cf_bad_cv) == 1
+    assert "S01-002" in s_bad_cv["drafts"]
+    assert all(c["id"] != "c_cv_bad" for c in s_bad_cv["comments"])
+
+    # (b) Concurrent double convert from 2 clients -> only ONE succeeds, zero duplicates!
+    def _do_convert(cid: str):
+        return _apply(
+            {
+                "convertDrafts": [
+                    {
+                        "entryId": "S01-002",
+                        "baseRev": draft_rev,
+                        "commentId": cid,
+                        "status": "核实",
+                        "text": "历史未存草稿",
+                        "quote": "原句",
+                    }
+                ]
+            }
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_do_convert, "c_cv_1")
+        f2 = pool.submit(_do_convert, "c_cv_2")
+        r1 = f1.result()
+        r2 = f2.result()
+    final_s = store.read()
+    assert "S01-002" not in final_s["drafts"]
+    converted = [c for c in final_s["comments"] if c["id"] in ("c_cv_1", "c_cv_2")]
+    assert len(converted) == 1
+
+    # (c) Delete converted comment, re-import draft, convert again with fresh ID -> succeeds (not swallowed by tombstone)
+    del_id = converted[0]["id"]
+    _apply({"deleteCommentIds": [del_id]})
+    s_re, _ = _apply(
+        {"upsertDrafts": {"S01-002": {"text": "重导草稿", "status": "修改", "quote": "", "baseRev": final_s["state_revision"]}}}
+    )
+    re_rev = s_re["drafts"]["S01-002"]["rev"]
+    s_re_cv, cf_re_cv = _apply(
+        {
+            "convertDrafts": [
+                {
+                    "entryId": "S01-002",
+                    "baseRev": re_rev,
+                    "commentId": "c_cv_fresh_after_del",
+                    "status": "修改",
+                    "text": "重导草稿",
+                }
+            ]
+        }
+    )
+    assert cf_re_cv == []
+    assert "S01-002" not in s_re_cv["drafts"]
+    assert any(c["id"] == "c_cv_fresh_after_del" for c in s_re_cv["comments"])
+
+    # 4. Node VM frontend tests: offline file:// legacy draft conversion, online importJson legacy drafts, and resolveSelectionAudioRange
+    node_bin = shutil.which("node")
+    if node_bin:
+        node_probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function extractFn(src, name) {
+  const re = new RegExp(`function ${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n  \\}`);
+  const m = src.match(re);
+  if (!m) throw new Error('Missing function ' + name);
+  return m[0];
+}
+
+// A. resolveSelectionAudioRange: forward, backward, Text nodes, multi-segment span, nested <mark>, cross-card null
+{
+  const fnCode = extractFn(appSrc, 'resolveSelectionAudioRange');
+  const resolveSelectionAudioRange = vm.runInNewContext(`(function(){ ${fnCode}; return resolveSelectionAudioRange; })()`);
+
+  const entriesById = {
+    'S01-001': {
+      id: 'S01-001',
+      startSeconds: 10,
+      endSeconds: 25,
+      audioSegments: [
+        { startSeconds: 10, endSeconds: 14 },
+        { startSeconds: 14.5, endSeconds: 19 },
+        { startSeconds: 20, endSeconds: 25 },
+      ],
+    },
+    'S01-002': { id: 'S01-002', startSeconds: 30, endSeconds: 40 },
+  };
+
+  function makeCard(id) {
+    const segs = [];
+    const card = {
+      nodeType: 1,
+      dataset: { id },
+      closest: sel => (sel.includes('.entry-card') ? card : null),
+      querySelectorAll: sel => (sel.includes('data-seg-idx') ? segs : []),
+      addSeg(idx) {
+        const segEl = {
+          nodeType: 1,
+          dataset: { segIdx: String(idx) },
+          closest: sel => {
+            if (sel.includes('data-seg-idx')) return segEl;
+            if (sel.includes('.turn-txt') || sel.includes('.p-text')) return segEl;
+            return card.closest(sel);
+          },
+        };
+        segs.push(segEl);
+        return segEl;
+      },
+    };
+    return card;
+  }
+
+  const card1 = makeCard('S01-001');
+  const seg0 = card1.addSeg(0);
+  const seg1 = card1.addSeg(1);
+  const seg2 = card1.addSeg(2);
+  const markInSeg2 = { nodeType: 1, parentElement: seg2, closest: sel => seg2.closest(sel) };
+  const textInSeg0 = { nodeType: 3, parentElement: seg0 };
+  const textInMark2 = { nodeType: 3, parentElement: markInSeg2 };
+
+  const card2 = makeCard('S01-002');
+  const segOther = card2.addSeg(0);
+  const textOther = { nodeType: 3, parentElement: segOther };
+
+  // Forward selection from Text in seg0 to Text inside <mark> in seg2
+  const rFwd = resolveSelectionAudioRange({
+    rangeCount: 1,
+    toString: () => '选中的两句',
+    getRangeAt: () => ({
+      collapsed: false,
+      startContainer: textInSeg0,
+      endContainer: textInMark2,
+      intersectsNode: node => node === seg0 || node === seg1 || node === seg2,
+    }),
+  }, entriesById);
+  if (!rFwd || !rFwd.sameCard || rFwd.audioRange[0] !== 10 || rFwd.audioRange[1] !== 25) {
+    throw new Error('Forward multi-seg selection failed: ' + JSON.stringify(rFwd));
+  }
+
+  // Backward selection (swapped endpoints) produces consistent [minStart, maxEnd]
+  const rBack = resolveSelectionAudioRange({
+    rangeCount: 1,
+    toString: () => '反向拖选',
+    getRangeAt: () => ({
+      collapsed: false,
+      startContainer: textInMark2,
+      endContainer: textInSeg0,
+      intersectsNode: node => node === seg0 || node === seg1 || node === seg2,
+    }),
+  }, entriesById);
+  if (!rBack || !rBack.sameCard || rBack.audioRange[0] !== 10 || rBack.audioRange[1] !== 25) {
+    throw new Error('Backward selection must produce consistent [minStart, maxEnd]: ' + JSON.stringify(rBack));
+  }
+
+  // Cross-card selection returns sameCard:false & audioRange:null (hides 听选区)
+  const rCross = resolveSelectionAudioRange({
+    rangeCount: 1,
+    toString: () => '跨卡片选区',
+    getRangeAt: () => ({
+      collapsed: false,
+      startContainer: textInSeg0,
+      endContainer: textOther,
+      intersectsNode: () => true,
+    }),
+  }, entriesById);
+  if (!rCross || rCross.sameCard !== false || rCross.audioRange !== null) {
+    throw new Error('Cross-card selection must hide audio audition range: ' + JSON.stringify(rCross));
+  }
+}
+
+// B. Offline file:// legacy draft one-click conversion & Online importJson legacy drafts conversion
+function runUiScenario(opts) {
+  const storageMap = new Map();
+  const storage = {
+    get length() { return storageMap.size; },
+    key: i => Array.from(storageMap.keys())[i] ?? null,
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: k => storageMap.delete(k),
+  };
+  if (opts.seedLocal) {
+    if (opts.seedLocal.comments) storage.setItem('rc_script_review:pkg-leg:comments', JSON.stringify(opts.seedLocal.comments));
+    if (opts.seedLocal.drafts) storage.setItem('rc_script_review:pkg-leg:drafts', JSON.stringify(opts.seedLocal.drafts));
+  }
+  const elements = new Map();
+  function makeEl(id) {
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: '', innerHTML: '', title: '', disabled: false,
+      dataset: {}, style: {}, files: [],
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        toggle: (c, f) => { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        contains: c => classes.has(c),
+      },
+      addEventListener: (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+      dispatch: (ev, eventObj = {}) => { for (const fn of (listeners.get(ev) || [])) fn(Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, eventObj)); },
+      click() { this.dispatch('click'); },
+      focus() {}, select() {}, blur() {}, scrollIntoView() {},
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 }),
+      contains: () => false,
+    };
+    return el;
+  }
+  const getEl = id => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+  let lastExport = null;
+  const postedBatches = [];
+  const doc = {
+    body: makeEl('body'),
+    getElementById: getEl,
+    querySelector: sel => (sel === 'meta[name="roughcut-snapshot-sha"]' ? null : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: tag => {
+      const el = makeEl(tag);
+      if (tag === 'a') el.click = () => {};
+      return el;
+    },
+    execCommand: () => true,
+  };
+  const win = {
+    location: { protocol: opts.protocol, search: '', pathname: '/', hash: '' },
+    top: null, self: null, innerWidth: 1280, innerHeight: 800,
+    localStorage: storage,
+    history: { replaceState: () => {} },
+    addEventListener: () => {},
+    getSelection: () => ({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} }),
+    confirm: () => true,
+    URL: {
+      createObjectURL: blob => { lastExport = blob._parts.join(''); return 'blob:x'; },
+      revokeObjectURL: () => {},
+    },
+    Blob: function(parts) { this._parts = parts; },
+    Audio: function() { this.addEventListener = () => {}; this.pause = () => {}; },
+    fetch: (url, init) => {
+      if (url.startsWith('/api/health')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, audio_enabled: false }) });
+      }
+      if (url.startsWith('/api/state') && (!init || !init.method || init.method === 'GET')) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ state_revision: 1, comments: [], drafts: {}, deletedIds: [] }),
+        });
+      }
+      if (url.startsWith('/api/state') && init && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        postedBatches.push(body);
+        const added = (body.client_ops && body.client_ops.upsertComments) || [];
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            state: {
+              state_revision: 2,
+              comments: added.map(c => Object.assign({ rev: 2 }, c)),
+              drafts: {},
+              deletedIds: [],
+            },
+            conflicts: [],
+          }),
+        });
+      }
+      return Promise.reject(new Error('offline'));
+    },
+    setTimeout: (fn) => { if (opts.immediateTimers) fn(); return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: fn => fn(),
+  };
+  win.top = win; win.self = win;
+  const ctx = vm.createContext({
+    window: win, location: win.location, document: doc, navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    localStorage: storage, Blob: win.Blob, URL: win.URL, Audio: win.Audio, fetch: win.fetch,
+    setTimeout: win.setTimeout, clearTimeout: win.clearTimeout, setInterval: win.setInterval, clearInterval: win.clearInterval,
+    requestAnimationFrame: win.requestAnimationFrame, confirm: win.confirm, console,
+    DATA: {
+      title: '遗留草稿测试', version: 'V1', mode: 'review', package_id: 'pkg-leg', draft_id: 'd_leg',
+      sections: [{ id: 'S01', title: '一' }],
+      entries: [{ id: 'S01-001', chapter: 'S01', type: '同期声', speaker: '甲', text: '测试句' }],
+    },
+  });
+  vm.runInContext(appSrc, ctx);
+  return { elements, storage, postedBatches, getLastExport: () => lastExport };
+}
+
+(async () => {
+  // Offline file:// legacy localStorage draft conversion
+  const off = runUiScenario({
+    protocol: 'file:',
+    seedLocal: { comments: [], drafts: { 'S01-001': { text: '离线旧草稿内容', status: '修改', quote: '测试句' } } },
+  });
+  if (!off.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Offline legacy draft banner must show on file://');
+  }
+  off.elements.get('legacyDraftBanner').dispatch('click', {
+    target: {
+      closest: sel => (sel === '[data-convert-draft]' ? { dataset: { convertDraft: 'S01-001', draftSource: 'offline' } } : null),
+    },
+  });
+  if (off.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Offline legacy draft banner must hide after conversion');
+  }
+  off.elements.get('exportJson').click();
+  const offComments = JSON.parse(off.getLastExport()).comments;
+  if (offComments.length !== 1 || offComments[0].text !== '离线旧草稿内容') {
+    throw new Error('Offline legacy draft must convert to formal comment: ' + JSON.stringify(offComments));
+  }
+
+  // Online importJson with legacy drafts -> banner appears -> convert pushes to /api/state
+  const on = runUiScenario({ protocol: 'http:', immediateTimers: true });
+  await new Promise(r => setImmediate(r));
+  const importPayload = JSON.stringify({
+    package_id: 'pkg-leg',
+    comments: [],
+    drafts: { 'S01-001': { text: '导入的旧草稿', status: '核实', quote: '测试句' } },
+  });
+  const fileInput = on.elements.get('fileImport');
+  fileInput.files = [{ text: () => Promise.resolve(importPayload) }];
+  fileInput.dispatch('change');
+  await new Promise(r => setImmediate(r));
+  if (!on.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Online importJson with legacy drafts must show legacyDraftBanner');
+  }
+  on.elements.get('legacyDraftBanner').dispatch('click', {
+    target: {
+      closest: sel => (sel === '[data-convert-draft]' ? { dataset: { convertDraft: 'S01-001', draftSource: 'imported' } } : null),
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  if (on.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Online imported legacy draft banner must clear after conversion');
+  }
+  const pushed = on.postedBatches.some(b =>
+    b.client_ops && Array.isArray(b.client_ops.upsertComments) && b.client_ops.upsertComments.some(c => c.text === '导入的旧草稿')
+  );
+  if (!pushed) {
+    throw new Error('Online imported legacy draft conversion must POST upsertComments to /api/state');
+  }
+  console.log('FRONTEND_XPARA_OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", node_probe, str(APP_JS)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert "FRONTEND_XPARA_OK" in proc.stdout
+
+
+def test_serve_review_audio_contract_snapshot_meta_range_isolation_and_hotswap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pure-Python /api/audio, snapshot-sha immutability, RFC 9110 Range, isolation & hot-swap tests (no external FFmpeg)."""
+    srv_mod = _load_module("serve_review_audio_pure", SERVE_SCRIPT)
+
+    # 1. project.json resolves BOTH linked (absolute_path) AND copied (project_relative_path)
+    proj_dir = tmp_path / "roughcut_proj"
+    media_dir = tmp_path / "source_media"
+    proj_dir.mkdir()
+    media_dir.mkdir()
+    linked_file = media_dir / "camA.mp4"
+    linked_file.write_bytes(b"LINKED_MEDIA_BYTES")
+    copied_dir = proj_dir / "sources"
+    copied_dir.mkdir()
+    copied_file = copied_dir / "camB.mp4"
+    copied_file.write_bytes(b"COPIED_MEDIA_BYTES")
+    (proj_dir / "project.json").write_text(
+        json.dumps(
+            {
+                "project_id": "p_audio",
+                "sources": [
+                    {"source_id": "src_linked", "import_mode": "linked", "locator": {"absolute_path": str(linked_file)}},
+                    {
+                        "source_id": "src_copied",
+                        "import_mode": "copied",
+                        "locator": {"project_relative_path": "sources/camB.mp4"},
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    media_sources, media_parents = srv_mod._load_media_sources(project_dir=proj_dir, media_map_path=None)
+    assert media_sources["by_source_id"]["src_linked"]["media_path"] == linked_file.resolve()
+    assert media_sources["by_source_id"]["src_copied"]["media_path"] == copied_file.resolve()
+    assert media_dir.resolve() in media_parents
+    assert copied_dir.resolve() in media_parents
+
+    # 2. Write-path isolation rejects state / backup / registry / ready-json inside project OR mapped media parent dirs
+    for bad_path in (proj_dir / "state.json", media_dir / "cache", proj_dir / "sub" / "ready.json"):
+        with pytest.raises(ValueError, match="Refusing to place"):
+            srv_mod._assert_write_path_isolated(bad_path, "state", project_dir=proj_dir, media_dirs=media_parents)
+
+    # 3. RFC 9110 single-range parser covers all 3 forms + 416 out-of-bounds + multi-range fallback
+    assert srv_mod._parse_single_byte_range("bytes=0-15", 100) == ("ok", (0, 15))
+    assert srv_mod._parse_single_byte_range("bytes=10-", 100) == ("ok", (10, 99))
+    assert srv_mod._parse_single_byte_range("bytes=-8", 100) == ("ok", (92, 99))
+    assert srv_mod._parse_single_byte_range("bytes=0-500", 100) == ("ok", (0, 99))
+    assert srv_mod._parse_single_byte_range("bytes=100-120", 100) == ("unsatisfiable", None)
+    assert srv_mod._parse_single_byte_range("bytes=-0", 100) == ("unsatisfiable", None)
+    assert srv_mod._parse_single_byte_range("bytes=0-1, 2-3", 100) == ("none", None)
+
+    # 4. Live HTTP tests with fake cached clip bytes (zero FFmpeg dependency) + LAN 403 + 404 + 409 + 503 + 206/416
+    data = _sample_review_data(package_id="pkg-aud-v1", draft_id="d_aud_v1", version_label="V1")
+    data["entries"][0]["source_id"] = "src_linked"
+    data["entries"][0]["startSeconds"] = 1.0
+    data["entries"][0]["endSeconds"] = 5.0
+    html_in = tmp_path / "aud_v1.json"
+    html_v1 = tmp_path / "aud_v1.html"
+    html_in.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    assert _run_py(RENDER_SCRIPT, "--input", str(html_in), "--output", str(html_v1), "--require-roughcut-binding").returncode == 0
+    v1_raw = html_v1.read_bytes()
+    v1_sha12 = hashlib.sha256(v1_raw).hexdigest()[:12]
+
+    # Foreground serve immutability: overwrite source HTML after starting server -> GET / & /download/html stay frozen!
+    ready_file = tmp_path / "fg_ready.json"
+    fg_state = tmp_path / "fg_state.json"
+    fg_bak = tmp_path / "fg_bak"
+    fg_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(SERVE_SCRIPT),
+            "serve",
+            "--html",
+            str(html_v1),
+            "--port",
+            "0",
+            "--state",
+            str(fg_state),
+            "--backup-dir",
+            str(fg_bak),
+            "--ready-json",
+            str(ready_file),
+            "--project",
+            str(proj_dir),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready_data = None
+        for _ in range(100):
+            if ready_file.is_file() and ready_file.stat().st_size > 0:
+                ready_data = json.loads(ready_file.read_text(encoding="utf-8"))
+                break
+            import time as _t
+            _t.sleep(0.05)
+        assert ready_data is not None and ready_data["snapshot_sha12"] == v1_sha12
+        # Overwrite source HTML on disk while foreground server is running
+        html_v1.write_text("<html>OVERWRITTEN_ON_DISK</html>", encoding="utf-8")
+        fg_origin = f"http://127.0.0.1:{ready_data['port']}"
+        with urllib.request.urlopen(f"{fg_origin}/", timeout=5) as r_fg:
+            assert r_fg.headers.get("X-Roughcut-Snapshot-Sha") == v1_sha12
+            body_fg = r_fg.read().decode("utf-8")
+            assert f'<meta name="roughcut-snapshot-sha" content="{v1_sha12}">' in body_fg
+            assert "OVERWRITTEN_ON_DISK" not in body_fg
+        with urllib.request.urlopen(f"{fg_origin}/download/html", timeout=5) as r_fg_dl:
+            assert "OVERWRITTEN_ON_DISK" not in r_fg_dl.read().decode("utf-8")
+    finally:
+        fg_proc.terminate()
+        fg_proc.wait(timeout=5)
+        html_v1.write_bytes(v1_raw)
+
+    # In-process ThreadingHTTPServer testing /api/audio status codes: 403 LAN unauth, 409 stale pkg/sha, 404 non-allowlist, 503 no ffmpeg, 206/416 Range
+    fake_clip = tmp_path / "audio_cache_unit" / "clip.m4a"
+    fake_clip.parent.mkdir(parents=True)
+    fake_clip_bytes = bytes(range(64))
+    fake_clip.write_bytes(fake_clip_bytes)
+
+    class _FakeAudioMgr:
+        def __init__(self, enabled: bool, allowlist: dict[str, Any]) -> None:
+            self.enabled = enabled
+            self.allowlist = allowlist
+
+        def get_clip(self, entry_id: str):
+            if entry_id not in self.allowlist:
+                return None, None, None, (404, "Audio entry not available")
+            if not self.enabled:
+                return None, None, None, (503, "ffmpeg_unavailable")
+            return fake_clip, "audio/mp4", self.allowlist[entry_id], None
+
+    meta_v1 = srv_mod.extract_metadata_from_bytes(v1_raw)
+    m_v1 = srv_mod.DATA_EMBED_RE.search(v1_raw.decode("utf-8"))
+    assert m_v1 is not None
+    allowlist_v1 = srv_mod._build_audio_allowlist(srv_mod._parse_embedded_data_json(m_v1.group(1)), media_sources)
+    assert "S01-001" in allowlist_v1
+
+    for lan_flag, ffmpeg_ok in ((True, True), (False, False)):
+        store_u = srv_mod.ReviewStateStore(tmp_path / f"st_{lan_flag}.json", tmp_path / f"bk_{lan_flag}", meta_v1)
+        handler_cls = srv_mod.make_handler(
+            html_v1,
+            store_u,
+            "lan" if lan_flag else "local",
+            {"port": 0, "lan_ip": "127.0.0.1", "mdns_host": None},
+            server_id="srv_aud_unit",
+            cookie_name="rc_aud_cookie",
+            access_token="TOK_AUD_SECRET" if lan_flag else None,
+            download_name="台本.html",
+            raw_snapshot_bytes=v1_raw,
+            served_html_bytes=srv_mod._inject_snapshot_meta(v1_raw, v1_sha12),
+            snapshot_sha12=v1_sha12,
+            audio_manager=_FakeAudioMgr(ffmpeg_ok, allowlist_v1),
+        )
+        httpd = srv_mod.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        import threading as _th
+        th = _th.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            raw_opener = urllib.request.build_opener()
+            if lan_flag:
+                # Unauthenticated LAN /api/audio -> 403
+                with pytest.raises(urllib.error.HTTPError) as exc_403:
+                    raw_opener.open(f"{base}/api/audio?entry=S01-001&package_id=pkg-aud-v1&v={v1_sha12}", timeout=5)
+                assert exc_403.value.code == 403
+
+                # Authenticate via ?token=
+                jar = http.cookiejar.CookieJar()
+                auth_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                with auth_opener.open(f"{base}/?token=TOK_AUD_SECRET", timeout=5) as r_auth:
+                    assert r_auth.status == 200
+
+                # Stale package_id -> 409
+                with pytest.raises(urllib.error.HTTPError) as exc_409_pkg:
+                    auth_opener.open(f"{base}/api/audio?entry=S01-001&package_id=old-pkg&v={v1_sha12}", timeout=5)
+                assert exc_409_pkg.value.code == 409
+                # Stale snapshot_sha12 -> 409
+                with pytest.raises(urllib.error.HTTPError) as exc_409_sha:
+                    auth_opener.open(f"{base}/api/audio?entry=S01-001&package_id=pkg-aud-v1&v=deadbeef0000", timeout=5)
+                assert exc_409_sha.value.code == 409
+                # Non-allowlisted entry -> 404
+                with pytest.raises(urllib.error.HTTPError) as exc_404:
+                    auth_opener.open(f"{base}/api/audio?entry=NOT_EXIST&package_id=pkg-aud-v1&v={v1_sha12}", timeout=5)
+                assert exc_404.value.code == 404
+
+                # RFC 9110 Range: bytes=0-15, bytes=10-, bytes=-8 -> 206; out-of-bounds -> 416
+                for rng, expected in (
+                    ("bytes=0-15", fake_clip_bytes[0:16]),
+                    ("bytes=10-", fake_clip_bytes[10:]),
+                    ("bytes=-8", fake_clip_bytes[-8:]),
+                ):
+                    req = urllib.request.Request(
+                        f"{base}/api/audio?entry=S01-001&package_id=pkg-aud-v1&v={v1_sha12}",
+                        headers={"Range": rng},
+                    )
+                    with auth_opener.open(req, timeout=5) as r_rng:
+                        assert r_rng.status == 206
+                        assert r_rng.headers.get("Accept-Ranges") == "bytes"
+                        assert r_rng.read() == expected
+
+                req_416 = urllib.request.Request(
+                    f"{base}/api/audio?entry=S01-001&package_id=pkg-aud-v1&v={v1_sha12}",
+                    headers={"Range": "bytes=999-1010"},
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc_416:
+                    auth_opener.open(req_416, timeout=5)
+                assert exc_416.value.code == 416
+                assert exc_416.value.headers.get("Content-Range") == f"bytes */{len(fake_clip_bytes)}"
+            else:
+                # Missing FFmpeg -> 503
+                with pytest.raises(urllib.error.HTTPError) as exc_503:
+                    raw_opener.open(f"{base}/api/audio?entry=S01-001&package_id=pkg-aud-v1&v={v1_sha12}", timeout=5)
+                assert exc_503.value.code == 503
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # 5. Hot-swap V1 -> V2 inherits --project, returns 409 on old V1 pkg/sha, rollback restores project, and stop cleans audio_cache
+    reg = tmp_path / "hotswap_aud_reg"
+    html_v2 = _render_test_html(tmp_path, "aud_v2", package_id="pkg-aud-v2", draft_id="d_aud_v2", version_label="V2")
+    try:
+        st1 = _run_py(
+            SERVE_SCRIPT,
+            "start",
+            "--session",
+            "sess_hs_aud",
+            "--html",
+            str(html_v1),
+            "--project",
+            str(proj_dir),
+            "--port",
+            "0",
+            "--registry-dir",
+            str(reg),
+        )
+        assert st1.returncode == 0, st1.stderr
+        i1 = json.loads(st1.stdout)
+        origin = f"http://127.0.0.1:{i1['port']}"
+        # Create an owned clip marker file inside session audio_cache to verify stop cleans it up
+        cache_dir = reg / "audio_cache" / srv_mod._stable_id_slug("sess_hs_aud", "default")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "rcclip_s01_001_000000000001.m4a").write_bytes(b"cache")
+
+        # Hot-swap to V2 WITHOUT repeating --project -> must inherit project_dir
+        st2 = _run_py(
+            SERVE_SCRIPT,
+            "start",
+            "--session",
+            "sess_hs_aud",
+            "--html",
+            str(html_v2),
+            "--registry-dir",
+            str(reg),
+        )
+        assert st2.returncode == 0, st2.stderr
+        i2 = json.loads(st2.stdout)
+        assert i2["port"] == i1["port"]
+        sess_spec_2 = json.loads(srv_mod._session_file(reg, "sess_hs_aud").read_text(encoding="utf-8"))
+        assert sess_spec_2["project_dir"] == str(proj_dir.resolve())
+        with urllib.request.urlopen(f"{origin}/api/health", timeout=5) as r_h:
+            h2 = json.loads(r_h.read().decode("utf-8"))
+            assert h2["package_id"] == "pkg-aud-v2"
+            assert h2["snapshot_sha12"] == i2["snapshot_sha12"]
+        # Requesting /api/audio with old V1 package_id/sha -> 409!
+        with pytest.raises(urllib.error.HTTPError) as exc_old:
+            urllib.request.urlopen(f"{origin}/api/audio?entry=S01-001&package_id=pkg-aud-v1&v={v1_sha12}", timeout=5)
+        assert exc_old.value.code == 409
+
+        # Simulated V3 crash -> rollback restores V2 AND its project_dir
+        html_v3 = _render_test_html(tmp_path, "aud_v3", package_id="pkg-aud-v3", draft_id="d_aud_v3", version_label="V3")
+        real_spawn = srv_mod._spawn_detached_daemon
+
+        def _crash_v3(reg_dir: Path, sess: str, spec: dict[str, Any]):
+            if spec["meta"]["package_id"] == "pkg-aud-v3":
+                return None, "boom v3"
+            return real_spawn(reg_dir, sess, spec)
+
+        monkeypatch.setattr(srv_mod, "_spawn_detached_daemon", _crash_v3)
+        rc3 = srv_mod.main(["start", "--session", "sess_hs_aud", "--html", str(html_v3), "--registry-dir", str(reg)])
+        assert rc3 == 1
+        monkeypatch.undo()
+        st_after = json.loads(
+            _run_py(SERVE_SCRIPT, "status", "--session", "sess_hs_aud", "--registry-dir", str(reg)).stdout
+        )
+        assert st_after["running"] is True
+        assert st_after["package_id"] == "pkg-aud-v2"
+        sess_spec_rb = json.loads(srv_mod._session_file(reg, "sess_hs_aud").read_text(encoding="utf-8"))
+        assert sess_spec_rb["project_dir"] == str(proj_dir.resolve())
+
+        # Stop cleans session audio_cache (invoke in-process so rollback child spawned in-process is cleanly reaped)
+        assert srv_mod.main(["stop", "--session", "sess_hs_aud", "--registry-dir", str(reg)]) == 0
+        assert not cache_dir.exists()
+    finally:
+        srv_mod.main(["stop", "--session", "sess_hs_aud", "--registry-dir", str(reg)])
+
+
+def test_serve_review_real_ffmpeg_audio_audition_e2e(tmp_path: Path) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not installed in this environment")
+
+    media_dir = tmp_path / "media"
+    proj_dir = tmp_path / "proj"
+    media_dir.mkdir()
+    proj_dir.mkdir()
+    wav_path = media_dir / "tone.wav"
+    gen = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(wav_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    missing_path = media_dir / "deleted_clip.wav"
+    (proj_dir / "project.json").write_text(
+        json.dumps(
+            {
+                "project_id": "p_e2e_aud",
+                "sources": [
+                    {"source_id": "src_tone", "import_mode": "linked", "locator": {"absolute_path": str(wav_path)}},
+                    {"source_id": "src_missing", "import_mode": "linked", "locator": {"absolute_path": str(missing_path)}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    data = _sample_review_data(package_id="pkg-ff-e2e", draft_id="d_ff_e2e", version_label="V1")
+    data["entries"][0]["source_id"] = "src_tone"
+    data["entries"][0]["startSeconds"] = 0.2
+    data["entries"][0]["endSeconds"] = 1.4
+    data["entries"].append(
+        {
+            "id": "S01-002",
+            "chapter": data["entries"][0]["chapter"],
+            "type": "同期声",
+            "draftBlockId": "blk_missing",
+            "speaker": "受访者",
+            "source_id": "src_missing",
+            "source": "deleted_clip",
+            "stamp": "00:00-00:01",
+            "startSeconds": 0.0,
+            "endSeconds": 1.0,
+            "text": "缺失原片测试",
+        }
+    )
+    in_j = tmp_path / "ff.json"
+    out_h = tmp_path / "ff.html"
+    in_j.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    assert _run_py(RENDER_SCRIPT, "--input", str(in_j), "--output", str(out_h), "--require-roughcut-binding").returncode == 0
+
+    reg = tmp_path / "ff_reg"
+    try:
+        # 1. With --project: /api/health reports audio_enabled=True, /api/audio transcodes .m4a + serves 206 Range
+        st = _run_py(
+            SERVE_SCRIPT,
+            "start",
+            "--session",
+            "sess_ff_e2e",
+            "--html",
+            str(out_h),
+            "--project",
+            str(proj_dir),
+            "--port",
+            "0",
+            "--registry-dir",
+            str(reg),
+        )
+        assert st.returncode == 0, st.stderr
+        info = json.loads(st.stdout)
+        origin = f"http://127.0.0.1:{info['port']}"
+        sha12 = info["snapshot_sha12"]
+        with urllib.request.urlopen(f"{origin}/api/health", timeout=5) as r_h:
+            health = json.loads(r_h.read().decode("utf-8"))
+            assert health["audio_enabled"] is True
+
+        req = urllib.request.Request(
+            f"{origin}/api/audio?entry=S01-001&package_id=pkg-ff-e2e&v={sha12}",
+            headers={"Range": "bytes=0-31"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r_aud:
+            assert r_aud.status == 206
+            chunk = r_aud.read()
+            assert len(chunk) == 32
+        srv_ff = _load_module("serve_review_ff_e2e_check", SERVE_SCRIPT)
+        cache_dir = reg / "audio_cache" / srv_ff._stable_id_slug("sess_ff_e2e", "default")
+        cache_files = [f for f in cache_dir.rglob("*") if f.is_file()]
+        assert any(f.suffix in (".m4a", ".wav") and f.stat().st_size > 100 for f in cache_files)
+        assert not any(f.name.endswith(".tmp") for f in cache_files)
+
+        # Missing source file -> 404
+        with pytest.raises(urllib.error.HTTPError) as exc_miss:
+            urllib.request.urlopen(
+                f"{origin}/api/audio?entry=S01-002&package_id=pkg-ff-e2e&v={sha12}",
+                timeout=10,
+            )
+        assert exc_miss.value.code == 404
+
+        # 2. Without --project / --media-map: /api/health reports audio_enabled=False
+        st_nomap = _run_py(
+            SERVE_SCRIPT,
+            "start",
+            "--session",
+            "sess_ff_nomap",
+            "--html",
+            str(out_h),
+            "--port",
+            "0",
+            "--registry-dir",
+            str(reg),
+        )
+        assert st_nomap.returncode == 0, st_nomap.stderr
+        nomap_info = json.loads(st_nomap.stdout)
+        with urllib.request.urlopen(f"http://127.0.0.1:{nomap_info['port']}/api/health", timeout=5) as r_nh:
+            assert json.loads(r_nh.read().decode("utf-8"))["audio_enabled"] is False
+    finally:
+        _run_py(SERVE_SCRIPT, "stop", "--session", "sess_ff_e2e", "--registry-dir", str(reg))
+        _run_py(SERVE_SCRIPT, "stop", "--session", "sess_ff_nomap", "--registry-dir", str(reg))
+
+
+def test_audio_cache_symlink_fail_closed_and_scoped_lru_eviction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding #1 [P0]: Symlinked audio_cache fails closed and LRU eviction only removes generated rcclip_* files."""
+    srv_mod = _load_module("serve_review_symlink_evict", SERVE_SCRIPT)
+
+    media_dir = tmp_path / "source_media"
+    media_dir.mkdir()
+    orig_media = media_dir / "C0001.mp4"
+    orig_media.write_bytes(b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE")
+
+    # 1. Symlinked audio_cache root -> _assert_audio_cache_safe raises ValueError
+    reg_sym = tmp_path / "reg_sym"
+    reg_sym.mkdir()
+    (reg_sym / "audio_cache").symlink_to(media_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        srv_mod._assert_audio_cache_safe(
+            reg_sym / "audio_cache",
+            reg_sym / "audio_cache" / "sess1",
+            reg_sym / "audio_cache" / "sess1" / "pkg1",
+            project_dir=None,
+            media_dirs=[media_dir],
+        )
+
+    # CLI `serve_review.py start` must also fail closed when audio_cache is symlinked
+    html_p = _render_test_html(tmp_path, "sym_test", package_id="pkg-sym-1", draft_id="d_sym", version_label="V1")
+    res_sym = _run_py(
+        SERVE_SCRIPT,
+        "start",
+        "--session",
+        "sess_sym",
+        "--html",
+        str(html_p),
+        "--port",
+        "0",
+        "--registry-dir",
+        str(reg_sym),
+    )
+    assert res_sym.returncode == 1
+    assert "symlink" in res_sym.stderr.lower() or "refused" in res_sym.stderr.lower()
+    assert orig_media.is_file()
+
+    # 2. Symlinked session subdir -> AudioClipManager.get_clip fails closed and leaves media untouched
+    reg_sym2 = tmp_path / "reg_sym2"
+    (reg_sym2 / "audio_cache").mkdir(parents=True)
+    sess_sym = reg_sym2 / "audio_cache" / "sess_evil"
+    sess_sym.symlink_to(media_dir)
+    mgr_sym = srv_mod.AudioClipManager(
+        allowlist={"S01-001": {"source_path": str(orig_media), "clip_start": 0.0, "clip_end": 2.0, "clip_duration": 2.0}},
+        ffmpeg_path="/usr/bin/true",
+        cache_dir=sess_sym / "pkg1",
+        session_cache_dir=sess_sym,
+        snapshot_sha12="abc123456789",
+        package_id="pkg-sym-1",
+    )
+    clip_p, _, _, err = mgr_sym.get_clip("S01-001")
+    assert clip_p is None and err is not None and err[0] == 500
+    assert orig_media.is_file()
+
+    # 3. Scoped LRU eviction: evicts oldest rcclip_* cache files only, NEVER touches arbitrary files or symlinks
+    cache_root = tmp_path / "clean_reg" / "audio_cache" / "sess_ok"
+    pkg_dir = cache_root / "pkg_ok"
+    pkg_dir.mkdir(parents=True)
+
+    old_clip = pkg_dir / "rcclip_s01_001_000000000001.m4a"
+    new_clip = pkg_dir / "rcclip_s01_002_000000000002.m4a"
+    foreign_file = pkg_dir / "important_footage.mp4"
+    foreign_m4a = pkg_dir / "user_recording.m4a"
+    symlink_clip = pkg_dir / "rcclip_s01_003_000000000003.m4a"
+
+    old_clip.write_bytes(b"A" * 100)
+    new_clip.write_bytes(b"B" * 100)
+    foreign_file.write_bytes(b"C" * 500)
+    foreign_m4a.write_bytes(b"D" * 500)
+    symlink_clip.symlink_to(orig_media)
+    os.utime(old_clip, (1000, 1000))
+    os.utime(new_clip, (2000, 2000))
+
+    monkeypatch.setattr(srv_mod, "AUDIO_SESSION_CACHE_LIMIT_BYTES", 120)
+    mgr_ok = srv_mod.AudioClipManager(
+        allowlist={},
+        ffmpeg_path=None,
+        cache_dir=pkg_dir,
+        session_cache_dir=cache_root,
+        snapshot_sha12="abc123456789",
+        package_id="pkg-ok-1",
+    )
+    mgr_ok._evict_lru_cache(new_clip)
+
+    assert not old_clip.exists(), "Oldest rcclip_* cache file should be evicted"
+    assert new_clip.is_file(), "Newest rcclip_* cache file within quota should remain"
+    assert foreign_file.is_file(), "Non-cache .mp4 file must NEVER be unlinked by eviction"
+    assert foreign_m4a.is_file(), "Non-rcclip .m4a file must NEVER be unlinked by eviction"
+    assert symlink_clip.is_symlink(), "Symlink inside cache dir must NEVER be unlinked or followed"
+    assert orig_media.is_file() and orig_media.read_bytes() == b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE"
+
+    # 4. Round 2 P0: Bidirectional path isolation rejects cache dir that is an ANCESTOR of mapped media dir
+    nested_media = cache_root / "nested_user_media"
+    nested_media.mkdir()
+    nested_footage = nested_media / "CAM_A_ORIG.mp4"
+    nested_footage.write_bytes(b"NESTED_ORIGINAL_FOOTAGE_MUST_SURVIVE")
+    with pytest.raises(ValueError, match="Refusing to place"):
+        srv_mod._assert_audio_cache_safe(
+            cache_root.parent,
+            cache_root,
+            pkg_dir,
+            project_dir=None,
+            media_dirs=[nested_media],
+        )
+
+    # 5. Round 2 P0: _cleanup_owned_audio_cache (used by `stop`) deletes ONLY rcclip_* & .rcclip_*.tmp, NEVER non-owned media or non-empty dirs
+    owned_tmp = pkg_dir / ".rcclip_s01_002_000000000002_abcdef12.tmp"
+    owned_tmp.write_bytes(b"TMP")
+    empty_pkg_dir = cache_root / "pkg_empty"
+    empty_pkg_dir.mkdir()
+    empty_pkg_clip = empty_pkg_dir / "rcclip_s01_009_000000000009.m4a"
+    empty_pkg_clip.write_bytes(b"CLIP")
+
+    srv_mod._cleanup_owned_audio_cache(cache_root.parent, cache_root)
+    assert not new_clip.exists() and not owned_tmp.exists() and not empty_pkg_clip.exists()
+    assert not empty_pkg_dir.exists(), "Empty package cache dir should be removed via rmdir"
+    assert foreign_file.is_file(), "Non-owned footage inside cache dir must survive stop cleanup"
+    assert foreign_m4a.is_file(), "Non-owned .m4a inside cache dir must survive stop cleanup"
+    assert nested_footage.is_file() and nested_footage.read_bytes() == b"NESTED_ORIGINAL_FOOTAGE_MUST_SURVIVE"
+    assert orig_media.is_file() and orig_media.read_bytes() == b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE"
+
+
+def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(tmp_path: Path) -> None:
+    """Finding #2 [P0] + [P1 #6]: Recursive list/string token scrubbing and /download/html original_file sanitization."""
+    srv_mod = _load_module("serve_review_sanitize_check", SERVE_SCRIPT)
+
+    data = _sample_review_data(package_id="pkg-scrub-1", draft_id="d_scrub", version_label="V1")
+    data["intro_summary"] = [
+        "请勿分享 http://192.168.1.5:8765/?token=SECRET_INTRO_TOK&keep=1 授权地址",
+        "备用 https://studio.local:8765/review?a=1&token=SECRET_SECOND_TOK",
+        "HTML实体 http://192.168.1.5:8765/?view=1&amp;token=SECRET_ENTITY_TOK&amp;keep2=2",
+        "数值实体 http://192.168.1.5:8765/?view=1&#38;token=SECRET_NUM_ENT_TOK",
+    ]
+    data["footer_notes"] = ["日志地址 http://10.0.0.2:8765/api/state?token=SECRET_FOOTER_TOK"]
+    data["access_token"] = "TOP_LEVEL_SECRET"
+    data["nested_extra"] = [{"urls": ["http://127.0.0.1:8765/?token=SECRET_DEEP_TOK"]}]
+    data["source_index"] = {
+        "http://192.168.1.5:8765/?token=SECRET_JSON_KEY_TOK&k=1": "CamA",
+        "http://192.168.1.5:8765/?&#x09;token=SECRET_JSON_KEY_TAB_TOK": "CamB",
+    }
+
+    in_json = tmp_path / "scrub.json"
+    out_html = tmp_path / "scrub.html"
+    in_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    r_ren = _run_py(RENDER_SCRIPT, "--input", str(in_json), "--output", str(out_html), "--require-roughcut-binding")
+    assert r_ren.returncode == 0, r_ren.stderr
+    rendered = out_html.read_text(encoding="utf-8")
+
+    for secret in (
+        "SECRET_INTRO_TOK",
+        "SECRET_SECOND_TOK",
+        "SECRET_ENTITY_TOK",
+        "SECRET_NUM_ENT_TOK",
+        "SECRET_FOOTER_TOK",
+        "SECRET_DEEP_TOK",
+        "SECRET_JSON_KEY_TOK",
+        "SECRET_JSON_KEY_TAB_TOK",
+        "TOP_LEVEL_SECRET",
+    ):
+        assert secret not in rendered, f"Rendered HTML leaked token {secret}"
+    assert "keep=1" in rendered
+    assert "a=1" in rendered
+    assert "keep2=2" in rendered
+
+    # Legacy/historical HTML snapshot with BOTH list-embedded token, JSON key URL token, HTML-entity/WHATWG-tab <a href>, AND raw Unix/Windows/UNC original_file paths
+    unix_abs = "/home/example/shoot/CamA/C0001.MP4"
+    win_abs = "D:\\Shoot\\CamB\\B0002.MP4"
+    unc_abs = "//fileserver/share/CamC/C0003.MP4"
+    legacy_data = {
+        "title": "历史快照",
+        "version": "V1",
+        "mode": "review",
+        "package_id": "pkg-legacy-snap",
+        "source_index": {"http://192.168.1.5:8765/?token=LEGACY_KEY_SECRET": "src_1"},
+        "intro_summary": [
+            "历史链接 http://192.168.1.5:8765/?token=LEGACY_LIST_SECRET",
+            "实体链接 http://192.168.1.5:8765/?view=1&amp;token=LEGACY_ENTITY_LIST_SECRET",
+        ],
+        "lan_url": "http://192.168.1.5:8765/?token=LEGACY_LAN_SECRET",
+        "sections": [{"id": "S01", "title": "第一章"}],
+        "entries": [
+            {"id": "S01-001", "chapter": "S01", "type": "同期声", "text": "一", "original_file": unix_abs},
+            {"id": "S01-002", "chapter": "S01", "type": "同期声", "text": "二", "original_file": win_abs},
+            {"id": "S01-003", "chapter": "S01", "type": "同期声", "text": "三", "original_file": unc_abs},
+        ],
+    }
+    legacy_html = (
+        "<!DOCTYPE html><html><head><title>t</title></head><body>\n"
+        '<a href="http://192.168.1.5:8765/?view=1&amp;token=LEGACY_HREF_AMP_SECRET&amp;ok=1">打开</a>\n'
+        '<a href="/review?view=2&amp;&#116;oken=LEGACY_HREF_NUM_SECRET">相对</a>\n'
+        '<a href="http://192.168.1.5:8765/?&#x09;token=LEGACY_HREF_TAB_SECRET">制表符</a>\n'
+        '<a href="http://192.168.1.5:8765/?view=3&amp;&#x09;t&#x0a;oken=LEGACY_HREF_SPLIT_TAB_SECRET&amp;ok2=1">拆行</a>\n'
+        "<script>\n"
+        f"const DATA = {json.dumps(legacy_data, ensure_ascii=False)};\n"
+        "</script>\n</body></html>"
+    ).encode("utf-8")
+
+    sanitized_bytes = srv_mod._sanitize_html_for_download(legacy_html)
+    sanitized_text = sanitized_bytes.decode("utf-8")
+    for leak in (
+        "LEGACY_KEY_SECRET",
+        "LEGACY_LIST_SECRET",
+        "LEGACY_ENTITY_LIST_SECRET",
+        "LEGACY_LAN_SECRET",
+        "LEGACY_HREF_AMP_SECRET",
+        "LEGACY_HREF_NUM_SECRET",
+        "LEGACY_HREF_TAB_SECRET",
+        "LEGACY_HREF_SPLIT_TAB_SECRET",
+    ):
+        assert leak not in sanitized_text, f"/download/html leaked token {leak}"
+    assert "ok=1" in sanitized_text
+    assert "ok2=1" in sanitized_text
+    assert "/home/example" not in sanitized_text
+    assert "D:\\\\Shoot" not in sanitized_text and "D:\\Shoot" not in sanitized_text
+    assert "fileserver" not in sanitized_text
+
+    m = srv_mod.DATA_EMBED_RE.search(sanitized_text)
+    assert m is not None
+    parsed_dl = srv_mod._parse_embedded_data_json(m.group(1))
+    assert parsed_dl["entries"][0]["original_file"] == "CamA/C0001.MP4"
+    assert parsed_dl["entries"][1]["original_file"] == "CamB/B0002.MP4"
+    assert parsed_dl["entries"][2]["original_file"] == "CamC/C0003.MP4"
+
+    # Also verify live HTTP /download/html endpoint returns sanitized legacy HTML
+    legacy_path = tmp_path / "legacy_snap.html"
+    legacy_path.write_bytes(legacy_html)
+    meta = srv_mod.extract_metadata_from_bytes(legacy_html)
+    store = srv_mod.ReviewStateStore(tmp_path / "dl_st.json", tmp_path / "dl_bk", meta)
+    handler_cls = srv_mod.make_handler(
+        legacy_path,
+        store,
+        "local",
+        {"port": 0, "lan_ip": "127.0.0.1", "mdns_host": None},
+        server_id="srv_dl_san",
+        cookie_name="rc_dl_san",
+        access_token=None,
+        download_name="legacy.html",
+        raw_snapshot_bytes=legacy_html,
+    )
+    httpd = srv_mod.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    import threading as _th
+    th = _th.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/download/html", timeout=5) as resp:
+            dl_body = resp.read().decode("utf-8")
+            assert "LEGACY_LIST_SECRET" not in dl_body
+            assert "CamA/C0001.MP4" in dl_body
+            assert "CamB/B0002.MP4" in dl_body
+            assert "CamC/C0003.MP4" in dl_body
+            assert "/home/example" not in dl_body
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_strict_rfc9110_byte_range_rejects_signed_offsets(tmp_path: Path) -> None:
+    """Finding #8 [P2]: Strict RFC 9110 byte range parser rejects signed/whitespace offsets with HTTP 416."""
+    srv_mod = _load_module("serve_review_range_strict", SERVE_SCRIPT)
+
+    huge_num = "9" * 5000
+    for bad_hdr in (
+        "bytes=+2-+4",
+        "bytes=+0-5",
+        "bytes=0-+5",
+        "bytes= 0-5",
+        "bytes=0 -5",
+        "bytes=-+4",
+        "bytes=a-b",
+        f"bytes={huge_num}-",
+        f"bytes=0-{huge_num}",
+        f"bytes=-{huge_num}",
+    ):
+        status, rng = srv_mod._parse_single_byte_range(bad_hdr, 100)
+        assert status == "unsatisfiable" and rng is None, f"Header {bad_hdr!r} must be unsatisfiable, got {(status, rng)}"
+
+    assert srv_mod._parse_single_byte_range("bytes=0-15", 100) == ("ok", (0, 15))
+    assert srv_mod._parse_single_byte_range("bytes=10-", 100) == ("ok", (10, 99))
+    assert srv_mod._parse_single_byte_range("bytes=-8", 100) == ("ok", (92, 99))
+
+    # Verify live HTTP /api/audio returns 416 on Range: bytes=+2-+4
+    fake_clip = tmp_path / "rcclip_s01_001_000000000001.m4a"
+    fake_clip.write_bytes(bytes(range(64)))
+    html_p = _render_test_html(tmp_path, "rng_test", package_id="pkg-rng-1", draft_id="d_rng", version_label="V1")
+    raw_bytes = html_p.read_bytes()
+    sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    meta = srv_mod.extract_metadata_from_bytes(raw_bytes)
+    store = srv_mod.ReviewStateStore(tmp_path / "rng_st.json", tmp_path / "rng_bk", meta)
+
+    class _MockAudioMgr:
+        def get_clip(self, entry_id: str):
+            return fake_clip, "audio/mp4", {"clip_start": 0.0, "clip_end": 2.0, "clip_duration": 2.0}, None
+
+    handler_cls = srv_mod.make_handler(
+        html_p,
+        store,
+        "local",
+        {"port": 0, "lan_ip": "127.0.0.1", "mdns_host": None},
+        server_id="srv_rng",
+        cookie_name="rc_rng",
+        access_token=None,
+        download_name="rng.html",
+        raw_snapshot_bytes=raw_bytes,
+        served_html_bytes=srv_mod._inject_snapshot_meta(raw_bytes, sha12),
+        snapshot_sha12=sha12,
+        audio_manager=_MockAudioMgr(),
+    )
+    httpd = srv_mod.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    import threading as _th
+    th = _th.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_address[1]}/api/audio?entry=S01-001&package_id=pkg-rng-1&v={sha12}",
+            headers={"Range": "bytes=+2-+4"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_416:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_416.value.code == 416
+        assert exc_416.value.headers.get("Content-Range") == "bytes */64"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_review_app_round1_regressions_in_node_vm() -> None:
+    """Findings #4, #5, #6, #7 in Node VM: legacy draft double-click/reload, corrected text rendering, cross-card quote, stale audio metadata."""
+    node_bin = shutil.which("node")
+    assert node_bin, "node is required to run review_app.js regression tests"
+
+    node_probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function createHarness(opts = {}) {
+  const storageMap = opts.storageMap || new Map();
+  const storage = {
+    get length() { return storageMap.size; },
+    key: i => Array.from(storageMap.keys())[i] ?? null,
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: k => storageMap.delete(k),
+  };
+  const elements = new Map();
+  const docListeners = new Map();
+  const postedBatches = [];
+  const deferredPostResolvers = [];
+  const audioInstances = [];
+
+  function makeEl(id) {
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: '', innerHTML: '', title: '', disabled: false,
+      dataset: {}, style: {}, files: [],
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        toggle: (c, f) => { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        contains: c => classes.has(c),
+      },
+      addEventListener: (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+      dispatch: (ev, eventObj = {}) => { for (const fn of (listeners.get(ev) || [])) fn(Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, eventObj)); },
+      click() { this.dispatch('click'); },
+      focus() {}, select() {}, blur() {}, scrollIntoView() {},
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 100, top: 120, right: 200, bottom: 140, width: 100, height: 20 }),
+      contains: () => false,
+    };
+    return el;
+  }
+  const getEl = id => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+
+  function MockAudio() {
+    const ls = new Map();
+    const inst = {
+      dataset: {},
+      src: '',
+      readyState: 0,
+      _currentTime: 0,
+      currentTimeHistory: [],
+      playCount: 0,
+      pauseCount: 0,
+      metaListenersAdded: [],
+      get currentTime() { return this._currentTime; },
+      set currentTime(v) { this._currentTime = v; this.currentTimeHistory.push(v); },
+      addEventListener(ev, fn) {
+        if (!ls.has(ev)) ls.set(ev, []);
+        ls.get(ev).push(fn);
+        if (ev === 'loadedmetadata') this.metaListenersAdded.push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (!ls.has(ev)) return;
+        ls.set(ev, ls.get(ev).filter(f => f !== fn));
+      },
+      fire(ev) { for (const fn of [...(ls.get(ev) || [])]) fn(); },
+      activeListeners(ev) { return [...(ls.get(ev) || [])]; },
+      load() {},
+      play() { this.playCount++; return Promise.resolve(); },
+      pause() { this.pauseCount++; },
+    };
+    audioInstances.push(inst);
+    return inst;
+  }
+
+  let currentSelection = { rangeCount: 0, toString: () => '', removeAllRanges: () => {} };
+  const doc = {
+    body: makeEl('body'),
+    activeElement: null,
+    getElementById: getEl,
+    querySelector: sel => {
+      if (sel === 'meta[name="roughcut-snapshot-sha"]' && opts.snapshotSha) {
+        return { getAttribute: () => opts.snapshotSha };
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { if (!docListeners.has(ev)) docListeners.set(ev, []); docListeners.get(ev).push(fn); },
+    dispatch: (ev, eventObj = {}) => { for (const fn of (docListeners.get(ev) || [])) fn(Object.assign({ preventDefault() {}, stopPropagation() {} }, eventObj)); },
+    createElement: tag => makeEl(tag),
+    execCommand: () => true,
+  };
+
+  const winListeners = new Map();
+  const win = {
+    location: { protocol: opts.protocol || 'http:', search: '', pathname: '/', hash: '' },
+    top: null, self: null, innerWidth: 1280, innerHeight: 800,
+    localStorage: storage,
+    history: { replaceState: () => {} },
+    addEventListener: (ev, fn) => { if (!winListeners.has(ev)) winListeners.set(ev, []); winListeners.get(ev).push(fn); },
+    getSelection: () => currentSelection,
+    confirm: () => true,
+    URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
+    Blob: function(parts) { this._parts = parts; },
+    Audio: MockAudio,
+    fetch: (url, init) => {
+      if (url.startsWith('/api/health')) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            mode: 'local',
+            package_id: (opts.data || {}).package_id || 'pkg-r1',
+            snapshot_sha12: opts.snapshotSha || '',
+            audio_enabled: Boolean(opts.audioEnabled),
+          }),
+        });
+      }
+      if (url.startsWith('/api/state') && (!init || !init.method || init.method === 'GET')) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            package_id: (opts.data || {}).package_id || 'pkg-r1',
+            state_revision: 1,
+            comments: [],
+            drafts: {},
+            deletedIds: [],
+          }),
+        });
+      }
+      if (url.startsWith('/api/state') && init && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        postedBatches.push(body);
+        if (opts.deferPost) {
+          return new Promise(resolve => {
+            deferredPostResolvers.push(() => {
+              const added = (body.client_ops && body.client_ops.upsertComments) || [];
+              resolve({
+                ok: true, status: 200,
+                json: () => Promise.resolve({
+                  ok: true,
+                  state: {
+                    package_id: (opts.data || {}).package_id || 'pkg-r1',
+                    state_revision: 2,
+                    comments: added.map(c => Object.assign({ rev: 2 }, c)),
+                    drafts: {},
+                    deletedIds: [],
+                  },
+                  conflicts: [],
+                }),
+              });
+            });
+          });
+        }
+        const added = (body.client_ops && body.client_ops.upsertComments) || [];
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            state: {
+              package_id: (opts.data || {}).package_id || 'pkg-r1',
+              state_revision: 2,
+              comments: added.map(c => Object.assign({ rev: 2 }, c)),
+              drafts: {},
+              deletedIds: [],
+            },
+            conflicts: [],
+          }),
+        });
+      }
+      return Promise.reject(new Error('offline'));
+    },
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: fn => fn(),
+  };
+  win.top = win; win.self = win;
+
+  const ctx = vm.createContext({
+    window: win, location: win.location, document: doc,
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    localStorage: storage, Blob: win.Blob, URL: win.URL, Audio: win.Audio, fetch: win.fetch,
+    getSelection: win.getSelection, innerWidth: win.innerWidth,
+    setTimeout: win.setTimeout, clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval, clearInterval: win.clearInterval,
+    requestAnimationFrame: win.requestAnimationFrame, confirm: win.confirm, console,
+    DATA: opts.data,
+  });
+  vm.runInContext(appSrc, ctx);
+  return {
+    elements, doc, storage, storageMap, postedBatches, deferredPostResolvers, audioInstances,
+    setSelection: s => { currentSelection = s; },
+    dispatchWin: (ev, eventObj = {}) => { for (const fn of (winListeners.get(ev) || [])) fn(eventObj); },
+  };
+}
+
+const flush = () => new Promise(r => setTimeout(r, 15));
+
+(async () => {
+  const baseData = {
+    title: '回归测试台本', version: 'V1', mode: 'review', package_id: 'pkg-r1', draft_id: 'd_r1',
+    sections: [{ id: 'S01', title: '第一章' }],
+    entries: [
+      {
+        id: 'S01-001', chapter: 'S01', type: '同期声', speaker: '受访者',
+        startSeconds: 10, endSeconds: 20,
+        text: '这是校正后的正确台词',
+        audioSegments: [
+          { startSeconds: 10, endSeconds: 14, text: '这是错别字' },
+          { startSeconds: 14, endSeconds: 20, text: '原台词' },
+        ],
+      },
+      {
+        id: 'S01-002', chapter: 'S01', type: '同期声',
+        startSeconds: 30, endSeconds: 45,
+        turns: [{ speaker: '受访者', text: '校正后的单轮台词' }],
+        text: '校正后的单轮台词',
+        audioSegments: [
+          { startSeconds: 30, endSeconds: 36, text: '未校正前半' },
+          { startSeconds: 36, endSeconds: 45, text: '未校正后半' },
+        ],
+      },
+      {
+        id: 'S01-003', chapter: 'S01', type: '同期声',
+        startSeconds: 50, endSeconds: 60,
+        text: '甲句乙句',
+        audioSegments: [
+          { startSeconds: 50, endSeconds: 55, text: '甲句' },
+          { startSeconds: 55, endSeconds: 60, text: '乙句' },
+        ],
+      },
+    ],
+  };
+
+  // --- Finding #5: Corrected script text MUST NOT be overwritten by stale raw audioSegments ---
+  const h5 = createHarness({ protocol: 'file:', data: baseData });
+  const scriptHtml = h5.elements.get('script').innerHTML;
+  if (!scriptHtml.includes('这是校正后的正确台词') || scriptHtml.includes('这是错别字')) {
+    throw new Error('Finding #5 failed for e.text: ' + scriptHtml);
+  }
+  if (!scriptHtml.includes('校正后的单轮台词') || scriptHtml.includes('未校正前半')) {
+    throw new Error('Finding #5 failed for single-turn e.turns: ' + scriptHtml);
+  }
+  if (!scriptHtml.includes('data-seg-idx="0">甲句</span>') || !scriptHtml.includes('data-seg-idx="1">乙句</span>')) {
+    throw new Error('Finding #5 broke matching audioSegments span emission: ' + scriptHtml);
+  }
+
+  // --- Finding #6: Cross-card selection keeps floating toolbar & 引用到批注 working ---
+  const h6 = createHarness({ protocol: 'file:', data: baseData });
+  function makeCardNode(id) {
+    const card = { nodeType: 1, dataset: { id }, closest: sel => (sel.includes('.entry-card') ? card : null) };
+    const body = { nodeType: 1, closest: sel => (sel.includes('.p-text') ? body : card.closest(sel)) };
+    return { nodeType: 3, parentElement: body };
+  }
+  const n1 = makeCardNode('S01-001');
+  const n2 = makeCardNode('S01-002');
+  h6.setSelection({
+    rangeCount: 1,
+    toString: () => '跨卡片引用的台词片段',
+    removeAllRanges: () => {},
+    getRangeAt: () => ({
+      collapsed: false,
+      startContainer: n1,
+      endContainer: n2,
+      getBoundingClientRect: () => ({ left: 100, top: 150, width: 120, height: 24 }),
+    }),
+  });
+  h6.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!h6.elements.get('floatBar').classList.contains('show')) {
+    throw new Error('Finding #6 failed: floatBar must stay visible on cross-card selection');
+  }
+  if (h6.elements.get('fbPlay').style.display !== 'none' || h6.elements.get('fbSep').style.display !== 'none') {
+    throw new Error('Finding #6 failed: fbPlay and fbSep must be hidden on cross-card selection');
+  }
+  h6.elements.get('fbQuote').click();
+  const asideHtml = h6.elements.get('asideBody').innerHTML;
+  if (!asideHtml.includes('第 1–2 段') || !asideHtml.includes('跨卡片引用的台词片段')) {
+    throw new Error('Finding #6 failed: fbQuote did not select cross-card range & insert quote: ' + asideHtml);
+  }
+
+  // --- Finding #4: Online imported legacy drafts persist across refresh & ignore rapid double-click ---
+  const sharedStorage = new Map();
+  const h4a = createHarness({ protocol: 'http:', data: baseData, storageMap: sharedStorage, deferPost: true });
+  await flush();
+  const importPayload = JSON.stringify({
+    package_id: 'pkg-r1',
+    comments: [],
+    drafts: { 'S01-001': { text: '待确认的导入旧草稿', status: '修改', quote: '台词' } },
+  });
+  h4a.elements.get('fileImport').dispatch('change', {
+    target: { files: [{ text: () => Promise.resolve(importPayload) }], value: 'x.json' },
+  });
+  await flush();
+  if (!h4a.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Finding #4: legacyDraftBanner must show after import');
+  }
+  // Simulate page refresh BEFORE converting -> must survive via localStorage!
+  const h4b = createHarness({ protocol: 'http:', data: baseData, storageMap: sharedStorage, deferPost: true });
+  await flush();
+  if (!h4b.elements.get('legacyDraftBanner').classList.contains('show') || !h4b.elements.get('legacyDraftList').innerHTML.includes('待确认的导入旧草稿')) {
+    throw new Error('Finding #4 failed: imported legacy draft vanished after page refresh!');
+  }
+  // Rapid double-click on 转为正式批注 BEFORE server ack!
+  const clickConvert = () => h4b.elements.get('legacyDraftBanner').dispatch('click', {
+    target: { closest: sel => (sel === '[data-convert-draft]' ? { dataset: { convertDraft: 'S01-001', draftSource: 'imported' } } : null) },
+  });
+  clickConvert();
+  clickConvert();
+  if (!h4b.elements.get('legacyDraftList').innerHTML.includes('disabled') || !h4b.elements.get('legacyDraftList').innerHTML.includes('转存中')) {
+    throw new Error('Finding #4: convert button must show disabled/in-flight state while awaiting server ack');
+  }
+  if (h4b.postedBatches.length !== 1 || h4b.postedBatches[0].client_ops.upsertComments.length !== 1) {
+    throw new Error('Finding #4 failed: rapid double-click created duplicate upsertComments: ' + JSON.stringify(h4b.postedBatches));
+  }
+  // Resolve deferred server ack -> draft clears from memory AND localStorage
+  while (h4b.deferredPostResolvers.length) h4b.deferredPostResolvers.shift()();
+  await flush();
+  if (h4b.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Finding #4: legacyDraftBanner must hide after server ack');
+  }
+  const persistedImp = JSON.parse(sharedStorage.get('rc_script_review:pkg-r1:imported_drafts') || '{}');
+  if (Object.keys(persistedImp).length !== 0) {
+    throw new Error('Finding #4: persisted imported_drafts must be empty after ack: ' + JSON.stringify(persistedImp));
+  }
+
+  // --- Round 2 P1: Importing a 2nd legacy draft for the SAME entryId while 1st convert is in-flight MUST NOT be wiped by 1st ack ---
+  const r2Storage = new Map();
+  const h4c = createHarness({ protocol: 'http:', data: baseData, storageMap: r2Storage, deferPost: true });
+  await flush();
+  h4c.elements.get('fileImport').dispatch('change', {
+    target: {
+      files: [{ text: () => Promise.resolve(JSON.stringify({ package_id: 'pkg-r1', comments: [], drafts: { 'S01-001': { text: '第一份导入旧稿', status: '', quote: '' } } })) }],
+      value: 'imp1.json',
+    },
+  });
+  await flush();
+  // Start converting 1st draft (POST is deferred/in-flight)
+  h4c.elements.get('legacyDraftBanner').dispatch('click', {
+    target: { closest: sel => (sel === '[data-convert-draft]' ? { dataset: { convertDraft: 'S01-001', draftSource: 'imported' } } : null) },
+  });
+  // While 1st convert is still awaiting server ack, import a 2nd JSON with a DIFFERENT legacy draft on the SAME entryId!
+  h4c.elements.get('fileImport').dispatch('change', {
+    target: {
+      files: [{ text: () => Promise.resolve(JSON.stringify({ package_id: 'pkg-r1', comments: [], drafts: { 'S01-001': { text: '第二份新导入旧稿', status: '', quote: '' } } })) }],
+      value: 'imp2.json',
+    },
+  });
+  await flush();
+  // Resolve 1st convert ack -> ONLY 1st draft clears, 2nd draft MUST remain visible AND persisted!
+  if (!h4c.deferredPostResolvers.length) throw new Error('Round 2 P1 setup: expected deferred POST for 1st draft');
+  h4c.deferredPostResolvers.shift()();
+  await flush();
+  if (!h4c.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Round 2 P1 failed: 1st ack hid banner and dropped 2nd imported draft!');
+  }
+  const r2BannerHtml = h4c.elements.get('legacyDraftList').innerHTML;
+  if (!r2BannerHtml.includes('第二份新导入旧稿') || r2BannerHtml.includes('第一份导入旧稿')) {
+    throw new Error('Round 2 P1 failed: unexpected banner after 1st ack: ' + r2BannerHtml);
+  }
+  const r2Persisted = JSON.parse(r2Storage.get('rc_script_review:pkg-r1:imported_drafts') || '{}');
+  const r2Vals = Object.values(r2Persisted);
+  if (r2Vals.length !== 1 || r2Vals[0].text !== '第二份新导入旧稿') {
+    throw new Error('Round 2 P1 failed: 2nd imported draft not preserved in localStorage: ' + JSON.stringify(r2Persisted));
+  }
+
+  // --- Round 3 P1: Two open tabs (Tab A & Tab B); importing legacy draft in Tab A MUST NOT be wiped when Tab B pulls remote state ---
+  const multiTabStorage = new Map();
+  const tabA = createHarness({ protocol: 'http:', data: baseData, storageMap: multiTabStorage });
+  const tabB = createHarness({ protocol: 'http:', data: baseData, storageMap: multiTabStorage });
+  await flush();
+  // Import legacy draft in Tab A
+  tabA.elements.get('fileImport').dispatch('change', {
+    target: {
+      files: [{ text: () => Promise.resolve(JSON.stringify({ package_id: 'pkg-r1', comments: [], drafts: { 'S01-001': { text: '多标签不丢失的导入旧稿', status: '', quote: '' } } })) }],
+      value: 'mt.json',
+    },
+  });
+  await flush();
+  // Switch to Tab B and trigger visibilitychange / focus server pull (Tab B had empty in-memory importedLegacyDrafts)
+  tabB.doc.visibilityState = 'visible';
+  if (typeof tabB.dispatchWin === 'function') {
+    tabB.dispatchWin('visibilitychange');
+    tabB.dispatchWin('focus');
+  }
+  await flush();
+  // Reload Tab A -> imported draft MUST still exist in shared localStorage AND show in banner!
+  const tabAReload = createHarness({ protocol: 'http:', data: baseData, storageMap: multiTabStorage });
+  await flush();
+  if (!tabAReload.elements.get('legacyDraftBanner').classList.contains('show') || !tabAReload.elements.get('legacyDraftList').innerHTML.includes('多标签不丢失的导入旧稿')) {
+    throw new Error('Round 3 P1 failed: Tab B server pull wiped Tab A imported legacy draft! storage=' + multiTabStorage.get('rc_script_review:pkg-r1:imported_drafts'));
+  }
+
+  // --- Finding #7: Stale loadedmetadata ignored after card switch and Escape ---
+  const h7 = createHarness({ protocol: 'http:', data: baseData, audioEnabled: true, snapshotSha: 'sha123456789' });
+  await flush();
+  // Select S01-001 and start playing (seek to ratio 0.5 -> offset 7s on [8, 22])
+  h7.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-001' } } : null) },
+    shiftKey: false,
+  });
+  h7.elements.get('script').dispatch('pointerdown', {
+    target: {
+      closest: sel => (sel === '.pl-track' ? {
+        dataset: { track: 'S01-001' },
+        classList: { add() {}, remove() {} },
+        getBoundingClientRect: () => ({ left: 0, width: 100 }),
+      } : null),
+    },
+    clientX: 50,
+  });
+  const aud = h7.audioInstances[0];
+  if (!aud || aud.metaListenersAdded.length !== 1) {
+    throw new Error('Finding #7 setup: expected 1 loadedmetadata listener on card A');
+  }
+  const staleMetaA = aud.metaListenersAdded[0];
+  // Switch to S01-002 BEFORE card A's loadedmetadata fires!
+  h7.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-002' } } : null) },
+    shiftKey: false,
+  });
+  if (aud.activeListeners('loadedmetadata').length !== 0) {
+    throw new Error('Finding #7 failed: switching cards did not remove stale loadedmetadata listener');
+  }
+  // Start playing S01-002 at offset 0 (readyState still 0)
+  h7.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
+  });
+  // Manually fire stale A listener -> MUST be completely ignored!
+  const beforeTimes = aud.currentTimeHistory.length;
+  const beforePlays = aud.playCount;
+  staleMetaA();
+  if (aud.currentTimeHistory.length !== beforeTimes || aud.playCount !== beforePlays) {
+    throw new Error('Finding #7 failed: stale card A loadedmetadata mutated card B playback!');
+  }
+  // Now press Escape BEFORE card B's loadedmetadata fires, then fire card B's captured listener -> MUST NOT throw or play!
+  const staleMetaB = aud.metaListenersAdded[aud.metaListenersAdded.length - 1];
+  h7.doc.dispatch('keydown', { key: 'Escape' });
+  if (aud.activeListeners('loadedmetadata').length !== 0) {
+    throw new Error('Finding #7 failed: Escape did not remove pending loadedmetadata listener');
+  }
+  const playsBeforeEscFire = aud.playCount;
+  staleMetaB();
+  if (aud.playCount !== playsBeforeEscFire) {
+    throw new Error('Finding #7 failed: stale loadedmetadata resumed playback after Escape!');
+  }
+
+  console.log('ROUND1_VM_ALL_OK');
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", node_probe, str(APP_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "ROUND1_VM_ALL_OK"
+
