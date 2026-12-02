@@ -1,4 +1,4 @@
-# Roughcut「场记」与「台本」界面统一及核心交互升级方案（v4 · 定稿待执行）
+# Roughcut「场记」与「台本」界面统一及核心交互升级方案（v5 · 定稿待执行）
 
 ## 1. 背景与最终锁定结论
 
@@ -79,7 +79,10 @@
    - 列出覆盖当前选区的全部已有批注：每条批注可展示引用片段、时间与删除按钮；点击批注正文直接在原地 `<textarea>` 编辑并实时自动保存；清空正文即删除。
    - **删除与「撤销」事务边界（兼容服务端永久删除墓碑）**：删除一条批注将原 ID 写入 `deleteCommentIds`（符合服务端墓碑永久优先语义）；若用户点击 Toast 中的「撤销」，客户端**以全新唯一 ID** 重新插入该批注（完整恢复原正文、引用与跨段范围字段），绝不复用已被墓碑标记的旧 ID，确保撤销永远不会被服务端吞掉。
    - 列表下方常驻虚线新批注输入框（含已引用片段展示与清除按钮）：输入第一个字符立即生成新评论记录进入 `comments[]` 并触发防抖同步，彻底消除「既有自动保存又有未保存草稿」的割裂感。
-   - **历史旧版 `drafts` 原子安全过渡（零丢失、零重复、不被墓碑吞掉）**：新版前端不再产生新 `drafts`。若载入历史存档或导入旧 JSON 时发现非空 `drafts`，**不做启动自动转存**，而在右栏顶部展示清晰的只读提示条「检测到旧版未提交草稿（N 段）」，由用户在对应段落显式一键「转为正式批注」或「丢弃草稿」；点击「转为正式批注」时前端生成**全新唯一 `commentId`** 并调用服务端原子操作 `client_ops.convertDrafts`（不再拆分发送 `upsertComments` + `clearDrafts`），由服务端在单一锁与同一 `state_revision` 内校验并原子完成「写入新批注 + 清除该段草稿 + 写入 `draftClearedRev`」，确保草稿绝不会在批注未写入时被误清、两台设备同点转存绝不产生重复批注、删掉已转存批注后再次导入同一旧草稿也绝不会被旧墓碑吞掉。
+   - **历史旧版 `drafts` 全路径安全过渡（在线服务端 / 离线本地 / JSON 导入全覆盖）**：新版前端不再产生新 `drafts`。若载入旧存档或导入旧 JSON 时发现非空 `drafts`，**不做启动自动转存**，而在右栏顶部展示清晰的只读提示条「检测到旧版未提交草稿（N 段）」，由用户在对应段落显式一键「转为正式批注」或「丢弃草稿」，并按来源分流处理：
+     1. **在线服务端已有草稿**（来自 `/api/state` `state.drafts`）：前端生成**全新唯一 `commentId`** 并调用服务端原子操作 `client_ops.convertDrafts`（不再拆分发送 `upsertComments` + `clearDrafts`），由服务端在单一锁与同一 `state_revision` 内校验并原子完成「写入新批注 + 清除该段草稿 + 写入 `draftClearedRev`」，确保草稿绝不会在批注未写入时被误清、两台设备同点转存绝不产生重复批注、删评后再次导入也绝不会被旧墓碑吞掉；
+     2. **离线 `file://` 本地草稿**（来自 `localStorage` 或离线导入 JSON）：点击「转为正式批注」直接在本地以全新唯一 `commentId` 追加到 `comments[]`、从本地 `drafts` 移除并写入 `localStorage`，不依赖任何服务端接口；
+     3. **在线导入旧 JSON 中的 `drafts`**：`importJson` 同步识别非空 `drafts` 并保存在独立本地待处理池 `importedLegacyDrafts`（不直接覆写服务端 `state.drafts`）；点击「转为正式批注」时以全新唯一 `commentId` 通过 `client_ops.upsertComments` 写入服务端正式批注并在服务端确认后从 `importedLegacyDrafts` 移除，点击「丢弃草稿」仅从 `importedLegacyDrafts` 移除。
    - 底部仅展示**「第 X 章的其他批注」**（点击可直达对应段落并展开）。
 5. **跨段范围字段全链路贯穿与底层并发原语保留**
    - 所有评论的跨段范围字段（`endEntryId`、`entryIds`、`rangeLabel`）必须完整贯穿：
@@ -101,8 +104,8 @@
    - 在 `normalize_and_validate` 中：
      - 删除输入 JSON 中任何 `authorized_lan_url` / `authorized_mdns_url` / `authorized_local_url` / `access_token` 字段；
      - 对 `lan_url` / `mdns_url`（包括通过 `--lan-url` CLI 传入的值）解析 URL 并**剥离所有 `token` 查询参数（含大小写与编码变体）**；仅保留无令牌的基础访问地址，确保渲染产物与 `/download/html` 永远不会携带可用 LAN 令牌。
-3. **模板占位符与默认标题**：
-   - 保持 `__PAGE_TITLE__`、`__STYLE_CSS__`、`__DATA_JSON__`、`__APP_JS__` 单遍正则替换防注入机制不变。
+3. **模板占位符、合规内嵌 JSON 转义与默认标题**：
+   - 保持 `__PAGE_TITLE__`、`__STYLE_CSS__`、`__DATA_JSON__`、`__APP_JS__` 单遍正则替换防注入机制不变；同时将 `_safe_inline_json` 中 `<!--` 的转义从非标准 JSON 的 `<\!--` 升级为标准 RFC 8259 JSON 转义 `<\u0021--`（保留 `<\/`、`\u2028`、`\u2029`），既安全阻止 `</script>` / HTML 注释注入，又保证内嵌字符串可直接被标准 `json.loads` 解析。
    - 更新 `SCHEMA_EXAMPLE` 默认版本文案为 `V1｜台本审阅版（独立终审通过）`，补入 `source_id`、`original_file`、`audioSegments` 示例字段。
 
 ### 3.4 `serve_review.py` 状态扩展与只读原声切片端点设计
@@ -115,11 +118,12 @@
      - 若 `entryId not in drafts_map`（该草稿已被清空且无更新冲突）：视作幂等空操作，绝不额外新增重复评论；
      - 若 `commentId` 为空、已在 `deleted_set` 或 `comments_by_id` 中，或 `text.strip()` 为空：拒绝该条转换（抛出 `ValueError` 返回 `400`），**绝不删除草稿**；
      - 校验全部通过时，在同一锁与同一 `next_rev` 内**原子**写入 `comments_by_id[commentId]`、删除 `drafts_map[entryId]` 并置 `cleared_map[entryId] = next_rev`。
-2. **`/download/html` 结构化 JSON 感知脱敏（绝不损坏内嵌 JSON）**
+2. **`/download/html` 结构化 JSON 感知脱敏（兼容旧转义，绝不损坏内嵌 JSON）**
+   - 抽取共享解析辅助 `_parse_embedded_data_json(raw_json: str) -> Dict[str, Any]`，与既有 `extract_metadata_from_bytes`（`serve_review.py:196`）保持一致，在 `json.loads` 前先还原旧渲染器的 `<\/` 与 `<\!--` 转义（`.replace("<\\/", "</").replace("<\\!--", "<!--")`），确保含 `<!--` 正文的旧快照 100% 可解析。
    - 新增 `_sanitize_html_for_download(html_bytes: bytes, access_token: Optional[str] = None) -> bytes`：
-     1. 通过 `DATA_EMBED_RE` 精准定位并 `json.loads` 解析 `const DATA = {...};`，递归删除任何 `authorized_lan_url` / `authorized_mdns_url` / `authorized_local_url` / `access_token` 键，并对对象内 URL 字段及任意含 `token=` 的字符串值使用 `urllib.parse` 剥离 `token` 查询参数（含大小写与编码变体），再以 `_safe_inline_json` 重新序列化并用 lambda 替换安全写回 `const DATA = <json>;\n`；
+     1. 通过 `DATA_EMBED_RE` 精准定位 `const DATA = {...};` 并调用 `_parse_embedded_data_json` 解析，递归删除任何 `authorized_lan_url` / `authorized_mdns_url` / `authorized_local_url` / `access_token` 键，并对对象内 URL 字段及任意含 `token=` 的字符串值使用 `urllib.parse` 剥离 `token` 查询参数（含大小写与编码变体），再以合规 JSON 转义的 `_safe_inline_json`（使用 `<\u0021--` 与 `<\/`）重新序列化并用 lambda 替换安全写回 `const DATA = <json>;\n`；
      2. 仅对 `const DATA = ...;` 之外的其余 HTML 文本运行定界符安全正则 `([?&])([^=&\s"'<>]+)=([^&\s"'<>#;)]+)` 清洗残余 `token=` 及精确替换当前 `access_token`（含 URL 编码形式），绝不触碰 JSON 闭合引号、花括号或分号；
-     3. 下载响应从服务启动时冻结的不可变内存快照生成，保证即使托管旧渲染器生成的 HTML，下载产物也既无任何会话令牌又 100% 保持有效可解析的内嵌 JSON 与页面可打开性。
+     3. 下载响应从服务启动时冻结的不可变内存快照生成，保证即使托管含 `<\!--` 与尾字段 `lan_url` 的旧渲染器历史 HTML，下载产物也既无任何会话令牌又 100% 保持标准可解析的内嵌 JSON 与页面可打开性。
 3. **只读原声切片端点：`GET /api/audio?package_id=<pkg>&v=<snapshot_sha12>&entry=<entry_id>`**
    - **不可变快照冻结与页面自持 `snapshot_sha12`（`start` 与前台 `serve` 均生效）**：
      - `_run_server_loop` 启动时一次性读取 `snapshot_path.read_bytes()` 冻结为进程内不可变 `raw_snapshot_bytes`（前台 `serve` 亦不再每次请求重读磁盘源 HTML，避免源 HTML 被覆写导致页面与音频索引漂移），计算 `snapshot_sha12 = hashlib.sha256(raw_snapshot_bytes).hexdigest()[:12]`；
@@ -204,7 +208,7 @@
      - `recover-rename`（**同时覆盖 `--mode complete` 与 `--mode reconcile-index`**）：在 `_tx_lock` 内、**早于任何磁盘移动、日志状态改写或索引写入之前**统一执行前置校验：
        1. 若传入 `--notes` 存在 `sync_audio_conflicts`，立即 fail-closed 返回 `error_code = "sync_audio_conflict"`；
        2. 若日志含 `notes_sha256`（新版日志）：强校验传入 `--notes` 的规范化 SHA-256 与日志 `notes_sha256` 完全一致，不一致立即返回 `error_code = "journal_notes_mismatch"`；
-       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：结合日志保存的 `summary_map`（`saved_summary_map`）按当前 notes 归位后逐条校验日志中每个 `entry["asset_id"]` 存在于传入 `--notes` 且 `_compute_target_filename` 算出的目标文件名与 `Path(entry["new_relative_path"]).name` 一致，否则返回 `error_code = "journal_notes_mismatch"`（既兼容升级前合法中断事务，又阻断换成不同归位场记的错配发布）。
+       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：按**身份与语义角色兼容规则**校验（不对历史手工/旧序号文件名做脆弱的字面全等比对）：① 每条日志 `entry["asset_id"]` 必须存在于传入 `--notes` 且 `old_relative_path` 匹配；② 解析日志 `new_relative_path` 文件名中的语义标记（`-主轨` / `-副轨` / `-收声` / `__方言`），校验其不与传入 `--notes` 经 `_reconcile_sync_groups` 归位后的 `role`、`is_audio_main`、`dialect` 矛盾（例如目标文件名含 `-主轨` 而新 notes 归位为 `aux`、或含 `-收声` 而 `is_audio_main` 为 `False`、或 `__方言` 与 `dialect` 相反，均立即返回 `error_code = "journal_notes_mismatch"`）。这样既 100% 放行升级前合法的既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`，又在动磁盘/写索引前精准阻断换入主副轨翻转场记的错配发布。
        4. 通过上述校验后再执行既有 `hardlink_dual_path_present`（`reconcile-index`）、`external_refs_unconfirmed` / 外部工程引用扫描（`complete`）、剩余移动与索引发布。
      - `rollback-rename`：始终优先把磁盘文件安全还原回原始路径并更新 `rename_journal.json` / `rename_map.json`（绝不因场记冲突而卡死文件回滚）；文件还原后的索引发布分两种情况单独校验交接依据：
        1. 若存在可用 `--notes`（或日志记录的 `notes_path`）：若该 notes 无 `sync_audio_conflicts`，按还原后的真实磁盘路径重新发布干净的 `material_index.json`；若该 notes 含 `sync_audio_conflicts`，则**拒绝发布矛盾交接**——将既有 `material_index.json` 中路径同步修补回原始路径并清空 `derived_roughcut_handoff = None`（附 `handoff_blocked_reason = "sync_audio_conflict"` 与 `sync_audio_conflicts`），同时在回滚返回结果中标明 `index_warning`（磁盘文件已成功回滚，交接已阻断待修正）；
@@ -235,8 +239,8 @@
 1. **`core/tests/packaging/test_script_roughcut_skill.py`**
    - 保留全部既有测试全绿，并将原 Node VM 多冲突恢复用例（原点击 `#save` 两次）平滑迁移到新版「保留本端冲突 → 原地落为正式批注」交互，完整保留「连续保留两条不同冲突批注均不丢并进入导出」与跨标签恢复保护断言；同时补测跨段范围字段（`endEntryId` / `entryIds` / `rangeLabel`）在 `makeConflictKey`、JSON 导入导出与跨标签恢复中的完整保留。
    - 新增测试：
-     - **离线 HTML 零令牌零绝对路径与 JSON 完整性**：`render_review_page.py` 自动清洗绝对路径 `original_file`、剥离 `--lan-url` 与 JSON 中的 `token=` 及 `authorized_*`；`/download/html` 对含尾字段 `"lan_url": "http://.../?token=SECRET"` 的旧版历史 HTML 脱敏后，响应中不含任何活跃/历史令牌，且 `DATA_EMBED_RE` 提取的内嵌 `const DATA = {...};` 100% 合法可 `json.loads` 解析；
-     - **批注、删除撤销与旧草稿原子转存边界**：跨段范围批注（`endEntryId` / `entryIds` / `rangeLabel`）与空 `status` 批注通过 `/api/state` 合并、持久化及冲突检测；已同步删除后的撤销改用新 ID 成功落盘不被墓碑吞掉；`client_ops.convertDrafts` 原子转存旧草稿——验证单端转存一步建评清稿、双端并发转存仅成功一次且不产生重复批注、转存失败/冲突绝不清稿、删评后重导旧草稿再转存用新 ID 成功不被墓碑吞掉；
+     - **离线 HTML 零令牌零绝对路径与旧转义 JSON 完整性**：`render_review_page.py` 自动清洗绝对路径 `original_file`、剥离 `--lan-url` 与 JSON 中的 `token=` 及 `authorized_*`；`/download/html` 对同时包含旧版 `<\!--` 转义正文与尾字段 `"lan_url": "http://.../?token=SECRET"` 的历史 HTML 脱敏后，响应中不含任何活跃/历史令牌，且 `DATA_EMBED_RE` 提取的内嵌 `const DATA = {...};` 可被标准 `json.loads` 与 `extract_metadata_from_bytes` 双重成功解析；
+     - **批注、删除撤销与旧草稿全路径转存边界**：跨段范围批注（`endEntryId` / `entryIds` / `rangeLabel`）与空 `status` 批注通过 `/api/state` 合并、持久化及冲突检测；已同步删除后的撤销改用新 ID 成功落盘不被墓碑吞掉；`client_ops.convertDrafts` 原子转存服务端旧草稿（单端一步建评清稿、双端并发仅成功一次无重复、冲突/失败绝不清稿、删评后重导再转存用新 ID 不被墓碑吞掉），同时在 Node VM 覆盖离线 `file://` 本地旧草稿一键转存与在线 `importJson` 带入旧 `drafts` 转存两条前端路径；
      - **划词双端 Range 与 `Text` 节点安全（Node VM）**：验证正向拖选、反向拖选、起止节点为 `Text` 节点及同卡跨 `[data-seg-idx]` 选区均零异常且产出一致的 `[minStart, maxEnd]`；跨卡选区优雅隐藏「听选区」；
      - **`/api/audio` 契约、页面自持快照版本与安全测试**：
        - 纯 Python 单元测试（不依赖外部 FFmpeg，确保 Windows CI `W4` 步骤在安装 Node/FFmpeg 前亦 100% 实跑）：验证 `project.json` 同时解析 `linked` (`absolute_path`) 与 `copied` (`project_relative_path`)、托管页面内嵌 `<meta name="roughcut-snapshot-sha">` 且前台 `serve` 覆盖源 HTML 不漂移、LAN 未鉴权 `403`、热切换后旧 `package_id` 或旧 `snapshot_sha12` 返回 `409`（含 V1 送达后即热切换 V2 再探测 `/api/health` 场景）、非白名单 `entry` 返回 `404`、三种 RFC 9110 单区间 Range（`bytes=0-15`、`bytes=10-`、`bytes=-8`）返回 `206` 与越界返回 `416`、写路径隔离拒绝把状态/缓存/日志/`--ready-json` 放入源素材目录或 Roughcut 项目目录、热切换继承与回滚恢复、`stop` 清理缓存；
