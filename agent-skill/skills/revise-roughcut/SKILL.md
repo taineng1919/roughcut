@@ -61,6 +61,7 @@ Outline/candidate/blocks 重复 readback 必须确定性一致。candidate stale
    压缩某一章节、补找遗漏内容、平衡人物或素材，或调整解说策略或时长分配。先调用
    `project_open`，再以 `content_draft_read` 读取复制交接、当前 Review session 指向或
    前一轮工具返回的精确 candidate ID 及其完整 blocks；不得扫描文件或按时间猜测“最新稿”。
+   若本轮依据 `script-roughcut` 互动审阅页的实时存档（`*_state.json`）或导出批注改稿，必须先核对 `package_id` / `draft_id` 一致并检查是否存在未保存非空草稿（有则先向用户确认是否纳入）；批量或实质性改稿默认挂接 `script-roughcut` 软护栏（邻域防断层、零历史独立终审逐条核销批注，最多 2 轮收敛，单处零星微调可直接改稿并注明跳过评审原因）。
    用户通常只需自然语言，不要求先在页面选中；范围有歧义时，先复述它理解的修改范围，
    只询问一个真正阻塞的问题。
    对“第一段”“开头”“刚才那段”等相对指代，首次解释相对指代时立即冻结 candidate
@@ -83,7 +84,7 @@ Outline/candidate/blocks 重复 readback 必须确定性一致。candidate stale
    未声明变化、stale 和空改动。只有用户明确要求“重新设计整篇”或“重新出一版”时，
    才允许以当前稿为 parent、完整 mutable block scope 调用
    `workflow_action(submit_draft)` 创建全稿变化。
-4. 写入后调用 `content_draft_read` 读回新的 current child，向用户回读修改了哪些章节、
+4. 写入后调用 `content_draft_read` 读回新的 current child，同时从本次 `workflow_action(submit_draft)` 返回的 `receipt.mutation` 提取新的精确三元组 `{artifact_id, schema_version, content_hash}`，按 `script-roughcut` 用新三元组重新渲染互动审阅页且热切换同一后台审阅会话（继承既有本机/局域网模式、端口与令牌），交付摘要顶部附如实三态独立评审回执；并向用户回读修改了哪些章节、
    哪些章节未改变，以及 `duration_acceptance` 的 `target_duration_ticks`、
    `actual_duration_ticks`、`delta_ticks`、`status`、`tolerance_ticks` 和
    `accepted_upper_bound_ticks` 摘要及本轮时长变化。

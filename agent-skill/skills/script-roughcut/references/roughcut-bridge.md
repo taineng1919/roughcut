@@ -1,0 +1,83 @@
+# Roughcut 管线衔接契约
+
+本文件定义 `script-roughcut` 如何与现有 Roughcut 技能（`roughcut`、`roughcut-basics`、`create-roughcut`、`revise-roughcut`、`render-roughcut`）安全协同，确保**不改动 Python Core 状态机、不新增 Core 硬门、不破坏既有门禁或媒体真值约束**。
+
+---
+
+## 一、管线位置与软护栏进入/退出契约
+
+```text
+prepare-roughcut (可选前置素材整理与素材备注台)
+  → roughcut-basics (导入/ASR)
+    → create-roughcut (说话人映射 / Brief / Outline 提交与确认)
+      ═══► [进入 script-roughcut（默认软护栏，非 Core 硬门）]：
+           大纲交接体检 → 动态现场画面感知（L1/L2/L3） → 成稿编排/局部改稿
+           → 零历史独立只读终审（最多 2 轮收敛，按宿主能力降级或经用户跳过）
+      ◄═══ [交回 create-roughcut / revise-roughcut]：
+           workflow_action(submit_draft) → 从 receipt.mutation 读取精确三元组
+           → content_draft_read 真值回读 → 互动审阅页交付（附三态独立评审回执）
+    → 导演明确确认当前精确可见版本并通过四项核验后，直接 workflow_action(approve_draft)
+    → 粗剪生成、多机位对轨与采用 → render-roughcut 正式导出
+```
+
+### 1. 输入真值来源（只读）
+- 所有同期声候选、精确时间码（`ticks`）、`segment_id` 与人物信息，**只能**来自 Roughcut 官方只读工具（`workflow_status`、`project_open`、`readable_transcript_read`、`agent_context` / `multi_source_context`、`content_draft_read`）。
+- 禁止直接修改或绕过工具解析项目内部 `transcripts/*.json` 或 `project.json`。
+- 如存在多机位设置，副机位绝不进入 ASR、Brief、Outline 或 `source_excerpt`；副机位仅在 Step 1 现场画面感知时只读参考其画面景别，并把切机建议写入展示层画面提示卡供后期精剪参考。
+
+### 2. 输出回写与精确三元组绑定规范（对齐 Core `submit_draft` / `approve_draft` 契约）
+- 本 Skill **不在 Core 中设立“必须独立评审 PASS 才允许提交”的硬门**。正常路径在完成独立终审后（或用户明确跳过、轻量微调、单会话无子代理宿主降级、或 2 轮后仍余待决项转交导演拍板时），通过 `create-roughcut` / `revise-roughcut` 既定的 `workflow_action(submit_draft)` 协议写入不可变子稿：
+  - `source_excerpt` 仅包含同一 Source/Transcript 上连续、未跳段的 exact refs，且**省略 `canonical_text`**（由 Core 派生）；跳段或切换素材必须拆分为独立 block；严格保留 `continuous_ranges` 语义（绝不把同一段完整连续讲话切成零碎孤句）；
+  - 仅真实发声的解说/文本配音进入 `narration`；纯画面提示、双机位切点备注、叠压信息条与片尾纯花字**保留在展示层审阅卡片中，绝不塞入 `narration` 污染粗剪时长**；
+  - 每次 `workflow_action(submit_draft)` 完成后，**必须从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组字段构建 `content_draft_ref`**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿）；
+  - 随即调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`（`target_duration_ticks`、`actual_duration_ticks`、`delta_ticks`、`status`、`accepted_upper_bound_ticks`）、`status` 与 `confirmed_by_user`（`content_draft_read` 校验候选自身与直系父稿），若大纲存在用户显式顺序要求，同步完成 explicit order acceptance 检查。
+- **如实三态交付回执**：每次向用户交付初稿或改稿时，摘要顶部必须固定输出三态之一（严禁伪造 `已通过`）：
+  - `独立评审：已通过（模型 / 第 N 轮，修复 X 处 P0）`
+  - `独立评审：已执行·待导演拍板（模型 / 已完成 2 轮，剩余 M 处待决或未通过项：<逐条列出选项与风险>）`
+  - `独立评审：已跳过（原因：用户明确要求跳过 / 单处零星微调 / 当前宿主不支持独立子代理）`
+- **严禁越权跨越门禁**：审阅页交付或独立终审 `PASS` 均**不等于**导演批准初稿，严禁自动调用 `approve_draft`、`adopt_roughcut` 或导出动作。
+
+---
+
+## 二、展示层与底层粗剪的双轨解耦约定
+
+| 维度 | 底层 Roughcut Draft（机器真值） | 导演互动审阅页 / 审阅稿（人类可读） |
+| :--- | :--- | :--- |
+| **同期声原文** | 100% 原始 exact refs，零改写，保留 `continuous_ranges` | 逐句前置发言人（`人物：`）；多说话人回合分行展示 |
+| **错别字与存疑词** | 保持底层原转录不变 | 确凿错字仅在展示层校订并标 **`已校字`**；方言/人名/存疑处保留原文并标 **`待核听`** |
+| **结构层次** | 一级 `section_title` | 完整呈现一级大章 + **二级逻辑小节**（如 `1.1 / 1.2`） |
+| **非口播元素** | 不进入音频时间线 | 独立展示 **`画面`** 卡（含双机位建议/素材缺口）与 **`字幕`** 卡（信息条/花字） |
+| **溯源与绑定** | `receipt.mutation` 三元组 + `block_id` + exact `refs` | 顶层绑定 `draft_id`、`draft_schema_version`、`draft_content_hash`、`run_id`、`version_label`；每张同期声卡绑定 `draftBlockId`、`source`、`stamp`、`paragraph`，底部可一键展开前后原始转录上下文 |
+
+---
+
+## 三、审阅面分工（方案 A：互动审阅页为默认主面，老页按需兜底）
+
+1. **`script-roughcut` 交互批注审阅页（默认初稿人机审阅面）**：
+   - 使用 `scripts/render_review_page.py --require-roughcut-binding` 渲染（页头醒目呈现 `version_label · 短 draft_id`），由 `scripts/serve_review.py start` 以独立后台守护进程托管（脱离 Agent 前台，不卡住对话）：
+     - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 一键下载离线 HTML（沿用友好文件名）供终稿精剪对照；
+     - 默认监听本机 `127.0.0.1`（`--open` 自动拉起本机默认浏览器，零防火墙弹窗）；
+     - 用户用自然语言要求局域网/另一台电脑打开时启用 `--lan` 双栈 `[::]`，配随机 `access_token`（仅 `start --lan` 单次 JSON stdout 返回 `authorized_mdns_url` 与 `authorized_lan_url` 供 Agent 直接在对话中交给控制机用户首次点击，访问后换发按 session 隔离的 `HttpOnly; SameSite=Strict` Cookie 并清掉地址栏 `?token=`；常规 `status`、`/api/health` 与全部日志严格脱敏不泄令牌；同会话 V1→V2 热切换自动继承 `mode`、`port`、`access_token`）；
+     - 服务端基于单调递增 `state_revision` 与逐项 `baseRev` 执行无时钟依赖结构化合并，客户端以 `state_revision` 优先处理乱序响应并独立处理写入确认与冲突提示。
+   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本并通过四项绑定核验（`workflow_status` run/stage/outline 正常、`content_draft_read` 确认候选 `current` 且 `confirmed_by_user == False`、精确三元组与最新审阅页一致、实时存档无未处理批注或非空草稿、且用户明确确认可见版本号）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
+2. **Roughcut 原生 `roughcut review` 页面（按需兜底）**：
+   - 保留完整可用，仅在用户明确要求浏览器内直接拖选删移文字、网页内试听原片视频、或在浏览器中连续播放 Virtual Timeline 粗剪预览时按需启动。
+
+---
+
+## 四、导演批注回读闭环
+
+当导演通知已写完批注（读盘实时存档 `*_state.json`）或导出批注 JSON 时：
+1. 先核对 `package_id` / `draft_id` 与当前 Roughcut 活动候选稿精确一致（若不一致立即停止并向导演确认，防止跨版本误改）；
+2. 同时检查 `comments[]`（已保存批注）和 `drafts{}`（若有未点保存的非空草稿，主动向导演确认是否一并纳入，不默默忽略也不擅自执行）；
+3. 将全部确认批注编号整理为「本轮改稿核销清单」，进入 Step 1（若批注涉及现场画面核验）→ Step 2（局部改稿 + 邻域防断层）→ Step 3（独立终审逐条核销）→ Step 4（回写不可变子稿、从新 `receipt.mutation` 提取三元组重新渲染并热切审阅会话）。
+
+---
+
+## 五、只读 FFmpeg 规则澄清
+
+Roughcut 既有 Skill 中“不要直接调用 FFmpeg”旨在禁止 Agent 绕过 Core 自行剪辑、转码代理或导出成片。
+本 Skill 的 `scripts/prep_scene_media.py` 严格限定为：
+- **只读**访问源素材；
+- 仅在 **Roughcut 项目目录与源素材目录之外**的外部临时目录中每次新建独占运行子目录（`run_<时间戳>_<随机后缀>`），FFmpeg 强制 `-n` 禁止覆盖、清单以独占 `"x"` 模式写出、拒绝符号链接逃逸；
+- 仅服务于 Step 1 画面感知与切点编导决策，不产出任何项目交付物，也不触碰 Roughcut Project 状态。

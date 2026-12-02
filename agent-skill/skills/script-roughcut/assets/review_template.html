@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__PAGE_TITLE__</title>
+  <style>
+__STYLE_CSS__
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <div class="eyebrow" id="headerEyebrow">ROUGHCUT EDITORIAL REVIEW</div>
+    <h1 id="headerTitle">成稿互动审阅</h1>
+    <p id="headerSubtitle"></p>
+  </div>
+  <div class="actions">
+    <span class="sync-pill" id="syncPill">连接检测中…</span>
+    <a class="hdr-btn hl" id="downloadHtmlLink" href="/download/html" style="display:none">下载离线 HTML</a>
+    <button type="button" id="downloadDraft">导出完整文字稿</button>
+    <button type="button" id="copyMd">复制全部批注</button>
+    <button type="button" id="exportMd">导出批注 Markdown</button>
+    <button type="button" id="exportJson">导出批注 JSON</button>
+    <button type="button" id="importBtn">导入批注 JSON</button>
+    <input id="fileImport" type="file" accept=".json,application/json" hidden>
+  </div>
+</header>
+
+<div class="iframe-banner" id="iframeBanner">
+  <div>
+    <strong>检测到当前正在嵌入预览窗格中打开：</strong>为避免语音输入法焦点丢失，建议在系统原生浏览器（Chrome / Safari / Edge）中打开：<code id="externalUrlText"></code>
+  </div>
+  <div class="banner-btns">
+    <button type="button" id="copyExternalUrl">复制访问地址</button>
+    <a id="openExternalUrl" target="_blank" rel="noopener noreferrer">在新窗口打开</a>
+  </div>
+</div>
+
+<div class="layout">
+  <nav>
+    <div class="eyebrow" id="navEyebrow">CONTENT / 章节导航</div>
+    <div class="chapterList" id="chapterList"></div>
+    <div class="filters">
+      <label>搜索同期声、发言人或素材
+        <input type="search" id="search" placeholder="输入关键词、发言人或段落编号">
+      </label>
+      <label><input type="checkbox" id="onlyNotes"> <span id="onlyNotesLabel">只显示有批注段落</span></label>
+      <label><input type="checkbox" id="onlyAudio"> 只显示同期声 / 解说</label>
+      <label><input type="checkbox" id="onlyCheck"> 只显示已校字 / 待核听提示项</label>
+      <button type="button" id="resetFilter">清除筛选</button>
+    </div>
+    <div class="summary">
+      <p><b>当前版本：</b><span id="summaryVersion">—</span></p>
+      <p><b>条目总数：</b><span id="counts">—</span></p>
+      <p><b id="summaryNoteLabel">已存批注：</b><span id="noteCount">0</span> 条</p>
+      <p><b>未保存草稿：</b><span id="draftCount">0</span> 段</p>
+      <p><b>精确总长：</b><span id="navTime">—</span></p>
+      <p id="summaryTargetRow" style="display:none"><b>目标区间：</b><span id="summaryTarget">—</span></p>
+    </div>
+  </nav>
+
+  <main>
+    <section class="intro">
+      <div class="eyebrow" id="introEyebrow">SCRIPT REVIEW EDITION</div>
+      <h2 id="introTitle">成稿审阅稿本</h2>
+      <div id="introBody"></div>
+      <div class="legend-row" id="speakerLegend" style="display:none"></div>
+      <div class="stats" id="statsRow">
+        <span>同期声 <strong id="nVoice">—</strong> 条</span>
+        <span>全部条目 <strong id="nBlocks">—</strong> 条</span>
+        <span>精确总长 <strong id="nTime">—</strong></span>
+        <span class="status-pill" id="durationPill" style="display:none"></span>
+      </div>
+    </section>
+    <div id="draft"></div>
+    <footer id="pageFooter"></footer>
+  </main>
+
+  <aside>
+    <div class="eyebrow" id="panelEyebrow">DIRECTOR NOTES / 审稿批注</div>
+    <h2 class="panel-h" id="panelTitle">逐段审阅批注</h2>
+    <p class="smalltag" id="panelHint">点击左侧任意段落即可记录修改意见（支持语音输入与划词引用）；输入实时自动暂存，不会误清。</p>
+    <div class="selectedInfo" id="selectedInfo">尚未选择段落（点击左侧任意段落即可查看素材时间码与写批注）。</div>
+    <label class="fieldlabel" for="status" id="statusLabel">批注类型</label>
+    <select id="status"></select>
+    <label class="fieldlabel" for="comment" id="commentLabel">批注内容（自动暂存 · ⌘/Ctrl+Enter 保存）</label>
+    <textarea id="comment" placeholder="点击左侧段落后，在这里写下修改、删减、调序或核实意见…"></textarea>
+    <div class="draft-meta">
+      <span id="charCount">0 字</span>
+      <span id="draftSaveStatus">输入即自动暂存</span>
+    </div>
+    <div class="conflict-banner" id="conflictBanner">
+      <div id="conflictText">检测到另一端已更新当前段落草稿。</div>
+      <div class="conflict-actions">
+        <button type="button" id="conflictKeepLocal">保留本端输入并按最新版重提</button>
+        <button type="button" id="conflictAcceptServer">采纳服务端最新版</button>
+      </div>
+    </div>
+    <div class="restore-bar" id="restoreBar">
+      <span id="restoreLabel">可恢复上一份输入内容</span>
+      <button type="button" id="restoreBtn">恢复内容</button>
+    </div>
+    <div class="button-row">
+      <button type="button" class="primary" id="save">保存本条批注</button>
+      <button type="button" id="cancelEdit">清空当前输入</button>
+    </div>
+    <div class="hint" id="saveMsg">支持离线打开本地暂存，或由本机服务实时落盘保存。</div>
+    <h3 class="panel-h sub-panel-h" id="notesListTitle">本段批注</h3>
+    <div id="notes"></div>
+  </aside>
+</div>
+
+<script>
+const DATA = __DATA_JSON__;
+__APP_JS__
+</script>
+</body>
+</html>

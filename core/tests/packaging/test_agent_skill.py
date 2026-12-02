@@ -11,8 +11,10 @@ CANONICAL_SKILLS = {
     name: ROOT / "agent-skill" / "skills" / name / "SKILL.md"
     for name in (
         "roughcut",
+        "prepare-roughcut",
         "roughcut-basics",
         "create-roughcut",
+        "script-roughcut",
         "revise-roughcut",
         "render-roughcut",
         "handoff-roughcut",
@@ -66,9 +68,24 @@ def test_validator_delivers_handoff_script_without_cache_files(tmp_path: Path) -
     generated_root = tmp_path / "host-package"
     generated = run_validator("--output", str(generated_root))
     assert generated.returncode == 0, generated.stderr
-    source = ROOT / "agent-skill" / "skills" / "handoff-roughcut" / "scripts" / "roughcut_handoff.py"
-    delivered = generated_root / "skills" / "handoff-roughcut" / "scripts" / "roughcut_handoff.py"
-    assert delivered.read_bytes() == source.read_bytes()
+    for rel_parts in (
+        ("handoff-roughcut", "scripts", "roughcut_handoff.py"),
+        ("prepare-roughcut", "scripts", "material_notes_bridge.py"),
+        ("prepare-roughcut", "assets", "material-notes.html"),
+        ("script-roughcut", "scripts", "prep_scene_media.py"),
+        ("script-roughcut", "scripts", "render_review_page.py"),
+        ("script-roughcut", "scripts", "serve_review.py"),
+        ("script-roughcut", "assets", "review_template.html"),
+        ("script-roughcut", "assets", "review_theme.css"),
+        ("script-roughcut", "assets", "review_app.js"),
+        ("script-roughcut", "references", "editorial-principles.md"),
+        ("script-roughcut", "references", "scene-perception.md"),
+        ("script-roughcut", "references", "review-checklist.md"),
+        ("script-roughcut", "references", "roughcut-bridge.md"),
+    ):
+        source = ROOT / "agent-skill" / "skills" / Path(*rel_parts)
+        delivered = generated_root / "skills" / Path(*rel_parts)
+        assert delivered.read_bytes() == source.read_bytes()
     assert not any(path.suffix in {".pyc", ".pyo"} for path in generated_root.rglob("*"))
     assert not any("__pycache__" in path.parts for path in generated_root.rglob("*"))
 

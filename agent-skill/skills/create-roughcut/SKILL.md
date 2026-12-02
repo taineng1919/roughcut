@@ -261,8 +261,8 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    完整状态回报后直接以新的 action ID 调用 `workflow_action(approve_outline)`，不得再问“请确认这个
    大纲”；若有实质变化则仍展示变化并等待确认。`submit_outline` 与 `approve_outline` 始终使用不同且
    保留的 action ID；这次 directed approval 只跨 Outline gate，不得跨初稿确认、粗剪采用或正式导出。
-7. 大纲批准后，保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
-   调用 `workflow_action(submit_draft)`，然后调用 `content_draft_read` 读回完整候选和
+7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接体检 → 按需 L1/L2/L3 现场画面感知 → 编排与邻域防断层 → 零历史只读独立终审，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
+   调用 `workflow_action(submit_draft)`，**并从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组 `{artifact_id, schema_version, content_hash}`**（切勿拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿），然后调用 `content_draft_read` 读回完整候选和
    `duration_acceptance`。在向用户回读或调用 `workflow_action(approve_draft)` 前，必须以当前 approved
    Outline 的 `required_content_coverage.evidence_refs` 重建上面的临时 checklist，并建立 section/content
    node → Draft block/ref mapping、检查 precedence；`PASS` 才能声称显式顺序已保留，`NOT_APPLICABLE` 才表示
@@ -292,7 +292,11 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    只读证据确定根因后，若是业务意图不变的安全机械纠错，允许一次正式恢复动作；若涉及新的用户决定，必须先说明
    根因与影响并取得明确决定，再允许一次正式恢复动作。恢复动作是正式执行，不得继续被当 validator；若只读证据
    不能证明安全则停止并报告。保留现有合法 scope reapproval 语义。
-8. 打开初稿页时，把 `roughcut review` 作为由当前宿主托管的前台长生命周期进程启动，
+8. **默认初稿审阅交付（方案 A：`script-roughcut` 互动审阅页）**：
+   `submit_draft` 完成后，默认按 `script-roughcut` 使用该次 `receipt.mutation` 返回的精确三元组 `{artifact_id, schema_version, content_hash}` 渲染绑定审阅页（`render_review_page.py --require-roughcut-binding`），并通过独立后台服务（`serve_review.py start --session <key> --html <review.html> [--open | --lan]`）托管交付（默认本机 `127.0.0.1` 打开默认浏览器；用户自然语言要求局域网/另一台电脑打开时使用 `--lan` 并将 `start` 输出的 `authorized_mdns_url` / `authorized_lan_url` 交给用户点击打开），在交付摘要顶部如实输出三态独立评审回执与 `version_label` / 短 `draft_id`。
+   **不再强制启动原生 `roughcut review` 页面**，也不会因未打开老页面而阻断进入第 9 步 `approve_draft`。
+
+   **按需兜底（原生 `roughcut review` 页面）**：仅当用户明确要求打开原生 `roughcut review` 页面做浏览器内机械删移、网页内原片试听或 Virtual Timeline 连续播放时，把 `roughcut review` 作为由当前宿主托管的前台长生命周期进程启动，
    保存进程或终端 session 句柄，不能在交付 URL 后结束该执行单元。向用户交付地址前，
    必须同时满足同一进程仍存活、`127.0.0.1` loopback 端口监听、首页 HTTP 200 与
    `/api/workflow/draft-editor` HTTP 200，四项均通过才允许报告页面已打开/可访问；不得仅凭
@@ -303,7 +307,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    WorkflowRun 驱动的启动必须使用 `roughcut review <project> --run-id <run_id>`；该入口只读取
    指定的持久 run 并使用其 current exact bindings/candidate，禁止按 latest 或聊天记忆猜测。
 9. 向用户展示完整初稿后，只有获得该 exact candidate 的明确确认才重新读取
-   `workflow_status` 并调用 `workflow_action(approve_draft)`。该固定 action 同时生成
+   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致、实时存档无未处理批注或非空草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 直接调用 `workflow_action(approve_draft)`（由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
    confirmed child 和待审阅粗剪候选；动作后只读取 receipt/status，不再调用
    `content_draft_confirm` 或 `content_draft_propose`。初稿页按钮必须走同一 façade。
 10. 未录解说不阻塞：draft narration 经用户确认后由 Core 在粗剪候选中自动生成
@@ -325,6 +329,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    `"main"`，不得用文件夹名、相机型号或用户显示名代替；每个副机位使用唯一且不等于 `"main"` 的 ID。
    用户已明确给出文件对应关系时，用该副机位组内 closed `source_pairs`
    （每项恰好 `main_source_id` + `auxiliary_source_id`）原样转达，core 只执行列出的 pairs；
+   若 `prepare-roughcut` 产出的 `material_index.json` 含 `many_to_many_sync_groups`（多主对多副组池），须按当前真实磁盘路径映射到已导入的精确 `source_id`，在该组池内请用户显式指定精确 `source_pairs` 后再转达；
    未给出 pairs 且组内不是恰好单 main + 单 aux 时停止询问用户，不按下标、数量或文件名猜配对，
    也不搜索组外素材。
 13. 任一 revision、context、binding 或 Brief stale 时，停止并重新读取；不自动重试旧

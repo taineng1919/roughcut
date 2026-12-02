@@ -4,17 +4,25 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - "agent-skill/**"
+      - "host-integrations/**"
       - "core/**"
       - "review-ui/**"
       - "scripts/bootstrap.py"
       - "scripts/uninstall.py"
+      - "scripts/validate_agent_skills.py"
+      - "scripts/build_host_package.py"
       - ".github/workflows/windows-core-quick.yml"
   pull_request:
     paths:
+      - "agent-skill/**"
+      - "host-integrations/**"
       - "core/**"
       - "review-ui/**"
       - "scripts/bootstrap.py"
       - "scripts/uninstall.py"
+      - "scripts/validate_agent_skills.py"
+      - "scripts/build_host_package.py"
       - ".github/workflows/windows-core-quick.yml"
 
 permissions:
@@ -155,6 +163,12 @@ jobs:
 
       - name: W4 finite workflow, recovery, and Skill contract
         run: |
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+          python scripts/validate_agent_skills.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build_host_package.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pytest -q `
             core/tests/windows/test_w4_workflow_subprocess.py `
             core/tests/application/test_workflow_public_surface.py `
@@ -162,7 +176,9 @@ jobs:
             core/tests/domain/test_workflow.py `
             core/tests/adapters/test_workflow_store.py `
             core/tests/e2e/test_agent_revision_workflow.py `
-            core/tests/packaging/test_agent_skill.py
+            core/tests/packaging/test_agent_skill.py `
+            core/tests/packaging/test_prepare_roughcut_skill.py `
+            core/tests/packaging/test_script_roughcut_skill.py
 
       - name: WP3A Qwen credential store, ACL and redaction
         run: |

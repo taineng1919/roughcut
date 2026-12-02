@@ -13,10 +13,13 @@ CANONICAL_SKILLS = {
     name: ROOT / "agent-skill" / "skills" / name / "SKILL.md"
     for name in (
         "roughcut",
+        "prepare-roughcut",
         "roughcut-basics",
         "create-roughcut",
+        "script-roughcut",
         "revise-roughcut",
         "render-roughcut",
+        "handoff-roughcut",
     )
 }
 
@@ -149,7 +152,7 @@ def test_workbuddy_source_and_generated_workflows_pass_drift_checks(tmp_path: Pa
     assert generated_check.returncode == 0, generated_check.stderr
 
 
-def test_workbuddy_host_package_expects_mcp_and_six_skills(tmp_path: Path) -> None:
+def test_workbuddy_host_package_expects_mcp_and_eight_skills(tmp_path: Path) -> None:
     output = tmp_path / "roughcut-workbuddy"
     result = run(
         sys.executable,
@@ -166,20 +169,25 @@ def test_workbuddy_host_package_expects_mcp_and_six_skills(tmp_path: Path) -> No
     assert "roughcut" in mcp["mcpServers"]
     for name in (
         "roughcut",
+        "prepare-roughcut",
         "roughcut-basics",
         "create-roughcut",
+        "script-roughcut",
         "revise-roughcut",
         "render-roughcut",
         "handoff-roughcut",
     ):
         assert (output / "skills" / name / "SKILL.md").is_file()
+    assert (output / "skills" / "prepare-roughcut" / "assets" / "material-notes.html").is_file()
+    assert (output / "skills" / "script-roughcut" / "scripts" / "serve_review.py").is_file()
+    assert (output / "skills" / "script-roughcut" / "references" / "review-checklist.md").is_file()
     readme = (WORKBUDDY_INTEGRATION / "README.md").read_text(encoding="utf-8")
     generated_readme = (output / "README.md").read_text(encoding="utf-8")
     # WorkBuddy source README carries the same integration contract (generated README
     # is a copy of the source).
     assert generated_readme == readme
     # Skills are an automatic standard item, not an optional user choice.
-    assert "6" in readme or "six" in readme.lower()
+    assert "8" in readme or "eight" in readme.lower()
     for forbidden in (
         "Skills 是 WorkBuddy optional",
         "必须预装 Homebrew",

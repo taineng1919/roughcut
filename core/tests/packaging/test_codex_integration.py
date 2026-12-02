@@ -32,8 +32,10 @@ CANONICAL_SKILLS = {
     name: ROOT / "agent-skill" / "skills" / name / "SKILL.md"
     for name in (
         "roughcut",
+        "prepare-roughcut",
         "roughcut-basics",
         "create-roughcut",
+        "script-roughcut",
         "revise-roughcut",
         "render-roughcut",
         "handoff-roughcut",
@@ -388,16 +390,21 @@ def test_build_host_package_generates_the_canonical_skill(tmp_path: Path) -> Non
             encoding="utf-8"
         ) == canonical_skill.read_text(encoding="utf-8")
     assert (output / "skills" / "handoff-roughcut" / "scripts" / "roughcut_handoff.py").is_file()
+    assert (output / "skills" / "prepare-roughcut" / "scripts" / "material_notes_bridge.py").is_file()
+    assert (output / "skills" / "prepare-roughcut" / "assets" / "material-notes.html").is_file()
+    assert (output / "skills" / "script-roughcut" / "scripts" / "serve_review.py").is_file()
+    assert (output / "skills" / "script-roughcut" / "assets" / "review_app.js").is_file()
+    assert (output / "skills" / "script-roughcut" / "references" / "review-checklist.md").is_file()
     assert_skill_references_exist(output)
 
 
-def test_codex_host_package_expects_mcp_and_six_skills() -> None:
+def test_codex_host_package_expects_mcp_and_eight_skills() -> None:
     manifest = json.loads(
         (ROOT / "host-integrations" / "codex" / ".codex-plugin" / "plugin.json").read_text(
             encoding="utf-8"
         )
     )
-    # Codex declares both MCP and Skills: it is a full MCP + 6 Skills host, not MCP-only.
+    # Codex declares both MCP and Skills: it is a full MCP + 8 Skills host, not MCP-only.
     assert manifest["skills"] == "./skills/"
     assert manifest["mcpServers"] == "./.mcp.json"
     mcp = json.loads(
@@ -406,8 +413,10 @@ def test_codex_host_package_expects_mcp_and_six_skills() -> None:
     assert "roughcut" in mcp["mcpServers"]
     for name in (
         "roughcut",
+        "prepare-roughcut",
         "roughcut-basics",
         "create-roughcut",
+        "script-roughcut",
         "revise-roughcut",
         "render-roughcut",
         "handoff-roughcut",

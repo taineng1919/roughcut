@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Assemble a self-contained interactive review HTML from a structured review_data.json.
+
+Keeps layout (review_template.html), visual theme (review_theme.css), and
+interaction logic (review_app.js) cleanly decoupled in ../assets/ so the UI
+can later be restyled without touching this script or the annotation data contract.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+ALLOWED_ENTRY_TYPES = {"同期声", "画面", "字幕", "解说"}
+ALLOWED_MODES = {"review", "reference"}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+SCHEMA_EXAMPLE: Dict[str, Any] = {
+    "package_id": "myproject-draft_001",
+    "draft_id": "draft_001",
+    "draft_schema_version": 2,
+    "draft_content_hash": "0" * 64,
+    "run_id": "wfr_example001",
+    "version_label": "V1",
+    "draft_anchor_id": "draft_001",
+    "title": "《示例人物专题》",
+    "version": "V1｜初稿审阅版（独立终审通过）",
+    "mode": "review",
+    "target_range_seconds": [600, 660],
+    "duration_status": "within_target",
+    "exact_total_seconds": 625.4,
+    "intro_summary": [
+        "本版按已确认大纲编排，已完成动态现场画面感知与零历史独立终审。",
+    ],
+    "footer_notes": [
+        "展示层发言人前缀与校字标注仅供审稿参考，不改动 Roughcut 底层原转录与剪点。",
+    ],
+    "sections": [
+        {
+            "id": "01",
+            "title": "第一章｜开篇与人物出场",
+            "desc": "用动态现场建立人物与环境，随后交代核心背景。",
+        }
+    ],
+    "entries": [
+        {
+            "id": "S01-001",
+            "chapter": "01",
+            "subId": "1.1",
+            "subTitle": "1.1 现场引子",
+            "type": "画面",
+            "text": "【L1 画面感知建议】副机位 00:03–00:07 推门入画 4 秒定场，剥离前方杂声。",
+            "evidence": "现场感知报告 · 双机位核验",
+        },
+        {
+            "id": "S01-002",
+            "chapter": "01",
+            "subId": "1.1",
+            "subTitle": "1.1 现场引子",
+            "type": "同期声",
+            "draftBlockId": "blk_01_01",
+            "turns": [
+                {"speaker": "主人公", "text": "大家好，这里就是我每天工作的地方。"}
+            ],
+            "rawText": "大家好，这里就是我每天工作的地方。",
+            "corrections": [],
+            "audioCheck": False,
+            "checkNote": "",
+            "person": "主人公",
+            "source": "01_现场介绍_主收声",
+            "paragraph": "素材01 · seg_000010..seg_000012",
+            "stamp": "00:12.40–00:18.20",
+            "exactSeconds": 5.8,
+            "fullSourceText": "  [seg_000009 | 00:09.10–00:12.00 | 编导] 给我们介绍一下吧。\n▶ [seg_000010 | 00:12.40–00:18.20 | 主人公] 大家好，这里就是我每天工作的地方。",
+        },
+    ],
+}
+
+
+def _safe_inline_json(obj: Any) -> str:
+    """Serialize JSON safely for embedding inside an HTML <script> block."""
+    raw = json.dumps(obj, ensure_ascii=False)
+    return (
+        raw.replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _short_draft_id(draft_id: str) -> str:
+    text = str(draft_id or "").strip()
+    if len(text) <= 14:
+        return text
+    return text[:12]
+
+
+def _validate_roughcut_binding(data: Dict[str, Any], entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Enforce exact Core content_draft_ref (artifact_id, schema_version, content_hash) & block IDs."""
+    draft_id = data.get("draft_id")
+    if not isinstance(draft_id, str) or not draft_id.strip():
+        raise ValueError("--require-roughcut-binding requires non-empty string 'draft_id'")
+    draft_id = draft_id.strip()
+
+    schema_ver = data.get("draft_schema_version")
+    if not isinstance(schema_ver, int) or isinstance(schema_ver, bool) or schema_ver < 1:
+        raise ValueError("--require-roughcut-binding requires positive integer 'draft_schema_version'")
+
+    content_hash = data.get("draft_content_hash")
+    if not isinstance(content_hash, str) or not SHA256_RE.fullmatch(content_hash.strip().lower()):
+        raise ValueError("--require-roughcut-binding requires valid 64-hex sha256 'draft_content_hash'")
+    content_hash = content_hash.strip().lower()
+
+    run_id = data.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("--require-roughcut-binding requires non-empty string 'run_id'")
+
+    version_label = data.get("version_label")
+    if not isinstance(version_label, str) or not version_label.strip():
+        raise ValueError("--require-roughcut-binding requires non-empty string 'version_label'")
+
+    for e in entries:
+        etype = e["type"]
+        needs_block = etype == "同期声" or (etype == "解说" and e.get("maps_to_core_block", True) is not False)
+        if needs_block:
+            blk = e.get("draftBlockId")
+            if not isinstance(blk, str) or not blk.strip():
+                raise ValueError(
+                    f"--require-roughcut-binding requires non-empty 'draftBlockId' on entry {e['id']!r} (type={etype!r})"
+                )
+
+    return {
+        "artifact_id": draft_id,
+        "schema_version": schema_ver,
+        "content_hash": content_hash,
+    }
+
+
+def normalize_and_validate(
+    data: Dict[str, Any],
+    lan_url: Optional[str] = None,
+    *,
+    require_roughcut_binding: bool = False,
+) -> Dict[str, Any]:
+    """Validate review_data.json schema and derive missing chapter/subsection stats."""
+    if not isinstance(data, dict):
+        raise ValueError("Top-level review data must be a JSON object.")
+
+    for req in ("package_id", "title", "version", "sections", "entries"):
+        if req not in data or data[req] in (None, ""):
+            raise ValueError(f"Missing required field: {req!r}")
+
+    mode = data.get("mode", "review")
+    if mode not in ALLOWED_MODES:
+        raise ValueError(f"Invalid mode {mode!r}; expected one of {sorted(ALLOWED_MODES)}")
+
+    sections_raw = data["sections"]
+    entries_raw = data["entries"]
+    if not isinstance(sections_raw, list) or not sections_raw:
+        raise ValueError("'sections' must be a non-empty list.")
+    if not isinstance(entries_raw, list) or not entries_raw:
+        raise ValueError("'entries' must be a non-empty list.")
+
+    sections: List[Dict[str, Any]] = []
+    sec_by_id: Dict[str, Dict[str, Any]] = {}
+    for s in sections_raw:
+        if not isinstance(s, dict) or not s.get("id") or not s.get("title"):
+            raise ValueError(f"Each section requires 'id' and 'title': {s!r}")
+        sid = str(s["id"])
+        if sid in sec_by_id:
+            raise ValueError(f"Duplicate section id: {sid!r}")
+        sec_copy = dict(s)
+        sec_copy["id"] = sid
+        sec_copy.setdefault("desc", "")
+        sec_copy["_calc_sec"] = 0.0
+        sec_copy["_calc_count"] = 0
+        sec_copy["_sub_order"] = []
+        sec_copy["_sub_map"] = {}
+        sections.append(sec_copy)
+        sec_by_id[sid] = sec_copy
+
+    entries: List[Dict[str, Any]] = []
+    seen_entry_ids = set()
+    derived_total_sec = 0.0
+
+    for idx, e in enumerate(entries_raw):
+        if not isinstance(e, dict):
+            raise ValueError(f"Entry at index {idx} must be an object.")
+        eid = str(e.get("id") or "").strip()
+        if not eid:
+            raise ValueError(f"Entry at index {idx} is missing 'id'.")
+        if eid in seen_entry_ids:
+            raise ValueError(f"Duplicate entry id: {eid!r}")
+        seen_entry_ids.add(eid)
+
+        chapter = str(e.get("chapter") or "").strip()
+        if chapter not in sec_by_id:
+            raise ValueError(f"Entry {eid!r} references unknown chapter {chapter!r}.")
+
+        etype = str(e.get("type") or "").strip()
+        if etype not in ALLOWED_ENTRY_TYPES:
+            raise ValueError(
+                f"Entry {eid!r} has invalid type {etype!r}; expected one of {sorted(ALLOWED_ENTRY_TYPES)}."
+            )
+
+        ecopy = dict(e)
+        ecopy["id"] = eid
+        ecopy["chapter"] = chapter
+        ecopy["type"] = etype
+
+        turns = ecopy.get("turns")
+        if turns is not None:
+            if not isinstance(turns, list):
+                raise ValueError(f"Entry {eid!r}: 'turns' must be a list of {{speaker, text}}.")
+            norm_turns = []
+            speakers: List[str] = []
+            for t in turns:
+                if not isinstance(t, dict) or "speaker" not in t or "text" not in t:
+                    raise ValueError(f"Entry {eid!r}: invalid turn item {t!r}")
+                spk = str(t["speaker"]).strip()
+                txt = str(t["text"])
+                norm_turns.append({"speaker": spk, "text": txt})
+                if spk and spk not in speakers:
+                    speakers.append(spk)
+            ecopy["turns"] = norm_turns
+            if not ecopy.get("text"):
+                ecopy["text"] = "\n".join(f"{t['speaker']}：{t['text']}" for t in norm_turns)
+            if not ecopy.get("person") and speakers:
+                ecopy["person"] = " / ".join(speakers)
+
+        if "text" not in ecopy or ecopy["text"] is None:
+            raise ValueError(f"Entry {eid!r} is missing 'text'.")
+        ecopy["text"] = str(ecopy["text"])
+
+        dur = ecopy.get("exactSeconds")
+        if dur is not None:
+            dur = float(dur)
+            if dur < 0:
+                raise ValueError(f"Entry {eid!r} has negative exactSeconds: {dur}")
+            ecopy["exactSeconds"] = round(dur, 2)
+        elif etype == "同期声":
+            ecopy["exactSeconds"] = 0.0
+
+        sec_obj = sec_by_id[chapter]
+        if etype in ("同期声", "解说"):
+            d_val = float(ecopy.get("exactSeconds") or 0.0)
+            sec_obj["_calc_sec"] += d_val
+            sec_obj["_calc_count"] += 1
+            derived_total_sec += d_val
+
+        sub_id = ecopy.get("subId")
+        if sub_id:
+            sub_id = str(sub_id)
+            ecopy["subId"] = sub_id
+            sub_title = str(ecopy.get("subTitle") or sub_id)
+            ecopy["subTitle"] = sub_title
+            if sub_id not in sec_obj["_sub_map"]:
+                sub_rec = {"id": sub_id, "title": sub_title, "exactSeconds": 0.0, "count": 0}
+                sec_obj["_sub_map"][sub_id] = sub_rec
+                sec_obj["_sub_order"].append(sub_rec)
+            if etype in ("同期声", "解说"):
+                sec_obj["_sub_map"][sub_id]["exactSeconds"] += float(ecopy.get("exactSeconds") or 0.0)
+                sec_obj["_sub_map"][sub_id]["count"] += 1
+
+        entries.append(ecopy)
+
+    clean_sections: List[Dict[str, Any]] = []
+    for s in sections:
+        if s.get("exactSeconds") is None:
+            s["exactSeconds"] = round(s["_calc_sec"], 2)
+        else:
+            s["exactSeconds"] = round(float(s["exactSeconds"]), 2)
+        if s.get("excerptCount") is None:
+            s["excerptCount"] = s["_calc_count"]
+        if not s.get("subSections") and s["_sub_order"]:
+            for ss in s["_sub_order"]:
+                ss["exactSeconds"] = round(ss["exactSeconds"], 2)
+            s["subSections"] = s["_sub_order"]
+        for k in ("_calc_sec", "_calc_count", "_sub_order", "_sub_map"):
+            s.pop(k, None)
+        clean_sections.append(s)
+
+    out = dict(data)
+    out["mode"] = mode
+    out["sections"] = clean_sections
+    out["entries"] = entries
+    if out.get("exact_total_seconds") is None:
+        out["exact_total_seconds"] = round(derived_total_sec, 2)
+    else:
+        out["exact_total_seconds"] = round(float(out["exact_total_seconds"]), 2)
+
+    if require_roughcut_binding:
+        ref = _validate_roughcut_binding(out, entries)
+        out["draft_id"] = ref["artifact_id"]
+        out["draft_schema_version"] = ref["schema_version"]
+        out["draft_content_hash"] = ref["content_hash"]
+        out["content_draft_ref"] = ref
+    elif (
+        isinstance(out.get("draft_id"), str)
+        and out["draft_id"].strip()
+        and isinstance(out.get("draft_schema_version"), int)
+        and not isinstance(out.get("draft_schema_version"), bool)
+        and out["draft_schema_version"] >= 1
+        and isinstance(out.get("draft_content_hash"), str)
+        and SHA256_RE.fullmatch(out["draft_content_hash"].strip().lower())
+    ):
+        out["draft_content_hash"] = out["draft_content_hash"].strip().lower()
+        out["content_draft_ref"] = {
+            "artifact_id": out["draft_id"].strip(),
+            "schema_version": out["draft_schema_version"],
+            "content_hash": out["draft_content_hash"],
+        }
+
+    # Build prominent version_badge (e.g., "V2 · draft_7223f4") for header display.
+    vlabel = str(out.get("version_label") or "").strip()
+    did = str(out.get("draft_id") or "").strip()
+    if vlabel and did:
+        out["version_badge"] = f"{vlabel} · {_short_draft_id(did)}"
+    elif vlabel:
+        out["version_badge"] = vlabel
+    elif did:
+        out["version_badge"] = _short_draft_id(did)
+
+    if lan_url:
+        out["lan_url"] = lan_url
+
+    return out
+
+
+def render_html(data: Dict[str, Any], assets_dir: Path) -> str:
+    tpl_path = assets_dir / "review_template.html"
+    css_path = assets_dir / "review_theme.css"
+    js_path = assets_dir / "review_app.js"
+    for p in (tpl_path, css_path, js_path):
+        if not p.is_file():
+            raise FileNotFoundError(f"Required asset file missing: {p}")
+
+    template = tpl_path.read_text(encoding="utf-8")
+    css = css_path.read_text(encoding="utf-8")
+    js = js_path.read_text(encoding="utf-8")
+    data_json = _safe_inline_json(data)
+    badge = f" ({data['version_badge']})" if data.get("version_badge") else ""
+    page_title = html.escape(f"{data['title']} · {data['version']}{badge}")
+
+    placeholders = {
+        "__PAGE_TITLE__": page_title,
+        "__STYLE_CSS__": css,
+        "__DATA_JSON__": data_json,
+        "__APP_JS__": js,
+    }
+    for marker in placeholders:
+        if marker not in template:
+            raise ValueError(f"Template {tpl_path} is missing required placeholder {marker}")
+    pattern = re.compile("|".join(re.escape(marker) for marker in placeholders))
+    return pattern.sub(lambda match: placeholders[match.group(0)], template)
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="strict")
+            except Exception:
+                pass
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_utf8_stdio()
+    parser = argparse.ArgumentParser(
+        description="Render a standalone interactive review HTML from review_data.json."
+    )
+    parser.add_argument("--schema", action="store_true", help="Print example review_data.json schema and exit")
+    parser.add_argument("--input", "-i", help="Path to input review_data.json")
+    parser.add_argument("--output", "-o", help="Path to output standalone HTML file")
+    parser.add_argument(
+        "--assets-dir",
+        default=None,
+        help="Optional custom assets directory (defaults to ../assets relative to this script)",
+    )
+    parser.add_argument(
+        "--lan-url",
+        default=None,
+        help="Optional LAN URL hint (ONLY pass when explicitly deploying with serve_review.py --lan)",
+    )
+    parser.add_argument(
+        "--require-roughcut-binding",
+        action="store_true",
+        help="Require exact Roughcut content_draft_ref (draft_id, draft_schema_version, draft_content_hash), run_id, version_label, and draftBlockId on voice/narration entries",
+    )
+    args = parser.parse_args(argv)
+
+    if args.schema:
+        print(json.dumps(SCHEMA_EXAMPLE, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.input or not args.output:
+        parser.error("--input and --output are required unless --schema is specified.")
+
+    try:
+        in_path = Path(args.input).expanduser().resolve()
+        out_path = Path(args.output).expanduser().resolve()
+        assets_dir = (
+            Path(args.assets_dir).expanduser().resolve()
+            if args.assets_dir
+            else Path(__file__).resolve().parent.parent / "assets"
+        )
+
+        raw = json.loads(in_path.read_text(encoding="utf-8"))
+        normalized = normalize_and_validate(
+            raw,
+            lan_url=args.lan_url,
+            require_roughcut_binding=args.require_roughcut_binding,
+        )
+        html_out = render_html(normalized, assets_dir)
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_path.write_text(html_out, encoding="utf-8")
+        os.replace(str(tmp_path), str(out_path))
+
+        voice_count = sum(1 for e in normalized["entries"] if e["type"] == "同期声")
+        summary: Dict[str, Any] = {
+            "ok": True,
+            "output_html": str(out_path),
+            "size_bytes": out_path.stat().st_size,
+            "package_id": normalized["package_id"],
+            "draft_id": normalized.get("draft_id"),
+            "draft_schema_version": normalized.get("draft_schema_version"),
+            "draft_content_hash": normalized.get("draft_content_hash"),
+            "content_draft_ref": normalized.get("content_draft_ref"),
+            "run_id": normalized.get("run_id"),
+            "version_label": normalized.get("version_label"),
+            "draft_anchor_id": normalized.get("draft_anchor_id"),
+            "version_badge": normalized.get("version_badge"),
+            "mode": normalized["mode"],
+            "section_count": len(normalized["sections"]),
+            "entry_count": len(normalized["entries"]),
+            "voice_count": voice_count,
+            "exact_total_seconds": normalized["exact_total_seconds"],
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
