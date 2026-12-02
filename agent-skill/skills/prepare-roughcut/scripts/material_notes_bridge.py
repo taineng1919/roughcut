@@ -40,6 +40,8 @@ RENAME_NOREPLACE_LINUX = 1
 ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 SIDECAR_SUBDIR_NAMES = {"xml", "metadata", "sidecar", "sidecars"}
 DEFAULT_OUTPUT_SUBDIR = "素材整理结果"
+BUILTIN_USAGES = ("收声", "方言", "空镜", "资料", "不用")
+BUILTIN_SHOTS = ("远景", "全景", "中景", "近景", "特写")
 
 
 class BridgeError(Exception):
@@ -481,10 +483,15 @@ def _scan_external_project_references(
                 continue
             import_mode = src.get("import_mode")
             if import_mode == "copied":
-                rel_path = locator.get("relative_path")
+                rel_path = locator.get("project_relative_path")
+                if not isinstance(rel_path, str) or not rel_path.strip():
+                    rel_path = locator.get("relative_path")
                 if not isinstance(rel_path, str) or not rel_path.strip():
                     unreadable.append(
-                        {"path": str(pfile), "error": f"sources[{idx}] (copied) is missing locator.relative_path"}
+                        {
+                            "path": str(pfile),
+                            "error": f"sources[{idx}] (copied) is missing locator.project_relative_path",
+                        }
                     )
                 continue
             if import_mode != "linked":
@@ -578,17 +585,179 @@ def _load_summary_map(path: Path | None) -> dict[str, str]:
 
 
 def _sanitize_label(text: str) -> str:
-    cleaned = ILLEGAL_FILENAME_CHARS.sub("", text).strip().strip(".")
-    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = ILLEGAL_FILENAME_CHARS.sub("", str(text or "")).strip().strip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".").strip()
     return cleaned
 
 
-def _sync_group_map(notes: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
+def _sanitize_tag_label(text: str) -> str:
+    raw = str(text or "")
+    while "__方言" in raw:
+        raw = raw.replace("__方言", "")
+    return _sanitize_label(raw)
+
+
+def _notes_sha256(notes: dict[str, Any]) -> str:
+    canonical = json.dumps(notes, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _sanitize_custom_usage_list(raw_list: Any) -> list[str]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[str] = []
+    for item in raw_list:
+        if not isinstance(item, str):
+            continue
+        cleaned = _sanitize_tag_label(item)
+        if cleaned and cleaned not in BUILTIN_USAGES and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _sanitize_project_custom_tags(notes: dict[str, Any], raw_assets: list[dict[str, Any]]) -> dict[str, list[str]]:
+    raw_ct = notes.get("custom_tags") if isinstance(notes.get("custom_tags"), dict) else {}
+    usage_out = _sanitize_custom_usage_list(raw_ct.get("usage"))
+    shot_out: list[str] = []
+    for item in raw_ct.get("shot") or []:
+        if not isinstance(item, str):
+            continue
+        cleaned = _sanitize_tag_label(item)
+        if cleaned and cleaned not in BUILTIN_SHOTS and cleaned not in shot_out:
+            shot_out.append(cleaned)
+    for asset in raw_assets:
+        if not isinstance(asset, dict):
+            continue
+        for tag in _sanitize_custom_usage_list(asset.get("custom_usage_tags")):
+            if tag not in usage_out:
+                usage_out.append(tag)
+        shot = _sanitize_tag_label(str(asset.get("shot_size") or ""))
+        if shot and shot not in BUILTIN_SHOTS and shot not in shot_out:
+            shot_out.append(shot)
+    return {"usage": usage_out, "shot": shot_out}
+
+
+def _reconcile_sync_groups(
+    notes: dict[str, Any],
+    assets_by_id: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
+    """Reconcile sync groups strictly by is_audio_main ('收声') across camera sides.
+
+    Returns (reconciled_by_id, reconciled_list, effective_roles, sync_audio_conflicts).
+    """
+    reconciled_by_id: dict[str, dict[str, Any]] = {}
+    reconciled_list: list[dict[str, Any]] = []
+    effective_roles: dict[str, str] = {}
+    conflicts: list[dict[str, Any]] = []
+
     for grp in notes.get("sync_groups") or []:
-        if isinstance(grp, dict) and isinstance(grp.get("group_id"), str):
-            result[grp["group_id"]] = grp
-    return result
+        if not isinstance(grp, dict):
+            continue
+        gid = grp.get("group_id")
+        if not isinstance(gid, str) or not gid:
+            continue
+        gno = grp.get("group_no")
+        glabel = str(grp.get("content_label") or "")
+
+        raw_sides = grp.get("camera_sides")
+        sides: list[list[str]] = []
+        if isinstance(raw_sides, list) and raw_sides:
+            for side in raw_sides:
+                if not isinstance(side, list):
+                    continue
+                dedup: list[str] = []
+                for aid in side:
+                    if isinstance(aid, str) and aid in assets_by_id and aid not in dedup:
+                        dedup.append(aid)
+                if dedup:
+                    sides.append(dedup)
+        else:
+            for key in ("main_asset_ids", "aux_asset_ids"):
+                raw_ids = grp.get(key)
+                if isinstance(raw_ids, list):
+                    dedup = []
+                    for aid in raw_ids:
+                        if isinstance(aid, str) and aid in assets_by_id and aid not in dedup:
+                            dedup.append(aid)
+                    if dedup:
+                        sides.append(dedup)
+
+        audio_side_indices: list[int] = []
+        partial_side_indices: list[int] = []
+        for idx, side in enumerate(sides):
+            audio_count = sum(1 for aid in side if bool(assets_by_id[aid].get("is_audio_main")))
+            if audio_count > 0:
+                audio_side_indices.append(idx)
+                if audio_count < len(side):
+                    partial_side_indices.append(idx)
+
+        conflict_reasons: list[str] = []
+        if len(audio_side_indices) >= 2:
+            conflict_reasons.append("dual_audio_sides")
+        if partial_side_indices:
+            conflict_reasons.append("partial_audio_side")
+
+        if conflict_reasons:
+            classification = "conflict"
+            main_side_idx = audio_side_indices[0]
+            conflicts.append(
+                {
+                    "group_id": gid,
+                    "group_no": gno,
+                    "content_label": glabel,
+                    "reason": conflict_reasons[0],
+                    "reasons": conflict_reasons,
+                    "audio_side_indices": audio_side_indices,
+                    "partial_side_indices": partial_side_indices,
+                    "camera_sides": sides,
+                }
+            )
+        elif len(audio_side_indices) == 1:
+            classification = "valid_audio"
+            main_side_idx = audio_side_indices[0]
+        else:
+            classification = "no_audio"
+            main_side_idx = 0
+
+        main_ids = list(sides[main_side_idx]) if sides else []
+        aux_ids: list[str] = []
+        main_set = set(main_ids)
+        for idx, side in enumerate(sides):
+            if idx == main_side_idx:
+                continue
+            for aid in side:
+                if aid not in main_set and aid not in aux_ids:
+                    aux_ids.append(aid)
+
+        for mid in main_ids:
+            if assets_by_id[mid].get("sync_group_id") == gid or mid not in effective_roles:
+                effective_roles[mid] = "main"
+        for xid in aux_ids:
+            if assets_by_id[xid].get("sync_group_id") == gid or xid not in effective_roles:
+                effective_roles[xid] = "aux"
+
+        rec = {
+            "group_id": gid,
+            "group_no": gno,
+            "content_label": glabel,
+            "note": grp.get("note", ""),
+            "camera_sides": sides,
+            "main_asset_ids": main_ids,
+            "aux_asset_ids": aux_ids,
+            "classification": classification,
+            "conflict_reasons": conflict_reasons,
+        }
+        reconciled_by_id[gid] = rec
+        reconciled_list.append(rec)
+
+    return reconciled_by_id, reconciled_list, effective_roles, conflicts
+
+
+def _sync_group_map(notes: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw_assets = notes.get("assets") or []
+    assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
+    reconciled_by_id, _, _, _ = _reconcile_sync_groups(notes, assets_by_id)
+    return reconciled_by_id
 
 
 def _effective_content_label(
@@ -629,6 +798,7 @@ def _compute_target_filename(
     assets_by_id: dict[str, dict[str, Any]],
     groups_by_id: dict[str, dict[str, Any]],
     summary_map: dict[str, str],
+    effective_roles: dict[str, str] | None = None,
 ) -> tuple[str | None, bool]:
     """Return (target_filename_or_None_if_unchanged, needs_summary)."""
     filename = str(asset.get("filename") or Path(str(asset.get("relative_path", ""))).name)
@@ -645,19 +815,29 @@ def _compute_target_filename(
     if usage == "archive" and not content:
         return None, False
 
+    aid = str(asset.get("asset_id") or "")
     ext = Path(filename).suffix
     stem = _sanitize_label(str(asset.get("camera_stem") or Path(filename).stem))
     sg_id = asset.get("sync_group_id")
     sg = groups_by_id.get(sg_id) if isinstance(sg_id, str) else None
-    role = str(asset.get("role") or "unassigned")
+    if effective_roles is not None and aid in effective_roles:
+        role = effective_roles[aid]
+    else:
+        role = str(asset.get("role") or "unassigned")
     is_audio_main = bool(asset.get("is_audio_main"))
     dialect = bool(asset.get("dialect"))
-    shot_size = _sanitize_label(str(asset.get("shot_size") or ""))
+    shot_size = _sanitize_tag_label(str(asset.get("shot_size") or ""))
+    custom_usage_tags = _sanitize_custom_usage_list(asset.get("custom_usage_tags"))
     has_note = bool(str(asset.get("user_note") or "").strip())
 
+    # Exact token order aligned with material-notes.html:
+    # shot_size -> custom_usage_tags -> 收声 -> 主轨/副轨/空镜 -> __方言
     parts: list[str] = []
     if shot_size:
         parts.append(shot_size)
+    for ctag in custom_usage_tags:
+        if ctag not in parts:
+            parts.append(ctag)
     if is_audio_main:
         parts.append("收声")
     if sg:
@@ -681,14 +861,23 @@ def _compute_target_filename(
 
     suffix = f"-{'-'.join(parts)}" if parts else ""
     if content:
-        candidate = f"{stem} {content}{seq}{suffix}{dialect_suffix}{ext}"
-        candidate = candidate.strip()
+        candidate = f"{stem} {content}{seq}{suffix}{dialect_suffix}{ext}".strip()
+        if not dialect and Path(candidate).stem.endswith("__方言"):
+            raise BridgeError(
+                "dialect_suffix_reserved",
+                f"Non-dialect asset target filename must not end with '__方言': {candidate}",
+            )
         return (None if candidate == filename else candidate), False
 
     if has_note:
         return None, True
 
     candidate = f"{stem}{' ' + '-'.join(parts) if parts else ''}{dialect_suffix}{ext}".strip()
+    if not dialect and Path(candidate).stem.endswith("__方言"):
+        raise BridgeError(
+            "dialect_suffix_reserved",
+            f"Non-dialect asset target filename must not end with '__方言': {candidate}",
+        )
     return (None if candidate == filename else candidate), False
 
 
@@ -737,11 +926,15 @@ def _build_material_index(
     summary_map: dict[str, str],
     active_rel_map: dict[str, str],
     renamed_applied: bool,
+    handoff_confirmation: str = "user_explicit",
+    legacy_notes_unverified: bool = False,
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Construct canonical material_index.json reflecting current disk relative paths."""
     raw_assets = notes.get("assets") or []
     assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
-    groups_by_id = _sync_group_map(notes)
+    groups_by_id, reconciled_groups, effective_roles, sync_audio_conflicts = _reconcile_sync_groups(notes, assets_by_id)
+    custom_tags = _sanitize_project_custom_tags(notes, raw_assets)
 
     indexed_assets: list[dict[str, Any]] = []
     old_to_new_rel: dict[str, str] = {}
@@ -759,9 +952,18 @@ def _build_material_index(
         cur_name = cur_path.name
         asset_id_to_rel[aid] = cur_rel
         asset_id_to_filename[aid] = cur_name
+        eff_role = effective_roles.get(aid, str(asset.get("role") or "unassigned"))
+        clean_shot = _sanitize_tag_label(str(asset.get("shot_size") or ""))
+        clean_custom_usage = _sanitize_custom_usage_list(asset.get("custom_usage_tags"))
         eff_label = _effective_content_label(asset, assets_by_id, groups_by_id, summary_map)
-        target_name, needs_summary = _compute_target_filename(asset, assets_by_id, groups_by_id, summary_map)
-        sidecars = _discover_sidecars(root, cur_path, str(asset.get("camera_stem") or cur_path.stem)) if cur_path.exists() else list(asset.get("sidecar_relative_paths") or [])
+        target_name, needs_summary = _compute_target_filename(
+            asset, assets_by_id, groups_by_id, summary_map, effective_roles=effective_roles
+        )
+        sidecars = (
+            _discover_sidecars(root, cur_path, str(asset.get("camera_stem") or cur_path.stem))
+            if cur_path.exists()
+            else list(asset.get("sidecar_relative_paths") or [])
+        )
 
         indexed_assets.append(
             {
@@ -774,13 +976,14 @@ def _build_material_index(
                 "media_type": asset.get("media_type"),
                 "size_bytes": asset.get("size_bytes"),
                 "duration_seconds": asset.get("duration_seconds"),
-                "role": asset.get("role", "unassigned"),
+                "role": eff_role,
                 "sync_group_id": asset.get("sync_group_id"),
                 "usage": asset.get("usage", "none"),
                 "is_audio_main": bool(asset.get("is_audio_main")),
                 "dialect": bool(asset.get("dialect")),
                 "asr_route_hint": "asr:cloud" if bool(asset.get("dialect")) else "default",
-                "shot_size": asset.get("shot_size", ""),
+                "shot_size": clean_shot,
+                "custom_usage_tags": clean_custom_usage,
                 "content_label": eff_label,
                 "suggested_filename": target_name,
                 "needs_agent_content_summary": needs_summary,
@@ -799,9 +1002,7 @@ def _build_material_index(
 
     indexed_by_id = {a["asset_id"]: a for a in indexed_assets}
 
-    for grp in notes.get("sync_groups") or []:
-        if not isinstance(grp, dict):
-            continue
+    for grp in reconciled_groups:
         gid = grp.get("group_id")
         gno = grp.get("group_no")
         glabel = grp.get("content_label") or ""
@@ -818,6 +1019,8 @@ def _build_material_index(
                 "group_no": gno,
                 "content_label": glabel,
                 "note": grp.get("note", ""),
+                "camera_sides": grp.get("camera_sides") or [],
+                "classification": grp.get("classification"),
                 "main_asset_ids": main_ids,
                 "aux_asset_ids": aux_ids,
                 "main_relative_paths": main_rels,
@@ -826,6 +1029,11 @@ def _build_material_index(
                 "aux_absolute_paths": aux_abs,
             }
         )
+
+        # Only single-side full-audio ('valid_audio') groups enter Roughcut ASR/multicam handoff.
+        # No-audio reference groups remain in top-level sync_groups for NLE finishing only.
+        if grp.get("classification") != "valid_audio":
+            continue
 
         for xid in aux_ids:
             ax = indexed_by_id[xid]
@@ -858,24 +1066,25 @@ def _build_material_index(
                                 "sync_group_id": gid,
                                 "group_no": gno,
                                 "content_label": glabel or m["content_label"],
-                                "confirmation": "user_explicit",
+                                "confirmation": handoff_confirmation,
                             }
                         )
             else:
-                many_to_many_sync_groups.append(
-                    {
-                        "sync_group_id": gid,
-                        "group_no": gno,
-                        "content_label": glabel,
-                        "main_asset_ids": main_ids,
-                        "auxiliary_asset_ids": aux_ids,
-                        "main_relative_paths": main_rels,
-                        "auxiliary_relative_paths": aux_rels,
-                        "main_absolute_paths": main_abs,
-                        "auxiliary_absolute_paths": aux_abs,
-                        "needs_user_pair_confirmation": True,
-                    }
-                )
+                m2m_entry: dict[str, Any] = {
+                    "sync_group_id": gid,
+                    "group_no": gno,
+                    "content_label": glabel,
+                    "main_asset_ids": main_ids,
+                    "auxiliary_asset_ids": aux_ids,
+                    "main_relative_paths": main_rels,
+                    "auxiliary_relative_paths": aux_rels,
+                    "main_absolute_paths": main_abs,
+                    "auxiliary_absolute_paths": aux_abs,
+                    "needs_user_pair_confirmation": True,
+                }
+                if handoff_confirmation != "user_explicit":
+                    m2m_entry["confirmation"] = handoff_confirmation
+                many_to_many_sync_groups.append(m2m_entry)
 
     for a in indexed_assets:
         if a["is_audio_main"]:
@@ -894,7 +1103,7 @@ def _build_material_index(
                 }
             )
 
-    return {
+    payload: dict[str, Any] = {
         "format": "roughcut-material-index",
         "schema_version": 2,
         "generated_at": _utc_now(),
@@ -905,6 +1114,7 @@ def _build_material_index(
         },
         "renamed_applied": renamed_applied,
         "post_import_warning": "素材整理完成后，进入 Roughcut 粗剪起请勿再手动重命名或移动硬盘中的原素材文件，以免导致工程、对轨或 NLE 导出断链。",
+        "custom_tags": custom_tags,
         "summary": {
             "asset_count": len(indexed_assets),
             "main_asr_count": len(main_asr_assets),
@@ -926,20 +1136,95 @@ def _build_material_index(
         },
         "assets": indexed_assets,
     }
+    if sync_audio_conflicts:
+        payload["sync_audio_conflicts"] = sync_audio_conflicts
+    if legacy_notes_unverified:
+        payload["legacy_notes_unverified"] = True
+    if warnings:
+        payload["warnings"] = list(warnings)
+    return payload
+
+
+def _validate_handoff_consistency(handoff: Any) -> bool:
+    """Validate that a derived_roughcut_handoff has disjoint main/aux and valid main references."""
+    if not isinstance(handoff, dict):
+        return False
+    main_assets = handoff.get("main_asr_assets")
+    aux_assets = handoff.get("aux_sync_assets")
+    pairs = handoff.get("explicit_source_pairs")
+    m2m_groups = handoff.get("many_to_many_sync_groups")
+    if not isinstance(main_assets, list) or not isinstance(aux_assets, list):
+        return False
+    main_ids: set[str] = set()
+    main_rels: set[str] = set()
+    for item in main_assets:
+        if isinstance(item, dict):
+            if isinstance(item.get("asset_id"), str) and item["asset_id"]:
+                main_ids.add(item["asset_id"])
+            if isinstance(item.get("relative_path"), str) and item["relative_path"]:
+                main_rels.add(item["relative_path"])
+    aux_ids: set[str] = set()
+    aux_rels: set[str] = set()
+    for item in aux_assets:
+        if isinstance(item, dict):
+            if isinstance(item.get("asset_id"), str) and item["asset_id"]:
+                aux_ids.add(item["asset_id"])
+            if isinstance(item.get("relative_path"), str) and item["relative_path"]:
+                aux_rels.add(item["relative_path"])
+    if main_ids & aux_ids:
+        return False
+    if main_rels & aux_rels:
+        return False
+    if isinstance(pairs, list):
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                return False
+            mid = pair.get("main_asset_id")
+            mrel = pair.get("main_relative_path")
+            if isinstance(mid, str) and mid and mid not in main_ids:
+                return False
+            if isinstance(mrel, str) and mrel and mrel not in main_rels:
+                return False
+            xid = pair.get("auxiliary_asset_id")
+            xrel = pair.get("auxiliary_relative_path")
+            if isinstance(xid, str) and xid and xid in main_ids:
+                return False
+            if isinstance(xrel, str) and xrel and xrel in main_rels:
+                return False
+    if isinstance(m2m_groups, list):
+        for grp in m2m_groups:
+            if not isinstance(grp, dict):
+                return False
+            for mid in grp.get("main_asset_ids") or []:
+                if isinstance(mid, str) and mid and mid not in main_ids:
+                    return False
+            for mrel in grp.get("main_relative_paths") or []:
+                if isinstance(mrel, str) and mrel and mrel not in main_rels:
+                    return False
+            for xid in grp.get("auxiliary_asset_ids") or []:
+                if isinstance(xid, str) and xid and xid in main_ids:
+                    return False
+            for xrel in grp.get("auxiliary_relative_paths") or []:
+                if isinstance(xrel, str) and xrel and xrel in main_rels:
+                    return False
+    return True
 
 
 def _republish_existing_index_after_rollback(
     out_dir: Path,
     restored_rel_map: dict[str, str],
     root: Path,
-) -> Path | None:
-    """Update an existing material_index.json in-place when rollback runs without --notes."""
+    *,
+    blocked_reason: str | None = None,
+    sync_audio_conflicts: list[dict[str, Any]] | None = None,
+) -> tuple[Path | None, str | None]:
+    """Update an existing material_index.json in-place after rollback and guard handoff consistency."""
     idx_path = out_dir / "material_index.json"
     if not idx_path.is_file():
-        return None
+        return None, None
     data = json.loads(idx_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        return None
+        return None, None
 
     def _map_rel(rel: str) -> str:
         return restored_rel_map.get(rel, rel)
@@ -968,7 +1253,7 @@ def _republish_existing_index_after_rollback(
             grp["aux_relative_paths"] = [_map_rel(r) for r in grp["aux_relative_paths"]]
             grp["aux_absolute_paths"] = [_abs(r) for r in grp["aux_relative_paths"]]
 
-    handoff = data.get("derived_roughcut_handoff") or {}
+    handoff = data.get("derived_roughcut_handoff")
     if isinstance(handoff, dict):
         for item in handoff.get("main_asr_assets") or []:
             if isinstance(item, dict) and isinstance(item.get("relative_path"), str):
@@ -1001,13 +1286,31 @@ def _republish_existing_index_after_rollback(
                     grp["auxiliary_relative_paths"] = [_map_rel(r) for r in grp["auxiliary_relative_paths"]]
                     grp["auxiliary_absolute_paths"] = [_abs(r) for r in grp["auxiliary_relative_paths"]]
 
+    index_warning: str | None = None
+    if blocked_reason:
+        data["derived_roughcut_handoff"] = None
+        data["handoff_blocked_reason"] = blocked_reason
+        if sync_audio_conflicts is not None:
+            data["sync_audio_conflicts"] = sync_audio_conflicts
+        index_warning = (
+            f"Disk files rolled back safely, but derived_roughcut_handoff was cleared ({blocked_reason}); "
+            "resolve sync audio conflicts in notes and rebuild material_index.json before starting Roughcut."
+        )
+    elif handoff is not None and not _validate_handoff_consistency(handoff):
+        data["derived_roughcut_handoff"] = None
+        data["handoff_blocked_reason"] = "invalid_legacy_handoff"
+        index_warning = (
+            "Disk files rolled back safely, but existing material_index.json contained contradictory "
+            "main/aux handoff mappings; derived_roughcut_handoff was cleared (invalid_legacy_handoff)."
+        )
+
     renamed_count = sum(1 for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("renamed"))
     data["renamed_applied"] = renamed_count > 0
     data["generated_at"] = _utc_now()
     if isinstance(data.get("summary"), dict):
         data["summary"]["renamed_count"] = renamed_count
     _atomic_write_json(idx_path, data)
-    return idx_path
+    return idx_path, index_warning
 
 
 def _plan_renames(
@@ -1018,7 +1321,7 @@ def _plan_renames(
     """Compute validated rename plan, pending-summary list, and missing/mismatch warnings."""
     raw_assets = notes.get("assets") or []
     assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
-    groups_by_id = _sync_group_map(notes)
+    groups_by_id, _, effective_roles, _ = _reconcile_sync_groups(notes, assets_by_id)
 
     plan: list[dict[str, Any]] = []
     needs_summary: list[dict[str, Any]] = []
@@ -1050,7 +1353,9 @@ def _plan_renames(
             )
             continue
 
-        target_name, pending = _compute_target_filename(asset, assets_by_id, groups_by_id, summary_map)
+        target_name, pending = _compute_target_filename(
+            asset, assets_by_id, groups_by_id, summary_map, effective_roles=effective_roles
+        )
         if pending:
             needs_summary.append(
                 {
@@ -1138,12 +1443,28 @@ def _plan_renames(
     return plan, needs_summary, issues
 
 
+def _require_no_sync_audio_conflicts(notes: dict[str, Any]) -> None:
+    raw_assets = notes.get("assets") or []
+    assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
+    _, _, _, conflicts = _reconcile_sync_groups(notes, assets_by_id)
+    if conflicts:
+        raise BridgeError(
+            "sync_audio_conflict",
+            f"Refusing to proceed: {len(conflicts)} sync group(s) have audio-main conflicts "
+            "(dual_audio_sides or partial_audio_side). Fix 「收声」 markings in Roughcut / 场记 first.",
+            {"sync_audio_conflicts": conflicts},
+        )
+
+
 def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
     notes, root = _load_notes(Path(args.notes), args.root)
     summary_map = _load_summary_map(Path(args.summary_map)) if args.summary_map else {}
     known_roots = [Path(p).expanduser() for p in (args.known_projects_root or [])]
 
     raw_assets = notes.get("assets") or []
+    assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
+    _, _, _, sync_audio_conflicts = _reconcile_sync_groups(notes, assets_by_id)
+
     disk_paths: list[Path] = []
     missing: list[str] = []
     size_mismatches: list[dict[str, Any]] = []
@@ -1184,7 +1505,8 @@ def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
         "project_markers_in_root": project_markers,
         "external_project_references": external_refs,
         "unreadable_project_manifests": unreadable_projects,
-        "rename_eligible": not project_markers and not external_refs and not unreadable_projects,
+        "sync_audio_conflicts": sync_audio_conflicts,
+        "rename_eligible": not project_markers and not external_refs and not unreadable_projects and not sync_audio_conflicts,
         "summary": index_preview["summary"],
         "missing_files": missing,
         "size_mismatches": size_mismatches,
@@ -1197,6 +1519,7 @@ def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_build_index(args: argparse.Namespace) -> dict[str, Any]:
     notes, root = _load_notes(Path(args.notes), args.root)
+    _require_no_sync_audio_conflicts(notes)
     summary_map = _load_summary_map(Path(args.summary_map)) if args.summary_map else {}
     out_dir = _resolve_out_dir(root, args.out_dir)
 
@@ -1230,13 +1553,15 @@ def _publish_rename_map(out_dir: Path, root: Path, journal: dict[str, Any]) -> P
                 "status": entry["status"],
             }
         )
-    payload = {
+    payload: dict[str, Any] = {
         "format": "roughcut-rename-map",
         "schema_version": 2,
         "updated_at": _utc_now(),
         "root": str(root),
         "entries": entries,
     }
+    if isinstance(journal.get("notes_sha256"), str) and journal["notes_sha256"].strip():
+        payload["notes_sha256"] = journal["notes_sha256"]
     map_path = out_dir / "rename_map.json"
     _atomic_write_json(map_path, payload)
     return map_path
@@ -1244,6 +1569,7 @@ def _publish_rename_map(out_dir: Path, root: Path, journal: dict[str, Any]) -> P
 
 def cmd_apply_rename(args: argparse.Namespace) -> dict[str, Any]:
     notes, root = _load_notes(Path(args.notes), args.root)
+    _require_no_sync_audio_conflicts(notes)
     summary_map = _load_summary_map(Path(args.summary_map)) if args.summary_map else {}
     out_dir = _resolve_out_dir(root, args.out_dir)
     known_roots = [Path(p).expanduser() for p in (args.known_projects_root or [])]
@@ -1349,6 +1675,7 @@ def cmd_apply_rename(args: argparse.Namespace) -> dict[str, Any]:
             "updated_at": _utc_now(),
             "root": str(root),
             "notes_path": str(Path(args.notes).resolve()),
+            "notes_sha256": _notes_sha256(notes),
             "summary_map": summary_map,
             "state": "in_progress",
             "entries": plan,
@@ -1468,6 +1795,87 @@ def _verify_locked_doc_root(
         )
 
 
+def _validate_legacy_journal_against_notes(
+    entries: list[dict[str, Any]],
+    assets_by_id: dict[str, dict[str, Any]],
+    reconciled_groups_by_id: dict[str, dict[str, Any]],
+    effective_roles: dict[str, str],
+) -> None:
+    """Validate identity and semantic track/audio/dialect tokens for legacy v2 journals lacking notes_sha256."""
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise BridgeError("journal_notes_mismatch", "Malformed journal entry during legacy notes verification")
+        aid = str(entry.get("asset_id") or "")
+        asset = assets_by_id.get(aid)
+        if asset is None:
+            raise BridgeError(
+                "journal_notes_mismatch",
+                f"Journal entry asset_id {aid!r} does not exist in provided --notes",
+                {"asset_id": aid},
+            )
+        old_rel = str(entry.get("old_relative_path") or "").replace("\\", "/")
+        asset_rel = str(asset.get("relative_path") or "").replace("\\", "/")
+        if old_rel != asset_rel:
+            raise BridgeError(
+                "journal_notes_mismatch",
+                f"Journal entry old_relative_path {old_rel!r} does not match notes asset {aid!r} ({asset_rel!r})",
+                {"asset_id": aid, "journal_old_relative_path": old_rel, "notes_relative_path": asset_rel},
+            )
+        new_rel = str(entry.get("new_relative_path") or "").replace("\\", "/")
+        stem = Path(new_rel).stem
+        has_dialect = stem.endswith("__方言")
+        base = stem[:-4] if has_dialect else stem
+        has_audio = bool(re.search(r"(?:^|[\s-])收声(?=$|-)", base))
+        has_main = bool(re.search(r"(?:^|[\s-])主轨(?=$|-)", base))
+        has_aux = bool(re.search(r"(?:^|[\s-])副轨(?=$|-)", base))
+
+        if bool(asset.get("dialect")) != has_dialect:
+            raise BridgeError(
+                "journal_notes_mismatch",
+                f"Journal filename dialect token mismatch for {aid!r}: {new_rel!r}",
+                {"asset_id": aid, "new_relative_path": new_rel},
+            )
+        if bool(asset.get("is_audio_main")) != has_audio:
+            raise BridgeError(
+                "journal_notes_mismatch",
+                f"Journal filename audio-main ('收声') token mismatch for {aid!r}: {new_rel!r}",
+                {"asset_id": aid, "new_relative_path": new_rel},
+            )
+        sg_id = asset.get("sync_group_id")
+        in_group = isinstance(sg_id, str) and sg_id in reconciled_groups_by_id
+        eff_role = effective_roles.get(aid, str(asset.get("role") or "unassigned"))
+        if in_group:
+            if eff_role == "main":
+                if not (has_main and not has_aux):
+                    raise BridgeError(
+                        "journal_notes_mismatch",
+                        f"Journal filename track token mismatch (expected 主轨) for {aid!r}: {new_rel!r}",
+                        {"asset_id": aid, "new_relative_path": new_rel, "expected_role": "main"},
+                    )
+            else:
+                if not (has_aux and not has_main):
+                    raise BridgeError(
+                        "journal_notes_mismatch",
+                        f"Journal filename track token mismatch (expected 副轨) for {aid!r}: {new_rel!r}",
+                        {"asset_id": aid, "new_relative_path": new_rel, "expected_role": "aux"},
+                    )
+        else:
+            if bool(asset.get("is_audio_main")):
+                if not (has_main and not has_aux):
+                    raise BridgeError(
+                        "journal_notes_mismatch",
+                        f"Journal filename track token mismatch (expected standalone 主轨) for {aid!r}: {new_rel!r}",
+                        {"asset_id": aid, "new_relative_path": new_rel},
+                    )
+            else:
+                if has_main or has_aux:
+                    raise BridgeError(
+                        "journal_notes_mismatch",
+                        f"Journal filename unexpected track token for non-group asset {aid!r}: {new_rel!r}",
+                        {"asset_id": aid, "new_relative_path": new_rel},
+                    )
+
+
 def cmd_recover_rename(args: argparse.Namespace) -> dict[str, Any]:
     journal_path = Path(args.journal).expanduser().resolve()
     if not journal_path.is_file():
@@ -1490,6 +1898,35 @@ def cmd_recover_rename(args: argparse.Namespace) -> dict[str, Any]:
         _verify_locked_doc_root(raw_journal.get("root"), journal.get("root"), args.root, root, "rename_journal.json")
         saved_summary_map = journal.get("summary_map") if isinstance(journal.get("summary_map"), dict) else {}
         entries = journal.get("entries") or []
+
+        # Pre-flight validation inside lock BEFORE any disk moves, journal edits, or index writes.
+        raw_assets = notes.get("assets") or []
+        assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
+        reconciled_by_id, _, effective_roles, sync_audio_conflicts = _reconcile_sync_groups(notes, assets_by_id)
+        if sync_audio_conflicts:
+            raise BridgeError(
+                "sync_audio_conflict",
+                f"Refusing to recover: {len(sync_audio_conflicts)} sync group(s) in --notes have audio-main conflicts",
+                {"sync_audio_conflicts": sync_audio_conflicts},
+            )
+
+        legacy_notes_unverified = False
+        recovery_warnings: list[str] = []
+        handoff_confirmation = "user_explicit"
+        journal_notes_sha = journal.get("notes_sha256")
+        if isinstance(journal_notes_sha, str) and journal_notes_sha.strip():
+            actual_sha = _notes_sha256(notes)
+            if actual_sha != journal_notes_sha.strip():
+                raise BridgeError(
+                    "journal_notes_mismatch",
+                    "Provided --notes SHA-256 does not match rename_journal.json notes_sha256; refusing to recover with mismatched notes",
+                    {"expected_notes_sha256": journal_notes_sha.strip(), "actual_notes_sha256": actual_sha},
+                )
+        else:
+            _validate_legacy_journal_against_notes(entries, assets_by_id, reconciled_by_id, effective_roles)
+            legacy_notes_unverified = True
+            recovery_warnings.append("legacy_journal_missing_notes_sha256")
+            handoff_confirmation = "needs_reconfirmation"
 
         states: list[tuple[dict[str, Any], str]] = []
         for entry in entries:
@@ -1523,11 +1960,18 @@ def cmd_recover_rename(args: argparse.Namespace) -> dict[str, Any]:
             _atomic_write_json(journal_path, journal)
             rename_map_path = _publish_rename_map(out_dir, root, journal)
             index_payload = _build_material_index(
-                notes, root, summary_map=saved_summary_map, active_rel_map=active_rel_map, renamed_applied=bool(active_rel_map)
+                notes,
+                root,
+                summary_map=saved_summary_map,
+                active_rel_map=active_rel_map,
+                renamed_applied=bool(active_rel_map),
+                handoff_confirmation=handoff_confirmation,
+                legacy_notes_unverified=legacy_notes_unverified,
+                warnings=recovery_warnings or None,
             )
             index_path = out_dir / "material_index.json"
             _atomic_write_json(index_path, index_payload)
-            return {
+            result: dict[str, Any] = {
                 "ok": True,
                 "command": "recover-rename",
                 "mode": "reconcile-index",
@@ -1537,6 +1981,10 @@ def cmd_recover_rename(args: argparse.Namespace) -> dict[str, Any]:
                 "rename_map_path": str(rename_map_path),
                 "material_index_path": str(index_path),
             }
+            if legacy_notes_unverified:
+                result["legacy_notes_unverified"] = True
+                result["warnings"] = recovery_warnings
+            return result
 
         # --mode complete moves media on disk -> must enforce external ref scan + confirmation.
         if not args.confirm_no_external_refs:
@@ -1595,11 +2043,18 @@ def cmd_recover_rename(args: argparse.Namespace) -> dict[str, Any]:
         }
         rename_map_path = _publish_rename_map(out_dir, root, journal)
         index_payload = _build_material_index(
-            notes, root, summary_map=saved_summary_map, active_rel_map=active_rel_map, renamed_applied=bool(active_rel_map)
+            notes,
+            root,
+            summary_map=saved_summary_map,
+            active_rel_map=active_rel_map,
+            renamed_applied=bool(active_rel_map),
+            handoff_confirmation=handoff_confirmation,
+            legacy_notes_unverified=legacy_notes_unverified,
+            warnings=recovery_warnings or None,
         )
         index_path = out_dir / "material_index.json"
         _atomic_write_json(index_path, index_payload)
-        return {
+        result = {
             "ok": True,
             "command": "recover-rename",
             "mode": "complete",
@@ -1610,6 +2065,10 @@ def cmd_recover_rename(args: argparse.Namespace) -> dict[str, Any]:
             "rename_map_path": str(rename_map_path),
             "material_index_path": str(index_path),
         }
+        if legacy_notes_unverified:
+            result["legacy_notes_unverified"] = True
+            result["warnings"] = recovery_warnings
+        return result
 
 
 def cmd_rollback_rename(args: argparse.Namespace) -> dict[str, Any]:
@@ -1678,6 +2137,7 @@ def cmd_rollback_rename(args: argparse.Namespace) -> dict[str, Any]:
             "Refusing to run rollback-rename without explicit --confirm-no-external-refs confirmation",
         )
 
+    index_warning: str | None = None
     with _tx_lock(root, source_path.parent, out_dir):
         try:
             doc = json.loads(source_path.read_text(encoding="utf-8"))
@@ -1748,26 +2208,63 @@ def cmd_rollback_rename(args: argparse.Namespace) -> dict[str, Any]:
                 except (OSError, json.JSONDecodeError):
                     pass
 
-        # Re-publish material_index.json matching exact current disk reality.
+        # Re-publish material_index.json matching exact current disk reality without publishing contradictory handoffs.
         notes_arg = args.notes or (doc.get("notes_path") if isinstance(doc.get("notes_path"), str) else None)
         index_path: Path | None = None
         if notes_arg and Path(notes_arg).is_file():
             notes, _ = _load_notes(Path(notes_arg), str(root))
-            saved_summary_map = doc.get("summary_map") if isinstance(doc.get("summary_map"), dict) else {}
-            active_rel_map = {
-                e["old_relative_path"]: e["new_relative_path"]
-                for e in entries
-                if e.get("status") == "renamed"
-            }
-            index_payload = _build_material_index(
-                notes, root, summary_map=saved_summary_map, active_rel_map=active_rel_map, renamed_applied=bool(active_rel_map)
-            )
-            index_path = out_dir / "material_index.json"
-            _atomic_write_json(index_path, index_payload)
+            raw_assets = notes.get("assets") or []
+            assets_by_id = {str(a.get("asset_id")): a for a in raw_assets if isinstance(a, dict) and a.get("asset_id")}
+            _, _, _, sync_audio_conflicts = _reconcile_sync_groups(notes, assets_by_id)
+            if sync_audio_conflicts:
+                idx_existing = out_dir / "material_index.json"
+                if idx_existing.is_file():
+                    index_path, index_warning = _republish_existing_index_after_rollback(
+                        out_dir,
+                        restored_rel_map,
+                        root,
+                        blocked_reason="sync_audio_conflict",
+                        sync_audio_conflicts=sync_audio_conflicts,
+                    )
+                else:
+                    saved_summary_map = doc.get("summary_map") if isinstance(doc.get("summary_map"), dict) else {}
+                    active_rel_map = {
+                        e["old_relative_path"]: e["new_relative_path"]
+                        for e in entries
+                        if e.get("status") == "renamed"
+                    }
+                    index_payload = _build_material_index(
+                        notes,
+                        root,
+                        summary_map=saved_summary_map,
+                        active_rel_map=active_rel_map,
+                        renamed_applied=bool(active_rel_map),
+                    )
+                    index_payload["derived_roughcut_handoff"] = None
+                    index_payload["handoff_blocked_reason"] = "sync_audio_conflict"
+                    index_payload["sync_audio_conflicts"] = sync_audio_conflicts
+                    index_path = out_dir / "material_index.json"
+                    _atomic_write_json(index_path, index_payload)
+                    index_warning = (
+                        "Disk files rolled back safely, but derived_roughcut_handoff was cleared (sync_audio_conflict); "
+                        "resolve sync audio conflicts in notes and rebuild material_index.json before starting Roughcut."
+                    )
+            else:
+                saved_summary_map = doc.get("summary_map") if isinstance(doc.get("summary_map"), dict) else {}
+                active_rel_map = {
+                    e["old_relative_path"]: e["new_relative_path"]
+                    for e in entries
+                    if e.get("status") == "renamed"
+                }
+                index_payload = _build_material_index(
+                    notes, root, summary_map=saved_summary_map, active_rel_map=active_rel_map, renamed_applied=bool(active_rel_map)
+                )
+                index_path = out_dir / "material_index.json"
+                _atomic_write_json(index_path, index_payload)
         else:
-            index_path = _republish_existing_index_after_rollback(out_dir, restored_rel_map, root)
+            index_path, index_warning = _republish_existing_index_after_rollback(out_dir, restored_rel_map, root)
 
-    return {
+    result = {
         "ok": True,
         "command": "rollback-rename",
         "dry_run": False,
@@ -1777,6 +2274,9 @@ def cmd_rollback_rename(args: argparse.Namespace) -> dict[str, Any]:
         "rename_map_path": str(rename_map_path),
         "material_index_path": str(index_path) if index_path else None,
     }
+    if index_warning:
+        result["index_warning"] = index_warning
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:
