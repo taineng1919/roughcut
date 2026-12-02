@@ -1,4 +1,4 @@
-# Roughcut「场记」与「台本」界面统一及核心交互升级方案（v3 · 定稿待执行）
+# Roughcut「场记」与「台本」界面统一及核心交互升级方案（v4 · 定稿待执行）
 
 ## 1. 背景与最终锁定结论
 
@@ -27,8 +27,8 @@
 1. **支持环境与并发**：单导演或小团队 1–2 台设备（macOS / Windows；Chrome / Safari / Edge / iPad Safari），支持本机 `127.0.0.1` 与局域网 `--lan`（双栈 `[::]`）访问、多会话各自隔离、同会话 V1→V2 热切换、多标签页防丢与跨端并发修改冲突提示。并发限流（`Semaphore(2)`）与磁盘缓存 LRU 限额（`64 MiB`）均为**单会话/单守护进程级**保护；个人电脑上同时开 2 个会话亦仅占轻量空间，明确不做跨进程全局缓存锁（显式 Non-Goal）。
 2. **信任边界与故障场景**：
    - 局域网访问沿用随机 32-byte `access_token` 首次换发 `HttpOnly; SameSite=Strict` 按 session 隔离 Cookie、地址栏 `?token=` 立即清除、日志与状态接口脱敏、写接口严格同源校验。
-   - **离线 HTML 零令牌零绝对路径**：`render_review_page.py` 强制剥离任意 `authorized_*` / `access_token` 字段及 `lan_url` / `mdns_url` 中的 `token` 查询参数，并对 `original_file` 脱敏；`serve_review.py` 在 `/download/html` 下发前亦对任意历史快照执行通用 `redact_token_text()`（脱敏任何 `?token=`，不仅限于当前会话令牌）并剥离 `authorized_*` 字段，阻断跨会话令牌外泄。
-   - 新增只读音频切片接口 `GET /api/audio?package_id=<pkg>&v=<snapshot_sha12>&entry=<entry_id>` 仅接受 HTML 内已声明的 `entry_id` 白名单映射，同时强校验 `package_id` 与不可变快照哈希 `v`（同 `package_id` 热切换或更换快照后旧标签页请求一律返回 `409 Conflict`），严禁接收任意文件路径参数，严禁未鉴权读取；FFmpeg 限制 `-protocol_whitelist file` 并在执行前再次校验目标为存在的常规文件。鉴于本工具面向用户可信个人电脑上的自拍素材，明确不做操作系统级 `O_NOFOLLOW` FD 传参或恶意 `concat` 解复用器防线（显式 Non-Goal）。
+   - **离线 HTML 零令牌零绝对路径**：`render_review_page.py` 强制剥离任意 `authorized_*` / `access_token` 字段及 `lan_url` / `mdns_url` 中的 `token` 查询参数，并对 `original_file` 脱敏；`serve_review.py` 在 `/download/html` 下发前对任意历史快照执行**结构化 JSON 感知脱敏**（先经 `DATA_EMBED_RE` 解析 `const DATA = {...};`、删除 `authorized_*` / `access_token` 并用 `urllib.parse` 剥离 URL 值中的 `token` 查询参数后经 `_safe_inline_json` 安全回写，再对正文外部用定界符感知正则清洗残余 `?token=`），严禁对整份 HTML 直接运行会截断 JSON 闭合引号/花括号的日志正则，既阻断跨会话令牌外泄又保证下载的离线台本 100% 可解析、可正常打开。
+   - 新增只读音频切片接口 `GET /api/audio?package_id=<pkg>&v=<snapshot_sha12>&entry=<entry_id>` 仅接受 HTML 内已声明的 `entry_id` 白名单映射，同时强校验 `package_id` 与**页面自身承载的不可变快照哈希 `v`**（服务端启动时一次性冻结快照字节、注入 `<meta name="roughcut-snapshot-sha" content="<snapshot_sha12>">`，前端始终读取自身页面 DOM 中的哈希且永不被 `/api/health` 覆写；同 `package_id` 热切换或更换快照后旧标签页请求一律返回 `409 Conflict`），严禁接收任意文件路径参数，严禁未鉴权读取；FFmpeg 限制 `-protocol_whitelist file` 并在执行前再次校验目标为存在的常规文件。鉴于本工具面向用户可信个人电脑上的自拍素材，明确不做操作系统级 `O_NOFOLLOW` FD 传参或恶意 `concat` 解复用器防线（显式 Non-Goal）。
    - 当离线打开（`file://`）、未传入项目/媒体映射、FFmpeg 不可用或源素材离线缺失时，优雅隐藏或诚实提示，绝不伪造播放或阻塞台本批注。
 3. **硬不变量（Zero-Tolerance Invariants）**：
    - 绝不修改、覆盖或删除用户原始媒体文件（`场记` 重命名仍须经用户明确二选一与 `--confirm-no-external-refs`）。
@@ -69,9 +69,9 @@
    - **正文中不显示批注内容**：有批注的卡片仅在左缘呈现 `3px` 墨黑竖条 + 卡片头部 `💬 N` 图标计数。
    - **说话人与台词排版**：说话人名称与台词统一 `15px` 字号、`1.85` 行高、`grid-template-columns: max-content minmax(0,1fr); column-gap: 14px; align-items: start`；说话人使用 6 色低饱和圆点 + 同色中字重文字（无框、无冒号；编导/记者/主持使用中性灰 `#8c8c8c`）。
    - **卡片类型差异**：`字幕卡` 无论字数长短一律左对齐（`#fafafa` 底 + 加粗正文）；`画面建议` 为虚线边框轻提示卡；`待核听` 条目展示克制琥珀底提示条。
-   - **正文划词浮条与精确 DOM 句段定位**：正文文字强制 `cursor: text`；当条目携带来自 Core 真实分段的 `audioSegments`（可附 `turnIndex` 或分句展示文本）时，渲染器在 DOM 句段节点上直接绑定 `data-seg-idx="<i >"`，划词时通过 `Selection.anchorNode.closest('[data-seg-idx]')` **直接命中精确句段起止时间**（零模糊文本匹配，同卡内出现重复短句也绝不串位）；无 `audioSegments` 时浮条如实隐藏 `▶ 听选区`，仅保留 `引用到批注`。
+   - **正文划词浮条与规范化双端 DOM 句段定位**：正文文字强制 `cursor: text`；当条目携带来自 Core 真实分段的 `audioSegments` 时，渲染器在 DOM 句段节点上直接绑定 `data-seg-idx="<i>"`。划词时严格使用文档规范顺序的 `const range = sel.getRangeAt(0)`，将 `range.startContainer` 与 `range.endContainer` 统一转为元素（`node.nodeType === 1 ? node : node.parentElement`，绝不对 `Text` 节点直接调 `.closest()`），校验起止两端均落在同一 `.entry-card[data-id]` 内，分别解析起止 `[data-seg-idx]`（若端点落在卡内父容器上则用 `range.intersectsNode(el)` 收集命中的 `[data-seg-idx]` 节点），按 `[audioSegments[minIdx].startSeconds, audioSegments[maxIdx].endSeconds]` 确定精确播放区间（无论从左到右还是从右到左拖选、单句还是同卡跨句、甚至命中搜索 `<mark class="hl">` 内部文本，均零异常且结果一致，同卡重复短句也绝不串位）；跨卡选区或无 `audioSegments` 时浮条如实隐藏 `▶ 听选区`，仅保留 `引用到批注`。
    - **单选展开区（极简零冗余，移除旧版冗余的「素材」「位置」「项目内名」行）**：
-     1. **直接内嵌原声播放条**（无需二次展开）：仅当服务端 `audio_enabled === true` 且该条目在服务端具备有效单一连续音频区间（非多段不连续剪点）时渲染；包含固定双 SVG 播放/暂停按钮（永久驻留 `<svg class="ic-play">` 与 `<svg class="ic-pause">`，`pointer-events: none`，播停仅切 `.playing` class）、无手柄可点击/拖拽进度条（展示前后 2s 缓冲底轨与选区高亮条）、当前/结束时码、选区标记（可点 `×` 清除选区）；支持 `Space` 播停与 `←`/`→` ±2s；当 `audioSegments` 存在且用户划中对应句段时，点击浮条 `▶ 听选区` 或底部 `▶` / `Space` 均从该句段精确 `startSeconds` 开播并记住该选区，直到点 `×` 或拖出选区；若 `<audio>` 触发 `error`，前端主动探测一次 `/api/health` 校验 `package_id` 与 `snapshot_sha12`——如已切换版本则明确提示「台本已更新到新版本，请刷新页面」，否则如实提示原声暂不可用。
+     1. **直接内嵌原声播放条**（无需二次展开）：仅当服务端 `audio_enabled === true` 且该条目在服务端具备有效单一连续音频区间（非多段不连续剪点）时渲染；包含固定双 SVG 播放/暂停按钮（永久驻留 `<svg class="ic-play">` 与 `<svg class="ic-pause">`，`pointer-events: none`，播停仅切 `.playing` class）、无手柄可点击/拖拽进度条（展示前后 2s 缓冲底轨与选区高亮条）、当前/结束时码、选区标记（可点 `×` 清除选区）；支持 `Space` 播停与 `←`/`→` ±2s；当 `audioSegments` 存在且用户划中对应句段时，点击浮条 `▶ 听选区` 或底部 `▶` / `Space` 均从该句段精确 `startSeconds` 开播并记住该选区，直到点 `×` 或拖出选区。页面启动时从自身 `<meta name="roughcut-snapshot-sha">` 读取不可变的 `PAGE_SNAPSHOT_SHA`，每次 `GET /api/audio` 均携带 `v=<PAGE_SNAPSHOT_SHA>`（绝不采用 `/api/health` 返回值覆盖 `PAGE_SNAPSHOT_SHA`）；无论是在首次 `/api/health` 握手阶段还是播放 `<audio>` 触发 `error` 后复检 `/api/health`，一旦发现 `health.package_id !== DATA.package_id` 或 `health.snapshot_sha12 !== PAGE_SNAPSHOT_SHA`，立即停用播放条并明确提示「台本已更新到新版本，请刷新页面」，否则如实提示原声暂不可用。
      2. **单行元数据**：左列 `原文件`（展示 `original_file` 安全相对路径/文件名，点击可一键复制文件名）；右侧为 `展开原始转录上下文` 折叠开关（点击才展开前后原始转录文本）。
      3. 可选辅助行：`校字`、`本版改动`、`依据`，均对齐统一 `56px` 标签列。
 4. **右栏批注区（零草稿态、原地编辑、去掉类型下拉）**
@@ -79,7 +79,7 @@
    - 列出覆盖当前选区的全部已有批注：每条批注可展示引用片段、时间与删除按钮；点击批注正文直接在原地 `<textarea>` 编辑并实时自动保存；清空正文即删除。
    - **删除与「撤销」事务边界（兼容服务端永久删除墓碑）**：删除一条批注将原 ID 写入 `deleteCommentIds`（符合服务端墓碑永久优先语义）；若用户点击 Toast 中的「撤销」，客户端**以全新唯一 ID** 重新插入该批注（完整恢复原正文、引用与跨段范围字段），绝不复用已被墓碑标记的旧 ID，确保撤销永远不会被服务端吞掉。
    - 列表下方常驻虚线新批注输入框（含已引用片段展示与清除按钮）：输入第一个字符立即生成新评论记录进入 `comments[]` 并触发防抖同步，彻底消除「既有自动保存又有未保存草稿」的割裂感。
-   - **历史旧版 `drafts` 安全过渡（幂等零重复）**：新版前端不再产生新 `drafts`。若载入历史存档或导入旧 JSON 时发现非空 `drafts`，**不做启动自动转存**，而在右栏顶部展示清晰的只读提示条「检测到旧版未提交草稿（N 段）」，由用户在对应段落显式一键「转为正式批注」或「丢弃草稿」；转存时使用基于原段落与内容哈希的确定性评论 ID（如 `legacy_<entryId>_<hash8>`），确保即便两台设备都点击转存也天然幂等不产生重复批注。
+   - **历史旧版 `drafts` 原子安全过渡（零丢失、零重复、不被墓碑吞掉）**：新版前端不再产生新 `drafts`。若载入历史存档或导入旧 JSON 时发现非空 `drafts`，**不做启动自动转存**，而在右栏顶部展示清晰的只读提示条「检测到旧版未提交草稿（N 段）」，由用户在对应段落显式一键「转为正式批注」或「丢弃草稿」；点击「转为正式批注」时前端生成**全新唯一 `commentId`** 并调用服务端原子操作 `client_ops.convertDrafts`（不再拆分发送 `upsertComments` + `clearDrafts`），由服务端在单一锁与同一 `state_revision` 内校验并原子完成「写入新批注 + 清除该段草稿 + 写入 `draftClearedRev`」，确保草稿绝不会在批注未写入时被误清、两台设备同点转存绝不产生重复批注、删掉已转存批注后再次导入同一旧草稿也绝不会被旧墓碑吞掉。
    - 底部仅展示**「第 X 章的其他批注」**（点击可直达对应段落并展开）。
 5. **跨段范围字段全链路贯穿与底层并发原语保留**
    - 所有评论的跨段范围字段（`endEntryId`、`entryIds`、`rangeLabel`）必须完整贯穿：
@@ -107,12 +107,23 @@
 
 ### 3.4 `serve_review.py` 状态扩展与只读原声切片端点设计
 
-1. **状态结构扩展（`roughcut-annotated-review-live-state-v2` 完全向后兼容）**
+1. **状态结构扩展与原子旧草稿转存（`roughcut-annotated-review-live-state-v2` 完全向后兼容）**
    - 评论记录新增并规范化可选范围字段：`endEntryId`（默认等于 `entryId`）、`entryIds`（去重保序字符串列表）、`rangeLabel`（字符串）；`status` 允许为 `""`。
    - `apply_client_ops` 在新增、更新、变更检测与 `_normalize_loaded_state` 中完整保留上述字段；既有 `drafts`、`clearDrafts`、`upsertDrafts`、`deletedIds`、`baseRev` 冲突与滚动备份逻辑全部保留不变。
-2. **`/download/html` 令牌防泄漏双保险**
-   - `/download/html` 下发前对任意快照字节执行通用令牌脱敏（调用 `redact_token_text(..., access_token=access_token)` 清洗任何 `?token=` 参数并剥离嵌入 JSON 中的 `authorized_*` / `access_token` 字段），即使托管的是历史旧渲染器生成的 HTML 也绝不外泄当前或其他活跃会话令牌。
+   - **新增原子操作 `client_ops.convertDrafts`**：接收列表 `[{entryId, baseRev, commentId, text, quote, status, created, createdTs, endEntryId?, entryIds?, rangeLabel?}]`。在 `self._lock` 内按批次前权威 `_prev_draft_rev(entryId)` 校验：
+     - 若 `baseRev < s_rev`（例如另一端已转存、修改或清空该草稿）：登记 `{kind: "draft", action: "convert", entryId, baseRev, server_rev: s_rev, server_value}` 冲突，**既不写入评论也不删除草稿**；
+     - 若 `entryId not in drafts_map`（该草稿已被清空且无更新冲突）：视作幂等空操作，绝不额外新增重复评论；
+     - 若 `commentId` 为空、已在 `deleted_set` 或 `comments_by_id` 中，或 `text.strip()` 为空：拒绝该条转换（抛出 `ValueError` 返回 `400`），**绝不删除草稿**；
+     - 校验全部通过时，在同一锁与同一 `next_rev` 内**原子**写入 `comments_by_id[commentId]`、删除 `drafts_map[entryId]` 并置 `cleared_map[entryId] = next_rev`。
+2. **`/download/html` 结构化 JSON 感知脱敏（绝不损坏内嵌 JSON）**
+   - 新增 `_sanitize_html_for_download(html_bytes: bytes, access_token: Optional[str] = None) -> bytes`：
+     1. 通过 `DATA_EMBED_RE` 精准定位并 `json.loads` 解析 `const DATA = {...};`，递归删除任何 `authorized_lan_url` / `authorized_mdns_url` / `authorized_local_url` / `access_token` 键，并对对象内 URL 字段及任意含 `token=` 的字符串值使用 `urllib.parse` 剥离 `token` 查询参数（含大小写与编码变体），再以 `_safe_inline_json` 重新序列化并用 lambda 替换安全写回 `const DATA = <json>;\n`；
+     2. 仅对 `const DATA = ...;` 之外的其余 HTML 文本运行定界符安全正则 `([?&])([^=&\s"'<>]+)=([^&\s"'<>#;)]+)` 清洗残余 `token=` 及精确替换当前 `access_token`（含 URL 编码形式），绝不触碰 JSON 闭合引号、花括号或分号；
+     3. 下载响应从服务启动时冻结的不可变内存快照生成，保证即使托管旧渲染器生成的 HTML，下载产物也既无任何会话令牌又 100% 保持有效可解析的内嵌 JSON 与页面可打开性。
 3. **只读原声切片端点：`GET /api/audio?package_id=<pkg>&v=<snapshot_sha12>&entry=<entry_id>`**
+   - **不可变快照冻结与页面自持 `snapshot_sha12`（`start` 与前台 `serve` 均生效）**：
+     - `_run_server_loop` 启动时一次性读取 `snapshot_path.read_bytes()` 冻结为进程内不可变 `raw_snapshot_bytes`（前台 `serve` 亦不再每次请求重读磁盘源 HTML，避免源 HTML 被覆写导致页面与音频索引漂移），计算 `snapshot_sha12 = hashlib.sha256(raw_snapshot_bytes).hexdigest()[:12]`；
+     - 启动时同步构造 `served_html_bytes`：在 `</head>` 前（大小写不敏感，缺失时前置）注入 `<meta name="roughcut-snapshot-sha" content="<snapshot_sha12>">`，并在托管 HTML 响应头附加 `X-Roughcut-Snapshot-Sha: <snapshot_sha12>`；`/download/html` 对冻结的 `raw_snapshot_bytes` 执行 `_sanitize_html_for_download` 后下发。
    - **启动参数（`start` 与前台 `serve` 均支持，均为可选，向后兼容）**：
      - `--project <RoughcutProjectDir>`：只读解析 `<project>/project.json` 中的 `sources[]`：
        - `import_mode == "linked"` → 读取 `locator["absolute_path"]`；
@@ -187,11 +198,17 @@
        1. **单边全收声（合法 Roughcut 多机位组）**：恰有 1 边含 `is_audio_main == True` 且该边全部成员均为 `is_audio_main == True` → 该边自动归位为有效 `main_asset_ids`，其余边为 `aux_asset_ids`，正常产出 `explicit_source_pairs`（或 `many_to_many_sync_groups`）与 `aux_sync_assets`；保证 `main_asr_assets ∩ aux_sync_assets == ∅` 且所有 `explicit_source_pairs.main_*` 均属于 `main_asr_assets`。
        2. **冲突组（`sync_audio_conflicts`）**：① 同组 ≥ 2 边均含 `is_audio_main == True`（`dual_audio_sides`），或 ② 某一边内既有 `is_audio_main == True` 又有 `is_audio_main == False`（`partial_audio_side`）。
        3. **无收声组（非 ASR 多机位参考，如空镜对轨）**：组内无任何 `is_audio_main == True` → 保留在顶层 `sync_groups` 供 NLE 精剪参考，**不写入 `derived_roughcut_handoff.explicit_source_pairs` / `aux_sync_assets` / `many_to_many_sync_groups`**，避免把无 ASR 主轨的组送进 Roughcut Core 触发拒绝。
-   - **全命令一致 fail-closed**：
+   - **全命令一致 fail-closed 与恢复/回滚全路径闭合**：
      - `inspect`：返回 `sync_audio_conflicts`；非空时 `rename_eligible = False`。
-     - `build-index` 与 `apply-rename`：若 `sync_audio_conflicts` 非空，**两者均 fail-closed 返回 `error_code = "sync_audio_conflict"`**，拒绝发布矛盾的 `material_index.json` 或改名。
-     - `recover-rename`：`apply-rename` 写出 `rename_journal.json` 时同时记录 `notes_sha256`；`recover-rename --mode complete` 严格按日志已冻结目标完成剩余移动，重建索引前校验传入 notes 与日志 `notes_sha256` 一致且无 `sync_audio_conflicts`（不一致时明确返回 `journal_notes_mismatch` 错误，避免文件名按旧归位而索引按新归位）。
-     - `rollback-rename`：始终优先允许把磁盘文件安全还原回原路径（绝不因旧索引有冲突而卡死回滚）；还原后若带 `--notes` 重建索引先校验无 `sync_audio_conflicts`，若无 `--notes` 仅修补已有 `material_index.json` 路径时如检测到旧索引存在 `main_asr_assets ∩ aux_sync_assets` 交叠，则清空并标注 `derived_roughcut_handoff` 冲突警告，绝不悄悄重发矛盾交接。
+     - `build-index` 与 `apply-rename`：若 `sync_audio_conflicts` 非空，**两者均 fail-closed 返回 `error_code = "sync_audio_conflict"`**，拒绝发布矛盾的 `material_index.json` 或改名。`apply-rename` 写出 `rename_journal.json` 与 `rename_map.json` 时同时记录规范化 JSON 的 `notes_sha256`（`sha256(json.dumps(notes, sort_keys=True, ensure_ascii=False, separators=(",", ":")))`）。
+     - `recover-rename`（**同时覆盖 `--mode complete` 与 `--mode reconcile-index`**）：在 `_tx_lock` 内、**早于任何磁盘移动、日志状态改写或索引写入之前**统一执行前置校验：
+       1. 若传入 `--notes` 存在 `sync_audio_conflicts`，立即 fail-closed 返回 `error_code = "sync_audio_conflict"`；
+       2. 若日志含 `notes_sha256`（新版日志）：强校验传入 `--notes` 的规范化 SHA-256 与日志 `notes_sha256` 完全一致，不一致立即返回 `error_code = "journal_notes_mismatch"`；
+       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：结合日志保存的 `summary_map`（`saved_summary_map`）按当前 notes 归位后逐条校验日志中每个 `entry["asset_id"]` 存在于传入 `--notes` 且 `_compute_target_filename` 算出的目标文件名与 `Path(entry["new_relative_path"]).name` 一致，否则返回 `error_code = "journal_notes_mismatch"`（既兼容升级前合法中断事务，又阻断换成不同归位场记的错配发布）。
+       4. 通过上述校验后再执行既有 `hardlink_dual_path_present`（`reconcile-index`）、`external_refs_unconfirmed` / 外部工程引用扫描（`complete`）、剩余移动与索引发布。
+     - `rollback-rename`：始终优先把磁盘文件安全还原回原始路径并更新 `rename_journal.json` / `rename_map.json`（绝不因场记冲突而卡死文件回滚）；文件还原后的索引发布分两种情况单独校验交接依据：
+       1. 若存在可用 `--notes`（或日志记录的 `notes_path`）：若该 notes 无 `sync_audio_conflicts`，按还原后的真实磁盘路径重新发布干净的 `material_index.json`；若该 notes 含 `sync_audio_conflicts`，则**拒绝发布矛盾交接**——将既有 `material_index.json` 中路径同步修补回原始路径并清空 `derived_roughcut_handoff = None`（附 `handoff_blocked_reason = "sync_audio_conflict"` 与 `sync_audio_conflicts`），同时在回滚返回结果中标明 `index_warning`（磁盘文件已成功回滚，交接已阻断待修正）；
+       2. 若无 `--notes` 仅走 `_republish_existing_index_after_rollback` 修补既有 `material_index.json` 路径：修补路径后校验 `main_asr_assets ∩ aux_sync_assets == ∅` 且所有 `explicit_source_pairs` 主轨均属于 `main_asr_assets`，发现任何矛盾同样清空 `derived_roughcut_handoff = None` 并标注 `handoff_blocked_reason = "invalid_legacy_handoff"` 与 `index_warning`，绝不悄悄重发矛盾交接。
 3. **整条命名清洗对齐与 `__方言` 路由防误触**
    - 前端 `material-notes.html` 的 `buildPredictedName` 对 **`content_label`、自定义 `shot_size` 与 `custom_usage_tags`** 统一套用与后端 `_sanitize_label` 完全一致的非法字符清除与空白压缩规则（杜绝 `采访:第一段` 预览带冒号而实际改名删冒号的差异），并禁止自定义标签包含或结尾为 `__方言`；同时后端 `_compute_target_filename` 生成最终 `candidate` 后二次断言：当 `dialect is False` 时 `not Path(candidate).stem.endswith("__方言")`，从结构上彻底杜绝误触发云端转录。
    - `_compute_target_filename` 与前端 `buildPredictedName` 保持字节级一致顺序：`shot_size` → `custom_usage_tags` → `收声` → `主轨/副轨/空镜` → `__方言`。
@@ -218,10 +235,11 @@
 1. **`core/tests/packaging/test_script_roughcut_skill.py`**
    - 保留全部既有测试全绿，并将原 Node VM 多冲突恢复用例（原点击 `#save` 两次）平滑迁移到新版「保留本端冲突 → 原地落为正式批注」交互，完整保留「连续保留两条不同冲突批注均不丢并进入导出」与跨标签恢复保护断言；同时补测跨段范围字段（`endEntryId` / `entryIds` / `rangeLabel`）在 `makeConflictKey`、JSON 导入导出与跨标签恢复中的完整保留。
    - 新增测试：
-     - **离线 HTML 零令牌零绝对路径**：`render_review_page.py` 自动清洗绝对路径 `original_file`、剥离 `--lan-url` 与 JSON 中的 `token=` 及 `authorized_*`；`/download/html` 响应中不含活跃 `access_token`；
-     - **批注与删除撤销边界**：跨段范围批注（`endEntryId` / `entryIds` / `rangeLabel`）与空 `status` 批注通过 `/api/state` 合并、持久化及冲突检测；已同步删除后的撤销改用新 ID 成功落盘不被墓碑吞掉；历史 `drafts` 仍被服务端兼容保留不静默丢失；
-     - **`/api/audio` 契约与安全测试**：
-       - 纯 Python 单元测试（不依赖外部 FFmpeg，确保 Windows CI `W4` 步骤在安装 Node/FFmpeg 前亦 100% 实跑）：验证 `project.json` 同时解析 `linked` (`absolute_path`) 与 `copied` (`project_relative_path`)、LAN 未鉴权 `403`、热切换后旧 `package_id` 返回 `409`、非白名单 `entry` 返回 `404`、三种 RFC 9110 单区间 Range（`bytes=0-15`、`bytes=10-`、`bytes=-8`）返回 `206` 与越界返回 `416`、写路径隔离拒绝把状态/缓存放入源素材目录或 Roughcut 项目目录、热切换继承与回滚恢复、`stop` 清理缓存；
+     - **离线 HTML 零令牌零绝对路径与 JSON 完整性**：`render_review_page.py` 自动清洗绝对路径 `original_file`、剥离 `--lan-url` 与 JSON 中的 `token=` 及 `authorized_*`；`/download/html` 对含尾字段 `"lan_url": "http://.../?token=SECRET"` 的旧版历史 HTML 脱敏后，响应中不含任何活跃/历史令牌，且 `DATA_EMBED_RE` 提取的内嵌 `const DATA = {...};` 100% 合法可 `json.loads` 解析；
+     - **批注、删除撤销与旧草稿原子转存边界**：跨段范围批注（`endEntryId` / `entryIds` / `rangeLabel`）与空 `status` 批注通过 `/api/state` 合并、持久化及冲突检测；已同步删除后的撤销改用新 ID 成功落盘不被墓碑吞掉；`client_ops.convertDrafts` 原子转存旧草稿——验证单端转存一步建评清稿、双端并发转存仅成功一次且不产生重复批注、转存失败/冲突绝不清稿、删评后重导旧草稿再转存用新 ID 成功不被墓碑吞掉；
+     - **划词双端 Range 与 `Text` 节点安全（Node VM）**：验证正向拖选、反向拖选、起止节点为 `Text` 节点及同卡跨 `[data-seg-idx]` 选区均零异常且产出一致的 `[minStart, maxEnd]`；跨卡选区优雅隐藏「听选区」；
+     - **`/api/audio` 契约、页面自持快照版本与安全测试**：
+       - 纯 Python 单元测试（不依赖外部 FFmpeg，确保 Windows CI `W4` 步骤在安装 Node/FFmpeg 前亦 100% 实跑）：验证 `project.json` 同时解析 `linked` (`absolute_path`) 与 `copied` (`project_relative_path`)、托管页面内嵌 `<meta name="roughcut-snapshot-sha">` 且前台 `serve` 覆盖源 HTML 不漂移、LAN 未鉴权 `403`、热切换后旧 `package_id` 或旧 `snapshot_sha12` 返回 `409`（含 V1 送达后即热切换 V2 再探测 `/api/health` 场景）、非白名单 `entry` 返回 `404`、三种 RFC 9110 单区间 Range（`bytes=0-15`、`bytes=10-`、`bytes=-8`）返回 `206` 与越界返回 `416`、写路径隔离拒绝把状态/缓存/日志/`--ready-json` 放入源素材目录或 Roughcut 项目目录、热切换继承与回滚恢复、`stop` 清理缓存；
        - 真实 FFmpeg 端到端转码测试（本机及装有 FFmpeg 环境实跑）：使用 FFmpeg 生成极短合成音频，验证 `-protocol_whitelist file` + `-f mp4` `.tmp` 原子落盘生成可播 `.m4a` 并通过 `206` Range 读取，源文件缺失返回 `404`，未配置媒体映射时 `/api/health` 返回 `audio_enabled: false`。
    - **关于 Windows CI（`windows-core-quick.yml`）的说明**：`W4` 步骤先于 `setup-node` 与 FFmpeg 配置运行，因此纯 Python `/api/audio` 与协议测试在 `W4` 必定实跑；若需在 Windows CI 也实跑 Node VM 断言，保持既有 `shutil.which("node")` 兼容（不修改 `.github/workflows/windows-core-quick.yml` 除非确认需要；本机 macOS 实跑全量 Node + FFmpeg 覆盖）。
 2. **`core/tests/packaging/test_prepare_roughcut_skill.py`**
@@ -229,7 +247,7 @@
    - 新增测试：
      - 机位 2（副侧）标「收声」时，`inspect` / `build-index` / `apply-rename` 自动翻转该组主/副轨（验证 `main_asr_assets ∩ aux_sync_assets == ∅`、`explicit_source_pairs.main_*` 精确为收声素材、重命名为 `-收声-主轨` 与 `-副轨`）；
      - 无收声对轨组保留在 `sync_groups` 但不进入 `derived_roughcut_handoff.explicit_source_pairs` / `aux_sync_assets`；
-     - 双边均标「收声」或同边仅部分标「收声」时：`inspect` 报告 `sync_audio_conflicts` 且 `rename_eligible=False`，**`build-index` 与 `apply-rename` 均 fail-closed 返回 `sync_audio_conflict`**，`rollback-rename` 仍可安全还原原文件且不重发矛盾交接；
+     - 双边均标「收声」或同边仅部分标「收声」时：`inspect` 报告 `sync_audio_conflicts` 且 `rename_eligible=False`，**`build-index`、`apply-rename`、`recover-rename`（`complete` 与 `reconcile-index`）均在动磁盘前 fail-closed 返回 `sync_audio_conflict`**；换入不同场记的 `recover-rename`（`complete` 与 `reconcile-index`）在动磁盘前返回 `journal_notes_mismatch`；不含 `notes_sha256` 的既有 v2 日志夹具仍可正常完成恢复；`rollback-rename` 始终优先安全还原原文件且在含冲突 `--notes` 或旧矛盾索引场景下清空 `derived_roughcut_handoff` 绝不重发矛盾交接；
      - 自定义用途与自定义景别标签（含非法字符与 `__方言` 防误触测试）：验证前端 `material-notes.html`（通过 Node VM 验证 `ensureProjectDefaults` 重载不丢自定义景别、`buildPredictedName` 预测值）与 `material_notes_bridge.py` (`_compute_target_filename`) 对同一组输入输出**完全一致**的文件名，且未标方言素材的最终文件名 `source_filename_declares_cloud(...) is False`。
 
 ### 6.2 必跑验证命令
