@@ -209,7 +209,7 @@
      - `recover-rename`（**同时覆盖 `--mode complete` 与 `--mode reconcile-index`**）：在 `_tx_lock` 内、**早于任何磁盘移动、日志状态改写或索引写入之前**统一执行前置校验：
        1. 若传入 `--notes` 存在 `sync_audio_conflicts`，立即 fail-closed 返回 `error_code = "sync_audio_conflict"`；
        2. 若日志含 `notes_sha256`（新版日志）：强校验传入 `--notes` 的规范化 SHA-256 与日志 `notes_sha256` 完全一致，不一致立即返回 `error_code = "journal_notes_mismatch"`；
-       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：按**身份与语义角色兼容规则**校验：① 每条日志 `entry["asset_id"]` 必须存在于传入 `--notes` 且 `old_relative_path` 匹配；② 日志 `new_relative_path` 文件名中的语义标记（`-主轨` / `-副轨` / `-收声` / `__方言`）须与传入 `--notes` 经 `_reconcile_sync_groups` 归位后的 `role`、`is_audio_main`、`dialect` 一致（否则返回 `error_code = "journal_notes_mismatch"`）；通过后继续完成文件恢复与索引发布，并在 CLI 返回与 `material_index.json` 中显式标记 `"legacy_notes_unverified": true` 及 `warnings: ["legacy_journal_missing_notes_sha256"]` 提示复核对轨配对（对升级前无摘要旧日志不做同角色换配的事后证明，详见第 2 节边界说明）。
+       3. 若日志不含 `notes_sha256`（升级前遗留的旧版 v2 日志，兼容既有恢复事务与 `test_prepare_roughcut_skill.py:454,517`）：按**身份与语义角色兼容规则**校验：① 每条日志 `entry["asset_id"]` 必须存在于传入 `--notes` 且 `old_relative_path` 匹配；② 日志 `new_relative_path` 文件名中的语义标记（`-主轨` / `-副轨` / `-收声` / `__方言`）须与传入 `--notes` 经 `_reconcile_sync_groups` 归位后的 `role`、`is_audio_main`、`dialect` 一致（否则返回 `error_code = "journal_notes_mismatch"`）；通过后继续完成文件恢复与索引发布，但在 CLI 返回与 `material_index.json` 中显式标记 `"legacy_notes_unverified": true` 及 `warnings: ["legacy_journal_missing_notes_sha256"]`，并将 `derived_roughcut_handoff` 中的 `explicit_source_pairs` 与 `many_to_many_sync_groups` 的 `confirmation` 降级标为 `"needs_reconfirmation"`（而非 `"user_explicit"`），交由下游现有素材确认环节一并复核后再作为已确认配对交接（无需新增确认轮次，对升级前无摘要旧日志不做同角色换配的事后证明）。
        4. 通过上述校验后再执行既有 `hardlink_dual_path_present`（`reconcile-index`）、`external_refs_unconfirmed` / 外部工程引用扫描（`complete`）、剩余移动与索引发布。
      - `rollback-rename`：始终优先把磁盘文件安全还原回原始路径并更新 `rename_journal.json` / `rename_map.json`（绝不因场记冲突而卡死文件回滚）；文件还原后的索引发布分两种情况单独校验交接依据：
        1. 若存在可用 `--notes`（或日志记录的 `notes_path`）：若该 notes 无 `sync_audio_conflicts`，按还原后的真实磁盘路径重新发布干净的 `material_index.json`；若该 notes 含 `sync_audio_conflicts`，则**拒绝发布矛盾交接**——将既有 `material_index.json` 中路径同步修补回原始路径并清空 `derived_roughcut_handoff = None`（附 `handoff_blocked_reason = "sync_audio_conflict"` 与 `sync_audio_conflicts`），同时在回滚返回结果中标明 `index_warning`（磁盘文件已成功回滚，交接已阻断待修正）；
@@ -228,7 +228,7 @@
 - `agent-skill/skills/roughcut/SKILL.md`：description 与路由项补充「场记」「台本」「审台本」。
 - `agent-skill/skills/prepare-roughcut/SKILL.md`：主称更新为 `Roughcut / 场记`（兼容「素材整理 / 素材备注台」），补充「只认收声定主轨」、双收声/半边收声冲突 fail-closed 处理与自定义标签说明。
 - `agent-skill/skills/script-roughcut/SKILL.md` 与 `references/roughcut-bridge.md`：主称更新为 `Roughcut / 台本`（兼容「初稿 / 互动审阅页」），说明 `serve_review.py start --project <project_dir>` 开启只读原声试听、零草稿态实时保存、跨段批注回读与「批准前需确认各端均显示已保存且无冲突」。
-- `agent-skill/skills/roughcut-basics/SKILL.md`：在只读 FFmpeg 豁免条款中并列写入 `serve_review.py` 只读原声试听切片边界（严格位于项目与源素材之外，不替代代理或导出），保持 `test_agent_skill.py` 所有既有断言不变。
+- `agent-skill/skills/roughcut-basics/SKILL.md`：在只读 FFmpeg 豁免条款中并列写入 `serve_review.py` 只读原声试听切片边界（严格位于项目与源素材之外，不替代代理或导出）；同时在现有素材范围确认步骤补充 1 条读取规则——若 `material_index.json` 含 `legacy_notes_unverified: true` 或配对的 `confirmation != "user_explicit"`，在现有素材确认中将对应多机位配对一并列为待复核，待用户确认后再作为已确认配对交接（不新增确认轮次），保持 `test_agent_skill.py` 所有既有断言不变。
 - `agent-skill/skills/create-roughcut/SKILL.md`：第 8 步补充传 `--project` 启动台本审阅服务开启原声试听；第 9 步同步“确认各审阅端已显示已保存、实时存档无未处理批注或残留旧草稿”核验口径。
 
 ---
