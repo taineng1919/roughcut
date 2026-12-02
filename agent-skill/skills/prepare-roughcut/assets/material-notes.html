@@ -1732,6 +1732,14 @@ function advanceColumns(colIndices){
   });
 }
 
+function assetInColumnFolder(a,col){
+  if(!a||!col||col.folder==='__ALL__')return false;
+  const folderInfo=folders.get(col.folder);
+  const includeSubtree=folderInfo&&folderInfo.directCount===0;
+  if(includeSubtree)return a.relative_path.startsWith(col.folder+'/');
+  return parent(a.relative_path)===col.folder;
+}
+
 function doSyncBind(){
   if(!p)return;
   const info=analyzeSelection();
@@ -1752,8 +1760,56 @@ function doSyncBind(){
     const g=info.appendGroup;
     ensureSyncSides(g,p);
     if(sharedContent)g.content_label=sharedContent;
-    info.sides.forEach(function(s){
-      let targetSide=g.camera_sides.find(function(side){return s.ids.some(function(id){return side.includes(id)})});
+    const claimedSideIdx=new Set();
+    const resolvedTargets=new Array(info.sides.length).fill(-1);
+    info.sides.forEach(function(s,si){
+      const idx=g.camera_sides.findIndex(function(side,idx2){
+        return !claimedSideIdx.has(idx2)&&s.ids.some(function(id){return side.includes(id)});
+      });
+      if(idx>=0){
+        claimedSideIdx.add(idx);
+        resolvedTargets[si]=idx;
+      }
+    });
+    info.sides.forEach(function(s,si){
+      if(resolvedTargets[si]>=0)return;
+      const col=p.columns[s.colIdx];
+      let matched=-1;
+      if(col&&col.folder!=='__ALL__'){
+        const sharedFolderCols=p.columns.filter(function(c){return c.folder===col.folder}).length;
+        if(sharedFolderCols===1){
+          matched=g.camera_sides.findIndex(function(side,idx2){
+            return !claimedSideIdx.has(idx2)&&side.some(function(eid){return assetInColumnFolder(assetById(eid),col)});
+          });
+        }
+      }
+      if(matched<0){
+        const sParents=Array.from(new Set(s.ids.map(function(id){
+          const a=assetById(id);return a?parent(a.relative_path):'';
+        }).filter(Boolean)));
+        if(sParents.length===1){
+          const targetDir=sParents[0];
+          const claimedHasDir=Array.from(claimedSideIdx).some(function(ci){
+            return (g.camera_sides[ci]||[]).some(function(eid){
+              const ea=assetById(eid);return ea&&parent(ea.relative_path)===targetDir;
+            });
+          });
+          if(!claimedHasDir){
+            matched=g.camera_sides.findIndex(function(side,idx2){
+              return !claimedSideIdx.has(idx2)&&side.some(function(eid){
+                const ea=assetById(eid);return ea&&parent(ea.relative_path)===targetDir;
+              });
+            });
+          }
+        }
+      }
+      if(matched>=0){
+        claimedSideIdx.add(matched);
+        resolvedTargets[si]=matched;
+      }
+    });
+    info.sides.forEach(function(s,si){
+      let targetSide=resolvedTargets[si]>=0?g.camera_sides[resolvedTargets[si]]:null;
       if(!targetSide){targetSide=[];g.camera_sides.push(targetSide)}
       s.ids.forEach(function(id){
         const a=assetById(id);if(!a)return;

@@ -2833,3 +2833,656 @@ def test_serve_review_real_ffmpeg_audio_audition_e2e(tmp_path: Path) -> None:
     finally:
         _run_py(SERVE_SCRIPT, "stop", "--session", "sess_ff_e2e", "--registry-dir", str(reg))
         _run_py(SERVE_SCRIPT, "stop", "--session", "sess_ff_nomap", "--registry-dir", str(reg))
+
+
+def test_audio_cache_symlink_fail_closed_and_scoped_lru_eviction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding #1 [P0]: Symlinked audio_cache fails closed and LRU eviction only removes generated rcclip_* files."""
+    srv_mod = _load_module("serve_review_symlink_evict", SERVE_SCRIPT)
+
+    media_dir = tmp_path / "source_media"
+    media_dir.mkdir()
+    orig_media = media_dir / "C0001.mp4"
+    orig_media.write_bytes(b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE")
+
+    # 1. Symlinked audio_cache root -> _assert_audio_cache_safe raises ValueError
+    reg_sym = tmp_path / "reg_sym"
+    reg_sym.mkdir()
+    (reg_sym / "audio_cache").symlink_to(media_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        srv_mod._assert_audio_cache_safe(
+            reg_sym / "audio_cache",
+            reg_sym / "audio_cache" / "sess1",
+            reg_sym / "audio_cache" / "sess1" / "pkg1",
+            project_dir=None,
+            media_dirs=[media_dir],
+        )
+
+    # CLI `serve_review.py start` must also fail closed when audio_cache is symlinked
+    html_p = _render_test_html(tmp_path, "sym_test", package_id="pkg-sym-1", draft_id="d_sym", version_label="V1")
+    res_sym = _run_py(
+        SERVE_SCRIPT,
+        "start",
+        "--session",
+        "sess_sym",
+        "--html",
+        str(html_p),
+        "--port",
+        "0",
+        "--registry-dir",
+        str(reg_sym),
+    )
+    assert res_sym.returncode == 1
+    assert "symlink" in res_sym.stderr.lower() or "refused" in res_sym.stderr.lower()
+    assert orig_media.is_file()
+
+    # 2. Symlinked session subdir -> AudioClipManager.get_clip fails closed and leaves media untouched
+    reg_sym2 = tmp_path / "reg_sym2"
+    (reg_sym2 / "audio_cache").mkdir(parents=True)
+    sess_sym = reg_sym2 / "audio_cache" / "sess_evil"
+    sess_sym.symlink_to(media_dir)
+    mgr_sym = srv_mod.AudioClipManager(
+        allowlist={"S01-001": {"source_path": str(orig_media), "clip_start": 0.0, "clip_end": 2.0, "clip_duration": 2.0}},
+        ffmpeg_path="/usr/bin/true",
+        cache_dir=sess_sym / "pkg1",
+        session_cache_dir=sess_sym,
+        snapshot_sha12="abc123456789",
+        package_id="pkg-sym-1",
+    )
+    clip_p, _, _, err = mgr_sym.get_clip("S01-001")
+    assert clip_p is None and err is not None and err[0] == 500
+    assert orig_media.is_file()
+
+    # 3. Scoped LRU eviction: evicts oldest rcclip_* cache files only, NEVER touches arbitrary files or symlinks
+    cache_root = tmp_path / "clean_reg" / "audio_cache" / "sess_ok"
+    pkg_dir = cache_root / "pkg_ok"
+    pkg_dir.mkdir(parents=True)
+
+    old_clip = pkg_dir / "rcclip_s01_001_000000000001.m4a"
+    new_clip = pkg_dir / "rcclip_s01_002_000000000002.m4a"
+    foreign_file = pkg_dir / "important_footage.mp4"
+    foreign_m4a = pkg_dir / "user_recording.m4a"
+    symlink_clip = pkg_dir / "rcclip_s01_003_000000000003.m4a"
+
+    old_clip.write_bytes(b"A" * 100)
+    new_clip.write_bytes(b"B" * 100)
+    foreign_file.write_bytes(b"C" * 500)
+    foreign_m4a.write_bytes(b"D" * 500)
+    symlink_clip.symlink_to(orig_media)
+    os.utime(old_clip, (1000, 1000))
+    os.utime(new_clip, (2000, 2000))
+
+    monkeypatch.setattr(srv_mod, "AUDIO_SESSION_CACHE_LIMIT_BYTES", 120)
+    mgr_ok = srv_mod.AudioClipManager(
+        allowlist={},
+        ffmpeg_path=None,
+        cache_dir=pkg_dir,
+        session_cache_dir=cache_root,
+        snapshot_sha12="abc123456789",
+        package_id="pkg-ok-1",
+    )
+    mgr_ok._evict_lru_cache(new_clip)
+
+    assert not old_clip.exists(), "Oldest rcclip_* cache file should be evicted"
+    assert new_clip.is_file(), "Newest rcclip_* cache file within quota should remain"
+    assert foreign_file.is_file(), "Non-cache .mp4 file must NEVER be unlinked by eviction"
+    assert foreign_m4a.is_file(), "Non-rcclip .m4a file must NEVER be unlinked by eviction"
+    assert symlink_clip.is_symlink(), "Symlink inside cache dir must NEVER be unlinked or followed"
+    assert orig_media.is_file() and orig_media.read_bytes() == b"ORIGINAL_CAMERA_FOOTAGE_DO_NOT_DELETE"
+
+
+def test_recursive_token_scrubbing_and_download_html_original_file_sanitization(tmp_path: Path) -> None:
+    """Finding #2 [P0] + [P1 #6]: Recursive list/string token scrubbing and /download/html original_file sanitization."""
+    srv_mod = _load_module("serve_review_sanitize_check", SERVE_SCRIPT)
+
+    data = _sample_review_data(package_id="pkg-scrub-1", draft_id="d_scrub", version_label="V1")
+    data["intro_summary"] = [
+        "请勿分享 http://192.168.1.5:8765/?token=SECRET_INTRO_TOK&keep=1 授权地址",
+        "备用 https://studio.local:8765/review?a=1&token=SECRET_SECOND_TOK",
+    ]
+    data["footer_notes"] = ["日志地址 http://10.0.0.2:8765/api/state?token=SECRET_FOOTER_TOK"]
+    data["access_token"] = "TOP_LEVEL_SECRET"
+    data["nested_extra"] = [{"urls": ["http://127.0.0.1:8765/?token=SECRET_DEEP_TOK"]}]
+
+    in_json = tmp_path / "scrub.json"
+    out_html = tmp_path / "scrub.html"
+    in_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    r_ren = _run_py(RENDER_SCRIPT, "--input", str(in_json), "--output", str(out_html), "--require-roughcut-binding")
+    assert r_ren.returncode == 0, r_ren.stderr
+    rendered = out_html.read_text(encoding="utf-8")
+
+    for secret in ("SECRET_INTRO_TOK", "SECRET_SECOND_TOK", "SECRET_FOOTER_TOK", "SECRET_DEEP_TOK", "TOP_LEVEL_SECRET"):
+        assert secret not in rendered, f"Rendered HTML leaked token {secret}"
+    assert "keep=1" in rendered
+    assert "a=1" in rendered
+
+    # Legacy/historical HTML snapshot with BOTH list-embedded token AND raw Unix/Windows/UNC original_file paths
+    unix_abs = "/home/example/shoot/CamA/C0001.MP4"
+    win_abs = "D:\\Shoot\\CamB\\B0002.MP4"
+    unc_abs = "//fileserver/share/CamC/C0003.MP4"
+    legacy_data = {
+        "title": "历史快照",
+        "version": "V1",
+        "mode": "review",
+        "package_id": "pkg-legacy-snap",
+        "intro_summary": ["历史链接 http://192.168.1.5:8765/?token=LEGACY_LIST_SECRET"],
+        "lan_url": "http://192.168.1.5:8765/?token=LEGACY_LAN_SECRET",
+        "sections": [{"id": "S01", "title": "第一章"}],
+        "entries": [
+            {"id": "S01-001", "chapter": "S01", "type": "同期声", "text": "一", "original_file": unix_abs},
+            {"id": "S01-002", "chapter": "S01", "type": "同期声", "text": "二", "original_file": win_abs},
+            {"id": "S01-003", "chapter": "S01", "type": "同期声", "text": "三", "original_file": unc_abs},
+        ],
+    }
+    legacy_html = (
+        "<!DOCTYPE html><html><head><title>t</title></head><body>\n"
+        "<script>\n"
+        f"const DATA = {json.dumps(legacy_data, ensure_ascii=False)};\n"
+        "</script>\n</body></html>"
+    ).encode("utf-8")
+
+    sanitized_bytes = srv_mod._sanitize_html_for_download(legacy_html)
+    sanitized_text = sanitized_bytes.decode("utf-8")
+    assert "LEGACY_LIST_SECRET" not in sanitized_text
+    assert "LEGACY_LAN_SECRET" not in sanitized_text
+    assert "/home/example" not in sanitized_text
+    assert "D:\\\\Shoot" not in sanitized_text and "D:\\Shoot" not in sanitized_text
+    assert "fileserver" not in sanitized_text
+
+    m = srv_mod.DATA_EMBED_RE.search(sanitized_text)
+    assert m is not None
+    parsed_dl = srv_mod._parse_embedded_data_json(m.group(1))
+    assert parsed_dl["entries"][0]["original_file"] == "CamA/C0001.MP4"
+    assert parsed_dl["entries"][1]["original_file"] == "CamB/B0002.MP4"
+    assert parsed_dl["entries"][2]["original_file"] == "CamC/C0003.MP4"
+
+    # Also verify live HTTP /download/html endpoint returns sanitized legacy HTML
+    legacy_path = tmp_path / "legacy_snap.html"
+    legacy_path.write_bytes(legacy_html)
+    meta = srv_mod.extract_metadata_from_bytes(legacy_html)
+    store = srv_mod.ReviewStateStore(tmp_path / "dl_st.json", tmp_path / "dl_bk", meta)
+    handler_cls = srv_mod.make_handler(
+        legacy_path,
+        store,
+        "local",
+        {"port": 0, "lan_ip": "127.0.0.1", "mdns_host": None},
+        server_id="srv_dl_san",
+        cookie_name="rc_dl_san",
+        access_token=None,
+        download_name="legacy.html",
+        raw_snapshot_bytes=legacy_html,
+    )
+    httpd = srv_mod.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    import threading as _th
+    th = _th.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/download/html", timeout=5) as resp:
+            dl_body = resp.read().decode("utf-8")
+            assert "LEGACY_LIST_SECRET" not in dl_body
+            assert "CamA/C0001.MP4" in dl_body
+            assert "CamB/B0002.MP4" in dl_body
+            assert "CamC/C0003.MP4" in dl_body
+            assert "/home/example" not in dl_body
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_strict_rfc9110_byte_range_rejects_signed_offsets(tmp_path: Path) -> None:
+    """Finding #8 [P2]: Strict RFC 9110 byte range parser rejects signed/whitespace offsets with HTTP 416."""
+    srv_mod = _load_module("serve_review_range_strict", SERVE_SCRIPT)
+
+    for bad_hdr in ("bytes=+2-+4", "bytes=+0-5", "bytes=0-+5", "bytes= 0-5", "bytes=0 -5", "bytes=-+4", "bytes=a-b"):
+        status, rng = srv_mod._parse_single_byte_range(bad_hdr, 100)
+        assert status == "unsatisfiable" and rng is None, f"Header {bad_hdr!r} must be unsatisfiable, got {(status, rng)}"
+
+    assert srv_mod._parse_single_byte_range("bytes=0-15", 100) == ("ok", (0, 15))
+    assert srv_mod._parse_single_byte_range("bytes=10-", 100) == ("ok", (10, 99))
+    assert srv_mod._parse_single_byte_range("bytes=-8", 100) == ("ok", (92, 99))
+
+    # Verify live HTTP /api/audio returns 416 on Range: bytes=+2-+4
+    fake_clip = tmp_path / "rcclip_s01_001_000000000001.m4a"
+    fake_clip.write_bytes(bytes(range(64)))
+    html_p = _render_test_html(tmp_path, "rng_test", package_id="pkg-rng-1", draft_id="d_rng", version_label="V1")
+    raw_bytes = html_p.read_bytes()
+    sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    meta = srv_mod.extract_metadata_from_bytes(raw_bytes)
+    store = srv_mod.ReviewStateStore(tmp_path / "rng_st.json", tmp_path / "rng_bk", meta)
+
+    class _MockAudioMgr:
+        def get_clip(self, entry_id: str):
+            return fake_clip, "audio/mp4", {"clip_start": 0.0, "clip_end": 2.0, "clip_duration": 2.0}, None
+
+    handler_cls = srv_mod.make_handler(
+        html_p,
+        store,
+        "local",
+        {"port": 0, "lan_ip": "127.0.0.1", "mdns_host": None},
+        server_id="srv_rng",
+        cookie_name="rc_rng",
+        access_token=None,
+        download_name="rng.html",
+        raw_snapshot_bytes=raw_bytes,
+        served_html_bytes=srv_mod._inject_snapshot_meta(raw_bytes, sha12),
+        snapshot_sha12=sha12,
+        audio_manager=_MockAudioMgr(),
+    )
+    httpd = srv_mod.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    import threading as _th
+    th = _th.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_address[1]}/api/audio?entry=S01-001&package_id=pkg-rng-1&v={sha12}",
+            headers={"Range": "bytes=+2-+4"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_416:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_416.value.code == 416
+        assert exc_416.value.headers.get("Content-Range") == "bytes */64"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_review_app_round1_regressions_in_node_vm() -> None:
+    """Findings #4, #5, #6, #7 in Node VM: legacy draft double-click/reload, corrected text rendering, cross-card quote, stale audio metadata."""
+    node_bin = shutil.which("node")
+    assert node_bin, "node is required to run review_app.js regression tests"
+
+    node_probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function createHarness(opts = {}) {
+  const storageMap = opts.storageMap || new Map();
+  const storage = {
+    get length() { return storageMap.size; },
+    key: i => Array.from(storageMap.keys())[i] ?? null,
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: k => storageMap.delete(k),
+  };
+  const elements = new Map();
+  const docListeners = new Map();
+  const postedBatches = [];
+  const deferredPostResolvers = [];
+  const audioInstances = [];
+
+  function makeEl(id) {
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: '', innerHTML: '', title: '', disabled: false,
+      dataset: {}, style: {}, files: [],
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        toggle: (c, f) => { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        contains: c => classes.has(c),
+      },
+      addEventListener: (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+      dispatch: (ev, eventObj = {}) => { for (const fn of (listeners.get(ev) || [])) fn(Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, eventObj)); },
+      click() { this.dispatch('click'); },
+      focus() {}, select() {}, blur() {}, scrollIntoView() {},
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 100, top: 120, right: 200, bottom: 140, width: 100, height: 20 }),
+      contains: () => false,
+    };
+    return el;
+  }
+  const getEl = id => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+
+  function MockAudio() {
+    const ls = new Map();
+    const inst = {
+      dataset: {},
+      src: '',
+      readyState: 0,
+      _currentTime: 0,
+      currentTimeHistory: [],
+      playCount: 0,
+      pauseCount: 0,
+      metaListenersAdded: [],
+      get currentTime() { return this._currentTime; },
+      set currentTime(v) { this._currentTime = v; this.currentTimeHistory.push(v); },
+      addEventListener(ev, fn) {
+        if (!ls.has(ev)) ls.set(ev, []);
+        ls.get(ev).push(fn);
+        if (ev === 'loadedmetadata') this.metaListenersAdded.push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (!ls.has(ev)) return;
+        ls.set(ev, ls.get(ev).filter(f => f !== fn));
+      },
+      fire(ev) { for (const fn of [...(ls.get(ev) || [])]) fn(); },
+      activeListeners(ev) { return [...(ls.get(ev) || [])]; },
+      load() {},
+      play() { this.playCount++; return Promise.resolve(); },
+      pause() { this.pauseCount++; },
+    };
+    audioInstances.push(inst);
+    return inst;
+  }
+
+  let currentSelection = { rangeCount: 0, toString: () => '', removeAllRanges: () => {} };
+  const doc = {
+    body: makeEl('body'),
+    activeElement: null,
+    getElementById: getEl,
+    querySelector: sel => {
+      if (sel === 'meta[name="roughcut-snapshot-sha"]' && opts.snapshotSha) {
+        return { getAttribute: () => opts.snapshotSha };
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { if (!docListeners.has(ev)) docListeners.set(ev, []); docListeners.get(ev).push(fn); },
+    dispatch: (ev, eventObj = {}) => { for (const fn of (docListeners.get(ev) || [])) fn(Object.assign({ preventDefault() {}, stopPropagation() {} }, eventObj)); },
+    createElement: tag => makeEl(tag),
+    execCommand: () => true,
+  };
+
+  const win = {
+    location: { protocol: opts.protocol || 'http:', search: '', pathname: '/', hash: '' },
+    top: null, self: null, innerWidth: 1280, innerHeight: 800,
+    localStorage: storage,
+    history: { replaceState: () => {} },
+    addEventListener: () => {},
+    getSelection: () => currentSelection,
+    confirm: () => true,
+    URL: { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} },
+    Blob: function(parts) { this._parts = parts; },
+    Audio: MockAudio,
+    fetch: (url, init) => {
+      if (url.startsWith('/api/health')) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            mode: 'local',
+            package_id: (opts.data || {}).package_id || 'pkg-r1',
+            snapshot_sha12: opts.snapshotSha || '',
+            audio_enabled: Boolean(opts.audioEnabled),
+          }),
+        });
+      }
+      if (url.startsWith('/api/state') && (!init || !init.method || init.method === 'GET')) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            package_id: (opts.data || {}).package_id || 'pkg-r1',
+            state_revision: 1,
+            comments: [],
+            drafts: {},
+            deletedIds: [],
+          }),
+        });
+      }
+      if (url.startsWith('/api/state') && init && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        postedBatches.push(body);
+        if (opts.deferPost) {
+          return new Promise(resolve => {
+            deferredPostResolvers.push(() => {
+              const added = (body.client_ops && body.client_ops.upsertComments) || [];
+              resolve({
+                ok: true, status: 200,
+                json: () => Promise.resolve({
+                  ok: true,
+                  state: {
+                    package_id: (opts.data || {}).package_id || 'pkg-r1',
+                    state_revision: 2,
+                    comments: added.map(c => Object.assign({ rev: 2 }, c)),
+                    drafts: {},
+                    deletedIds: [],
+                  },
+                  conflicts: [],
+                }),
+              });
+            });
+          });
+        }
+        const added = (body.client_ops && body.client_ops.upsertComments) || [];
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            state: {
+              package_id: (opts.data || {}).package_id || 'pkg-r1',
+              state_revision: 2,
+              comments: added.map(c => Object.assign({ rev: 2 }, c)),
+              drafts: {},
+              deletedIds: [],
+            },
+            conflicts: [],
+          }),
+        });
+      }
+      return Promise.reject(new Error('offline'));
+    },
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: fn => fn(),
+  };
+  win.top = win; win.self = win;
+
+  const ctx = vm.createContext({
+    window: win, location: win.location, document: doc,
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    localStorage: storage, Blob: win.Blob, URL: win.URL, Audio: win.Audio, fetch: win.fetch,
+    getSelection: win.getSelection, innerWidth: win.innerWidth,
+    setTimeout: win.setTimeout, clearTimeout: win.clearTimeout,
+    setInterval: win.setInterval, clearInterval: win.clearInterval,
+    requestAnimationFrame: win.requestAnimationFrame, confirm: win.confirm, console,
+    DATA: opts.data,
+  });
+  vm.runInContext(appSrc, ctx);
+  return {
+    elements, doc, storage, storageMap, postedBatches, deferredPostResolvers, audioInstances,
+    setSelection: s => { currentSelection = s; },
+  };
+}
+
+const flush = () => new Promise(r => setTimeout(r, 15));
+
+(async () => {
+  const baseData = {
+    title: '回归测试台本', version: 'V1', mode: 'review', package_id: 'pkg-r1', draft_id: 'd_r1',
+    sections: [{ id: 'S01', title: '第一章' }],
+    entries: [
+      {
+        id: 'S01-001', chapter: 'S01', type: '同期声', speaker: '受访者',
+        startSeconds: 10, endSeconds: 20,
+        text: '这是校正后的正确台词',
+        audioSegments: [
+          { startSeconds: 10, endSeconds: 14, text: '这是错别字' },
+          { startSeconds: 14, endSeconds: 20, text: '原台词' },
+        ],
+      },
+      {
+        id: 'S01-002', chapter: 'S01', type: '同期声',
+        startSeconds: 30, endSeconds: 45,
+        turns: [{ speaker: '受访者', text: '校正后的单轮台词' }],
+        text: '校正后的单轮台词',
+        audioSegments: [
+          { startSeconds: 30, endSeconds: 36, text: '未校正前半' },
+          { startSeconds: 36, endSeconds: 45, text: '未校正后半' },
+        ],
+      },
+      {
+        id: 'S01-003', chapter: 'S01', type: '同期声',
+        startSeconds: 50, endSeconds: 60,
+        text: '甲句乙句',
+        audioSegments: [
+          { startSeconds: 50, endSeconds: 55, text: '甲句' },
+          { startSeconds: 55, endSeconds: 60, text: '乙句' },
+        ],
+      },
+    ],
+  };
+
+  // --- Finding #5: Corrected script text MUST NOT be overwritten by stale raw audioSegments ---
+  const h5 = createHarness({ protocol: 'file:', data: baseData });
+  const scriptHtml = h5.elements.get('script').innerHTML;
+  if (!scriptHtml.includes('这是校正后的正确台词') || scriptHtml.includes('这是错别字')) {
+    throw new Error('Finding #5 failed for e.text: ' + scriptHtml);
+  }
+  if (!scriptHtml.includes('校正后的单轮台词') || scriptHtml.includes('未校正前半')) {
+    throw new Error('Finding #5 failed for single-turn e.turns: ' + scriptHtml);
+  }
+  if (!scriptHtml.includes('data-seg-idx="0">甲句</span>') || !scriptHtml.includes('data-seg-idx="1">乙句</span>')) {
+    throw new Error('Finding #5 broke matching audioSegments span emission: ' + scriptHtml);
+  }
+
+  // --- Finding #6: Cross-card selection keeps floating toolbar & 引用到批注 working ---
+  const h6 = createHarness({ protocol: 'file:', data: baseData });
+  function makeCardNode(id) {
+    const card = { nodeType: 1, dataset: { id }, closest: sel => (sel.includes('.entry-card') ? card : null) };
+    const body = { nodeType: 1, closest: sel => (sel.includes('.p-text') ? body : card.closest(sel)) };
+    return { nodeType: 3, parentElement: body };
+  }
+  const n1 = makeCardNode('S01-001');
+  const n2 = makeCardNode('S01-002');
+  h6.setSelection({
+    rangeCount: 1,
+    toString: () => '跨卡片引用的台词片段',
+    removeAllRanges: () => {},
+    getRangeAt: () => ({
+      collapsed: false,
+      startContainer: n1,
+      endContainer: n2,
+      getBoundingClientRect: () => ({ left: 100, top: 150, width: 120, height: 24 }),
+    }),
+  });
+  h6.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!h6.elements.get('floatBar').classList.contains('show')) {
+    throw new Error('Finding #6 failed: floatBar must stay visible on cross-card selection');
+  }
+  if (h6.elements.get('fbPlay').style.display !== 'none' || h6.elements.get('fbSep').style.display !== 'none') {
+    throw new Error('Finding #6 failed: fbPlay and fbSep must be hidden on cross-card selection');
+  }
+  h6.elements.get('fbQuote').click();
+  const asideHtml = h6.elements.get('asideBody').innerHTML;
+  if (!asideHtml.includes('第 1–2 段') || !asideHtml.includes('跨卡片引用的台词片段')) {
+    throw new Error('Finding #6 failed: fbQuote did not select cross-card range & insert quote: ' + asideHtml);
+  }
+
+  // --- Finding #4: Online imported legacy drafts persist across refresh & ignore rapid double-click ---
+  const sharedStorage = new Map();
+  const h4a = createHarness({ protocol: 'http:', data: baseData, storageMap: sharedStorage, deferPost: true });
+  await flush();
+  const importPayload = JSON.stringify({
+    package_id: 'pkg-r1',
+    comments: [],
+    drafts: { 'S01-001': { text: '待确认的导入旧草稿', status: '修改', quote: '台词' } },
+  });
+  h4a.elements.get('fileImport').dispatch('change', {
+    target: { files: [{ text: () => Promise.resolve(importPayload) }], value: 'x.json' },
+  });
+  await flush();
+  if (!h4a.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Finding #4: legacyDraftBanner must show after import');
+  }
+  // Simulate page refresh BEFORE converting -> must survive via localStorage!
+  const h4b = createHarness({ protocol: 'http:', data: baseData, storageMap: sharedStorage, deferPost: true });
+  await flush();
+  if (!h4b.elements.get('legacyDraftBanner').classList.contains('show') || !h4b.elements.get('legacyDraftList').innerHTML.includes('待确认的导入旧草稿')) {
+    throw new Error('Finding #4 failed: imported legacy draft vanished after page refresh!');
+  }
+  // Rapid double-click on 转为正式批注 BEFORE server ack!
+  const clickConvert = () => h4b.elements.get('legacyDraftBanner').dispatch('click', {
+    target: { closest: sel => (sel === '[data-convert-draft]' ? { dataset: { convertDraft: 'S01-001', draftSource: 'imported' } } : null) },
+  });
+  clickConvert();
+  clickConvert();
+  if (!h4b.elements.get('legacyDraftList').innerHTML.includes('disabled') || !h4b.elements.get('legacyDraftList').innerHTML.includes('转存中')) {
+    throw new Error('Finding #4: convert button must show disabled/in-flight state while awaiting server ack');
+  }
+  if (h4b.postedBatches.length !== 1 || h4b.postedBatches[0].client_ops.upsertComments.length !== 1) {
+    throw new Error('Finding #4 failed: rapid double-click created duplicate upsertComments: ' + JSON.stringify(h4b.postedBatches));
+  }
+  // Resolve deferred server ack -> draft clears from memory AND localStorage
+  while (h4b.deferredPostResolvers.length) h4b.deferredPostResolvers.shift()();
+  await flush();
+  if (h4b.elements.get('legacyDraftBanner').classList.contains('show')) {
+    throw new Error('Finding #4: legacyDraftBanner must hide after server ack');
+  }
+  const persistedImp = JSON.parse(sharedStorage.get('rc_script_review:pkg-r1:imported_drafts') || '{}');
+  if (Object.keys(persistedImp).length !== 0) {
+    throw new Error('Finding #4: persisted imported_drafts must be empty after ack: ' + JSON.stringify(persistedImp));
+  }
+
+  // --- Finding #7: Stale loadedmetadata ignored after card switch and Escape ---
+  const h7 = createHarness({ protocol: 'http:', data: baseData, audioEnabled: true, snapshotSha: 'sha123456789' });
+  await flush();
+  // Select S01-001 and start playing (seek to ratio 0.5 -> offset 7s on [8, 22])
+  h7.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-001' } } : null) },
+    shiftKey: false,
+  });
+  h7.elements.get('script').dispatch('pointerdown', {
+    target: {
+      closest: sel => (sel === '.pl-track' ? {
+        dataset: { track: 'S01-001' },
+        classList: { add() {}, remove() {} },
+        getBoundingClientRect: () => ({ left: 0, width: 100 }),
+      } : null),
+    },
+    clientX: 50,
+  });
+  const aud = h7.audioInstances[0];
+  if (!aud || aud.metaListenersAdded.length !== 1) {
+    throw new Error('Finding #7 setup: expected 1 loadedmetadata listener on card A');
+  }
+  const staleMetaA = aud.metaListenersAdded[0];
+  // Switch to S01-002 BEFORE card A's loadedmetadata fires!
+  h7.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-002' } } : null) },
+    shiftKey: false,
+  });
+  if (aud.activeListeners('loadedmetadata').length !== 0) {
+    throw new Error('Finding #7 failed: switching cards did not remove stale loadedmetadata listener');
+  }
+  // Start playing S01-002 at offset 0 (readyState still 0)
+  h7.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
+  });
+  // Manually fire stale A listener -> MUST be completely ignored!
+  const beforeTimes = aud.currentTimeHistory.length;
+  const beforePlays = aud.playCount;
+  staleMetaA();
+  if (aud.currentTimeHistory.length !== beforeTimes || aud.playCount !== beforePlays) {
+    throw new Error('Finding #7 failed: stale card A loadedmetadata mutated card B playback!');
+  }
+  // Now press Escape BEFORE card B's loadedmetadata fires, then fire card B's captured listener -> MUST NOT throw or play!
+  const staleMetaB = aud.metaListenersAdded[aud.metaListenersAdded.length - 1];
+  h7.doc.dispatch('keydown', { key: 'Escape' });
+  if (aud.activeListeners('loadedmetadata').length !== 0) {
+    throw new Error('Finding #7 failed: Escape did not remove pending loadedmetadata listener');
+  }
+  const playsBeforeEscFire = aud.playCount;
+  staleMetaB();
+  if (aud.playCount !== playsBeforeEscFire) {
+    throw new Error('Finding #7 failed: stale loadedmetadata resumed playback after Escape!');
+  }
+
+  console.log('ROUND1_VM_ALL_OK');
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", node_probe, str(APP_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "ROUND1_VM_ALL_OK"
+

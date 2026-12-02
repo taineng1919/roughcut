@@ -108,6 +108,10 @@ def _safe_inline_json(obj: Any) -> str:
     )
 
 
+INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+SAFE_QUERY_PARAM_RE = re.compile(r"([?&])([^=&#?\"\'\s<>]+)=([^&#\"\'\s<>]*)")
+
+
 def _strip_token_query_params(url: str) -> str:
     """Strip any 'token' query parameter (case-insensitive / percent-encoded) from a URL."""
     text = str(url or "").strip()
@@ -127,24 +131,41 @@ def _strip_token_query_params(url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "&".join(kept_pairs), parsed.fragment))
 
 
+def _scrub_string_tokens(text: str) -> str:
+    """Strip token query parameters from any URL or query string embedded inside arbitrary strings."""
+    if not text:
+        return text
+    if "?" not in text and "&" not in text:
+        return text
+    if "token" not in unquote(text).lower():
+        return text
+    cleaned = INLINE_URL_RE.sub(lambda m: _strip_token_query_params(m.group(0)), text)
+    if ("?" in cleaned or "&" in cleaned) and "token" in unquote(cleaned).lower():
+        def _mask_rel_token(m: re.Match[str]) -> str:
+            if unquote(m.group(2)).strip().lower() == "token":
+                return f"{m.group(1)}{m.group(2)}=REDACTED"
+            return m.group(0)
+        cleaned = SAFE_QUERY_PARAM_RE.sub(_mask_rel_token, cleaned)
+    return cleaned
+
+
 def _scrub_sensitive_keys(obj: Any) -> Any:
-    """Recursively remove access_token / authorized_* keys and strip token= params from URLs."""
+    """Recursively remove access_token / authorized_* keys and strip token= params from any URL/string."""
     if isinstance(obj, dict):
         cleaned: Dict[str, Any] = {}
         for k, v in obj.items():
             key_lower = str(k).strip().lower()
             if key_lower == "access_token" or key_lower.startswith("authorized_"):
                 continue
-            if isinstance(v, str) and (
-                key_lower in ("lan_url", "mdns_url", "local_url")
-                or (v.startswith(("http://", "https://")) and "token" in unquote(v).lower())
-            ):
+            if isinstance(v, str) and key_lower in ("lan_url", "mdns_url", "local_url"):
                 cleaned[k] = _strip_token_query_params(v)
             else:
                 cleaned[k] = _scrub_sensitive_keys(v)
         return cleaned
     if isinstance(obj, list):
         return [_scrub_sensitive_keys(item) for item in obj]
+    if isinstance(obj, str):
+        return _scrub_string_tokens(obj)
     return obj
 
 

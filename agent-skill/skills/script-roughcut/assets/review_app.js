@@ -585,8 +585,12 @@
     if (!startEl || !endEl) return null;
     const startCard = typeof startEl.closest === 'function' ? startEl.closest('.entry-card[data-id]') : null;
     const endCard = typeof endEl.closest === 'function' ? endEl.closest('.entry-card[data-id]') : null;
-    if (!startCard || !endCard || startCard !== endCard) {
-      return { sameCard: false, entryId: startCard && startCard.dataset ? startCard.dataset.id : null, text, audioRange: null };
+    if (!startCard || !endCard) return null;
+    const startId = startCard.dataset ? startCard.dataset.id : '';
+    const endId = endCard.dataset ? endCard.dataset.id : '';
+    if (!startId || !endId) return null;
+    if (startCard !== endCard) {
+      return { sameCard: false, entryId: startId, endEntryId: endId, text, audioRange: null };
     }
     const inStartBody = typeof startEl.closest === 'function' ? startEl.closest('.turn-txt, .p-text') : null;
     const inEndBody = typeof endEl.closest === 'function' ? endEl.closest('.turn-txt, .p-text') : null;
@@ -655,6 +659,7 @@
   const STORAGE_PREFIX = 'rc_script_review:' + String(DATA.package_id || 'default');
   const KEY = STORAGE_PREFIX + ':comments';
   const DRAFT_KEY = STORAGE_PREFIX + ':drafts';
+  const IMPORTED_DRAFT_KEY = STORAGE_PREFIX + ':imported_drafts';
   const DEL_KEY = STORAGE_PREFIX + ':deleted';
   const RECOVERY_BUCKET_PREFIX = STORAGE_PREFIX + ':tab_bucket:';
   const tabRecovery = createTabRecoveryManager();
@@ -836,6 +841,7 @@
   const dirtyDraftClears = new Map();     // entryId -> { baseRev, editGen }
   const dirtyDraftConverts = new Map();   // entryId -> { op, editGen }
   const pendingImportedConverts = new Map(); // commentId -> entryId
+  const convertingLegacyKeys = new Set(); // `${source}:${entryId}` while conversion is in-flight
   let editGenCounter = 0;
   let lastRemoteSnapshot = null;
   let unresolvedConflicts = [];
@@ -997,6 +1003,15 @@
   let player = null;
   let audioEl = null;
   let liveSelRange = null;
+  let audioSessionSeq = 0;
+  let activeMetaCleanup = null;
+
+  function clearPendingAudioMeta() {
+    if (activeMetaCleanup) {
+      try { activeMetaCleanup(); } catch (_) {}
+      activeMetaCleanup = null;
+    }
+  }
 
   function ensureAudioElement() {
     if (audioEl) return audioEl;
@@ -1133,6 +1148,8 @@
   }
 
   function stopPlayer() {
+    audioSessionSeq += 1;
+    clearPendingAudioMeta();
     if (audioEl && typeof audioEl.pause === 'function') {
       try { audioEl.pause(); } catch (_) {}
     }
@@ -1183,29 +1200,48 @@
     if (!player) return;
     const a = ensureAudioElement();
     if (!a) return;
-    const url = audioUrlFor(player.id);
+    const seq = ++audioSessionSeq;
+    clearPendingAudioMeta();
+    const targetId = player.id;
+    const url = audioUrlFor(targetId);
     const offsetSec = Math.max(0, player.pos - player.start);
     const needLoad = a.dataset && a.dataset.url !== url;
     if (needLoad) {
       a.dataset.url = url;
       a.src = url;
     }
+    const isStale = () => (
+      seq !== audioSessionSeq
+      || !player
+      || player.id !== targetId
+      || (a.dataset && a.dataset.url !== url)
+    );
     const seekAndPlay = () => {
+      if (isStale()) return;
       try { a.currentTime = offsetSec; } catch (_) {}
       player.paused = false;
       syncPlayerUI();
       const pr = a.play && a.play();
       if (pr && typeof pr.catch === 'function') {
         pr.catch(() => {
+          if (isStale()) return;
           if (player) { player.paused = true; syncPlayerUI(); }
         });
       }
     };
     if (needLoad && a.readyState < 1 && typeof a.addEventListener === 'function') {
+      const cleanup = () => {
+        if (typeof a.removeEventListener === 'function') {
+          a.removeEventListener('loadedmetadata', onMeta);
+        }
+      };
       const onMeta = () => {
-        a.removeEventListener('loadedmetadata', onMeta);
+        cleanup();
+        if (activeMetaCleanup === cleanup) activeMetaCleanup = null;
+        if (isStale()) return;
         seekAndPlay();
       };
+      activeMetaCleanup = cleanup;
       a.addEventListener('loadedmetadata', onMeta);
       try { a.load(); } catch (_) {}
     } else {
@@ -1281,6 +1317,12 @@
   }
 
   /* ---------- Entry Body Rendering (with data-seg-idx for real audioSegments) ---------- */
+  function segmentsMatchDisplayText(displayText, segs) {
+    if (!Array.isArray(segs) || !segs.length) return false;
+    if (!segs.every(s => s && typeof s.text === 'string' && s.text.length > 0)) return false;
+    return segs.map(s => s.text).join('') === String(displayText ?? '');
+  }
+
   function renderEntryBody(e) {
     const segs = Array.isArray(e.audioSegments) && e.audioSegments.length ? e.audioSegments : null;
     if ((e.type === '同期声' || e.type === '解说') && Array.isArray(e.turns) && e.turns.length) {
@@ -1289,15 +1331,18 @@
           `<span class="spk ${spkCls(t.speaker)}">${highlightText(t.speaker)}</span><span class="turn-txt" data-seg-idx="${i}">${highlightText(t.text)}</span>`
         )).join('')}</div>`;
       }
-      if (segs && e.turns.length === 1 && segs.every(s => typeof s.text === 'string' && s.text.length > 0)) {
+      if (segs && e.turns.length === 1 && segmentsMatchDisplayText(e.turns[0].text, segs)) {
         const inner = segs.map((s, i) => `<span class="seg-span" data-seg-idx="${i}">${highlightText(s.text)}</span>`).join('');
         return `<div class="turns"><span class="spk ${spkCls(e.turns[0].speaker)}">${highlightText(e.turns[0].speaker)}</span><span class="turn-txt">${inner}</span></div>`;
+      }
+      if (segs && e.turns.length === 1 && segs.length === 1) {
+        return `<div class="turns"><span class="spk ${spkCls(e.turns[0].speaker)}">${highlightText(e.turns[0].speaker)}</span><span class="turn-txt" data-seg-idx="0">${highlightText(e.turns[0].text)}</span></div>`;
       }
       return `<div class="turns">${e.turns.map(t => (
         `<span class="spk ${spkCls(t.speaker)}">${highlightText(t.speaker)}</span><span class="turn-txt">${highlightText(t.text)}</span>`
       )).join('')}</div>`;
     }
-    if (segs && segs.every(s => typeof s.text === 'string' && s.text.length > 0)) {
+    if (segs && segmentsMatchDisplayText(e.text, segs)) {
       return `<div class="p-text">${segs.map((s, i) => `<span class="seg-span" data-seg-idx="${i}">${highlightText(s.text)}</span>`).join('')}</div>`;
     }
     if (segs && segs.length === 1) {
@@ -1484,6 +1529,18 @@
     return list;
   }
 
+  function isLegacyDraftConverting(entryId, source, draftObj) {
+    const key = `${source}:${entryId}`;
+    if (convertingLegacyKeys.has(key)) return true;
+    if (source === 'imported') {
+      const pid = draftObj && draftObj.pendingCommentId ? String(draftObj.pendingCommentId) : '';
+      if (pid && (pendingImportedConverts.has(pid) || dirtyCommentUpserts.has(pid))) return true;
+    } else if (source === 'server') {
+      if (dirtyDraftConverts.has(entryId)) return true;
+    }
+    return false;
+  }
+
   function renderLegacyDraftBanner() {
     const banner = $('legacyDraftBanner');
     if (!banner) return;
@@ -1500,12 +1557,13 @@
       $('legacyDraftList').innerHTML = list.map(item => {
         const label = IDX.has(item.entryId) ? rangeLabelFor(item.entryId, item.entryId) : item.entryId;
         const srcTag = item.source === 'imported' ? '导入旧草稿' : (item.source === 'server' ? '历史存档草稿' : '本地旧草稿');
+        const busy = isLegacyDraftConverting(item.entryId, item.source, item.draft);
         return `<div class="legacy-item">
           <div class="legacy-item-head"><span>${esc(label)} · ${esc(srcTag)}</span></div>
           <div class="legacy-item-text">${esc(item.draft.text)}</div>
           <div class="legacy-item-actions">
-            <button type="button" class="btn small primary" data-convert-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}">转为正式${NOUN}</button>
-            <button type="button" class="btn small" data-discard-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}">丢弃草稿</button>
+            <button type="button" class="btn small primary" data-convert-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}"${busy ? ' disabled' : ''}>${busy ? '转存中…' : `转为正式${NOUN}`}</button>
+            <button type="button" class="btn small" data-discard-draft="${esc(item.entryId)}" data-draft-source="${esc(item.source)}"${busy ? ' disabled' : ''}>丢弃草稿</button>
           </div>
         </div>`;
       }).join('');
@@ -1521,7 +1579,8 @@
     if (source === 'imported') {
       const dv = importedLegacyDrafts[entryId];
       if (!dv || !String(dv.text || '').trim()) return;
-      const cid = newCommentId();
+      if (isLegacyDraftConverting(entryId, 'imported', dv)) return;
+      const cid = dv.pendingCommentId || newCommentId();
       const commentObj = normalizeComment({
         id: cid,
         entryId: targetEntryId,
@@ -1535,8 +1594,10 @@
         createdTs: ts,
         updatedTs: ts,
       });
-      comments.push(commentObj);
+      if (!NOTE(cid)) comments.push(commentObj);
       if (apiUrl) {
+        dv.pendingCommentId = cid;
+        convertingLegacyKeys.add('imported:' + entryId);
         dirtyCommentUpserts.set(cid, { op: { ...commentObj }, baseRev: 0, editGen: ++editGenCounter });
         pendingImportedConverts.set(cid, entryId);
         persist(true);
@@ -1554,11 +1615,13 @@
 
     const dv = drafts[entryId];
     if (!dv || !String(dv.text || '').trim()) return;
+    if (isLegacyDraftConverting(entryId, source, dv)) return;
     const cid = newCommentId();
     const rLabel = rangeLabelFor(targetEntryId, targetEntryId);
 
     if (source === 'server' && apiUrl) {
       const baseRev = currentDraftServerRev(entryId);
+      convertingLegacyKeys.add('server:' + entryId);
       dirtyDraftConverts.set(entryId, {
         op: {
           entryId,
@@ -1575,6 +1638,7 @@
         },
         editGen: ++editGenCounter,
       });
+      renderLegacyDraftBanner();
       persist(true);
       toast(`正在原子转为正式${NOUN}…`);
       return;
@@ -1606,12 +1670,17 @@
 
   function discardLegacyDraft(entryId, source) {
     if (source === 'imported') {
+      const dv = importedLegacyDrafts[entryId];
+      if (dv && isLegacyDraftConverting(entryId, 'imported', dv)) return;
+      convertingLegacyKeys.delete('imported:' + entryId);
       delete importedLegacyDrafts[entryId];
+      persistLocalOnly();
       renderLegacyDraftBanner();
       toast('已丢弃该条导入旧草稿');
       return;
     }
     const baseRev = currentDraftServerRev(entryId);
+    convertingLegacyKeys.delete('server:' + entryId);
     delete drafts[entryId];
     dirtyDraftUpserts.delete(entryId);
     dirtyDraftConverts.delete(entryId);
@@ -1810,6 +1879,7 @@
     try {
       store.setItem(KEY, JSON.stringify(comments));
       store.setItem(DRAFT_KEY, JSON.stringify(drafts));
+      store.setItem(IMPORTED_DRAFT_KEY, JSON.stringify(importedLegacyDrafts));
       store.setItem(DEL_KEY, JSON.stringify(deletedIds));
     } catch (_) {
       ok = false;
@@ -1841,6 +1911,10 @@
     try {
       const d = JSON.parse(store.getItem(DRAFT_KEY) || '{}');
       if (d && typeof d === 'object' && !Array.isArray(d)) drafts = d;
+    } catch (_) {}
+    try {
+      const imp = JSON.parse(store.getItem(IMPORTED_DRAFT_KEY) || '{}');
+      if (imp && typeof imp === 'object' && !Array.isArray(imp)) importedLegacyDrafts = imp;
     } catch (_) {}
     try {
       const del = JSON.parse(store.getItem(DEL_KEY) || '[]');
@@ -1915,10 +1989,20 @@
         try {
           store.setItem(KEY, JSON.stringify(comments));
           store.setItem(DRAFT_KEY, JSON.stringify(drafts));
+          store.setItem(IMPORTED_DRAFT_KEY, JSON.stringify(importedLegacyDrafts));
           store.setItem(DEL_KEY, JSON.stringify(deletedIds));
         } catch (_) {}
       }
     } catch (_) {}
+    // Rebind any persisted imported legacy draft that already has an in-flight recovered comment upsert
+    for (const [ek, dv] of Object.entries(importedLegacyDrafts || {})) {
+      const pid = dv && dv.pendingCommentId ? String(dv.pendingCommentId) : '';
+      if (!pid) continue;
+      if (dirtyCommentUpserts.has(pid)) {
+        pendingImportedConverts.set(pid, ek);
+        convertingLegacyKeys.add('imported:' + ek);
+      }
+    }
   }
 
   /* ---------- Server Sync Engine ---------- */
@@ -1950,6 +2034,17 @@
       nextDrafts[ek] = { text: rec.text, status: rec.status, quote: rec.quote, rev: rec.baseRev };
     }
     drafts = nextDrafts;
+
+    // If a persisted importedLegacyDraft's pendingCommentId is already confirmed on the server, clear it
+    const remoteCommentIdSet = new Set((remoteState.comments || []).filter(c => c && c.id).map(c => c.id));
+    for (const [ek, dv] of Object.entries(importedLegacyDrafts || {})) {
+      const pid = dv && dv.pendingCommentId ? String(dv.pendingCommentId) : '';
+      if (pid && remoteCommentIdSet.has(pid) && !dirtyCommentUpserts.has(pid)) {
+        pendingImportedConverts.delete(pid);
+        convertingLegacyKeys.delete('imported:' + ek);
+        delete importedLegacyDrafts[ek];
+      }
+    }
 
     persistLocalOnly();
     updateHeaderSaveState();
@@ -2027,11 +2122,17 @@
       (conflicts || []).filter(c => c && c.kind === 'comment' && c.commentId).map(c => c.commentId)
     );
     for (const cid of batch.meta.commentUpsertGens.keys()) {
-      if (pendingImportedConverts.has(cid) && !conflictedCommentIds.has(cid)) {
+      if (pendingImportedConverts.has(cid)) {
         const origKey = pendingImportedConverts.get(cid);
-        pendingImportedConverts.delete(cid);
-        delete importedLegacyDrafts[origKey];
+        convertingLegacyKeys.delete('imported:' + origKey);
+        if (!conflictedCommentIds.has(cid)) {
+          pendingImportedConverts.delete(cid);
+          delete importedLegacyDrafts[origKey];
+        }
       }
+    }
+    for (const ek of batch.meta.draftConvertGens.keys()) {
+      convertingLegacyKeys.delete('server:' + ek);
     }
     persistLocalOnly();
     renderConflictBanner();
@@ -2898,13 +2999,13 @@
       setTimeout(() => {
         const sel = typeof getSelection === 'function' ? getSelection() : null;
         const resolved = resolveSelectionAudioRange(sel, entById);
-        if (!resolved || !resolved.sameCard) {
+        if (!resolved || !resolved.entryId) {
           fb.classList.remove('show');
           activeFloatSelection = null;
           return;
         }
         const e = E(resolved.entryId);
-        const canPlaySeg = Boolean(e && canPlayEntry(e) && resolved.audioRange);
+        const canPlaySeg = Boolean(resolved.sameCard && e && canPlayEntry(e) && resolved.audioRange);
         if ($('fbPlay')) $('fbPlay').style.display = canPlaySeg ? '' : 'none';
         if ($('fbSep')) $('fbSep').style.display = canPlaySeg ? '' : 'none';
         const r = sel.getRangeAt(0).getBoundingClientRect();
@@ -2934,8 +3035,12 @@
       if (fb && fb.classList) fb.classList.remove('show');
       const s = typeof getSelection === 'function' ? getSelection() : null;
       if (s && s.removeAllRanges) s.removeAllRanges();
-      if (!info || !info.sameCard) return;
-      if (!inSel(info.entryId)) setSel(info.entryId, info.entryId);
+      if (!info || !info.entryId) return;
+      if (!info.sameCard && info.endEntryId) {
+        setSel(info.entryId, info.endEntryId);
+      } else if (!inSel(info.entryId)) {
+        setSel(info.entryId, info.entryId);
+      }
       pendingQuote = info.text.slice(0, 140);
       editingId = null;
       renderAside(true);
@@ -3157,8 +3262,9 @@
     document.addEventListener('keydown', ev => {
       const tag = document.activeElement && document.activeElement.tagName;
       if (tag && /INPUT|TEXTAREA/.test(tag)) return;
-      if (ev.key === 'Escape' && selA) {
-        setSel(null, null);
+      if (ev.key === 'Escape' && (selA || player)) {
+        if (selA) setSel(null, null);
+        else stopPlayer();
         return;
       }
       if (ev.code === 'Space' && isSingle() && canPlayEntry(E(selA))) {

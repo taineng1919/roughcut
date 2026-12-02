@@ -244,6 +244,57 @@ def _parse_embedded_data_json(raw_json: str) -> Dict[str, Any]:
     return data
 
 
+INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes=([0-9]*)-([0-9]*)$", re.IGNORECASE)
+AUDIO_CACHE_CLIP_RE = re.compile(r"^rcclip_[A-Za-z0-9._-]+_[0-9a-f]{12}\.(?:m4a|wav)$")
+
+
+def _assert_audio_cache_safe(
+    audio_cache_root: Path,
+    session_cache_dir: Path,
+    pkg_cache_dir: Optional[Path] = None,
+    *,
+    project_dir: Optional[Path] = None,
+    media_dirs: Sequence[Path] = (),
+) -> None:
+    """Verify audio_cache directories are non-symlinks and strictly isolated from Roughcut projects and source media."""
+    targets: List[Path] = [audio_cache_root, session_cache_dir]
+    if pkg_cache_dir is not None:
+        targets.append(pkg_cache_dir)
+    for target in targets:
+        if target.is_symlink():
+            raise ValueError(f"Refusing to use symlinked audio cache directory: {target}")
+        _assert_write_path_isolated(target, "audio_cache_dir", project_dir=project_dir, media_dirs=media_dirs)
+
+
+def _sanitize_original_file(raw: Any) -> Optional[str]:
+    """Sanitize original_file so no absolute path prefix or parent traversal leaks into downloaded HTML."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.lower().startswith("file://"):
+        try:
+            text = unquote(urlsplit(text).path)
+        except Exception:
+            pass
+    is_abs_or_unsafe = (
+        text.startswith(("/", "\\", "~"))
+        or bool(WIN_DRIVE_RE.match(text))
+        or ".." in text.replace("\\", "/").split("/")
+    )
+    norm = text.replace("\\", "/")
+    norm = WIN_DRIVE_RE.sub("", norm)
+    parts = [seg.strip() for seg in norm.split("/") if seg.strip() and seg.strip() not in (".", "..")]
+    if not parts:
+        return None
+    if is_abs_or_unsafe:
+        return "/".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
+    return "/".join(parts[-2:]) if len(parts) > 2 else "/".join(parts)
+
+
 def _strip_token_from_url(url_str: str) -> str:
     text = str(url_str or "").strip()
     if not text:
@@ -276,9 +327,8 @@ def _scrub_data_obj(obj: Any, access_token: Optional[str] = None) -> Any:
     if isinstance(obj, str):
         val = obj
         if ("?" in val or "&" in val) and "token" in unquote(val).lower():
-            if val.startswith(("http://", "https://")):
-                val = _strip_token_from_url(val)
-            else:
+            val = INLINE_URL_RE.sub(lambda m: _strip_token_from_url(m.group(0)), val)
+            if ("?" in val or "&" in val) and "token" in unquote(val).lower():
                 def _mask_rel_token(m: re.Match[str]) -> str:
                     if unquote(m.group(2)).strip().lower() == "token":
                         return f"{m.group(1)}{m.group(2)}=REDACTED"
@@ -309,7 +359,7 @@ def _sanitize_outside_data(segment: str, access_token: Optional[str] = None) -> 
 
 
 def _sanitize_html_for_download(html_bytes: bytes, access_token: Optional[str] = None) -> bytes:
-    """Structurally scrub tokens/authorized URLs from embedded DATA and safely clean surrounding HTML."""
+    """Structurally scrub tokens, authorized URLs, and absolute original_file paths from embedded DATA."""
     text = html_bytes.decode("utf-8")
     m = DATA_EMBED_RE.search(text)
     if not m:
@@ -318,6 +368,14 @@ def _sanitize_html_for_download(html_bytes: bytes, access_token: Optional[str] =
     suffix = _sanitize_outside_data(text[m.end() :], access_token=access_token)
     data_obj = _parse_embedded_data_json(m.group(1))
     scrubbed_obj = _scrub_data_obj(data_obj, access_token=access_token)
+    if isinstance(scrubbed_obj, dict) and isinstance(scrubbed_obj.get("entries"), list):
+        for entry in scrubbed_obj["entries"]:
+            if isinstance(entry, dict) and "original_file" in entry:
+                sanitized_orig = _sanitize_original_file(entry.get("original_file"))
+                if sanitized_orig is not None:
+                    entry["original_file"] = sanitized_orig
+                else:
+                    entry.pop("original_file", None)
     safe_json = _safe_inline_json(scrubbed_obj)
     return (prefix + f"const DATA = {safe_json};\n" + suffix).encode("utf-8")
 
@@ -601,23 +659,14 @@ def _parse_single_byte_range(range_header: Optional[str], total_size: int) -> Tu
     if "," in raw:
         # Multi-range falls back to full 200 per RFC 9110 / spec.
         return "none", None
-    if not raw.lower().startswith("bytes="):
+    m = SINGLE_BYTE_RANGE_RE.fullmatch(raw)
+    if not m or total_size <= 0:
         return "unsatisfiable", None
-    spec = raw[6:].strip()
-    if "-" not in spec:
-        return "unsatisfiable", None
-    start_s, end_s = spec.split("-", 1)
-    start_s = start_s.strip()
-    end_s = end_s.strip()
-    if total_size <= 0:
-        return "unsatisfiable", None
+    start_s, end_s = m.group(1), m.group(2)
 
     if start_s == "" and end_s != "":
         # bytes=-suffix
-        try:
-            suffix = int(end_s)
-        except ValueError:
-            return "unsatisfiable", None
+        suffix = int(end_s)
         if suffix <= 0:
             return "unsatisfiable", None
         first = max(0, total_size - suffix)
@@ -625,22 +674,16 @@ def _parse_single_byte_range(range_header: Optional[str], total_size: int) -> Tu
 
     if start_s != "" and end_s == "":
         # bytes=start-
-        try:
-            first = int(start_s)
-        except ValueError:
-            return "unsatisfiable", None
-        if first < 0 or first >= total_size:
+        first = int(start_s)
+        if first >= total_size:
             return "unsatisfiable", None
         return "ok", (first, total_size - 1)
 
     if start_s != "" and end_s != "":
         # bytes=start-end (clamp end to total_size - 1 when start < total_size)
-        try:
-            first = int(start_s)
-            last = int(end_s)
-        except ValueError:
-            return "unsatisfiable", None
-        if first < 0 or last < first or first >= total_size:
+        first = int(start_s)
+        last = int(end_s)
+        if last < first or first >= total_size:
             return "unsatisfiable", None
         return "ok", (first, min(last, total_size - 1))
 
@@ -741,19 +784,26 @@ class AudioClipManager:
                 self._active_procs.discard(proc)
 
     def _evict_lru_cache(self, keep_path: Path) -> None:
-        if not self.session_cache_dir.is_dir():
+        if self.session_cache_dir.is_symlink() or not self.session_cache_dir.is_dir():
             return
         files: List[Tuple[float, int, Path]] = []
         total = 0
-        for p in self.session_cache_dir.rglob("*"):
-            if not p.is_file() or p.suffix == ".tmp":
-                continue
-            try:
-                st = p.stat()
-                files.append((st.st_mtime, st.st_size, p))
-                total += st.st_size
-            except OSError:
-                continue
+        for dirpath, dirnames, filenames in os.walk(self.session_cache_dir, followlinks=False):
+            cur_dir = Path(dirpath)
+            # Never descend into symlinked subdirectories.
+            dirnames[:] = [d for d in dirnames if not (cur_dir / d).is_symlink()]
+            for fname in filenames:
+                if not AUDIO_CACHE_CLIP_RE.fullmatch(fname):
+                    continue
+                p = cur_dir / fname
+                if p.is_symlink() or not p.is_file():
+                    continue
+                try:
+                    st = p.lstat()
+                    files.append((st.st_mtime, st.st_size, p))
+                    total += st.st_size
+                except OSError:
+                    continue
         if total <= AUDIO_SESSION_CACHE_LIMIT_BYTES:
             return
         files.sort(key=lambda item: item[0])
@@ -762,6 +812,8 @@ class AudioClipManager:
             if total <= AUDIO_SESSION_CACHE_LIMIT_BYTES:
                 break
             try:
+                if p.is_symlink() or not AUDIO_CACHE_CLIP_RE.fullmatch(p.name):
+                    continue
                 if p.resolve() == keep_resolved:
                     continue
                 p.unlink(missing_ok=True)
@@ -777,6 +829,12 @@ class AudioClipManager:
             return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Audio entry not in allowlist")
         if not self.ffmpeg_path:
             return None, "", {}, (int(HTTPStatus.SERVICE_UNAVAILABLE), "FFmpeg is not available")
+        if (
+            self.session_cache_dir.parent.is_symlink()
+            or self.session_cache_dir.is_symlink()
+            or self.cache_dir.is_symlink()
+        ):
+            return None, "", {}, (int(HTTPStatus.INTERNAL_SERVER_ERROR), "Refusing symlinked audio cache directory")
 
         media_path: Path = info["media_path"]
         try:
@@ -799,8 +857,10 @@ class AudioClipManager:
         )
         key_hash = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:12]
         entry_slug = _stable_id_slug(entry_id, fallback="entry", max_prefix=20)
-        m4a_path = self.cache_dir / f"{entry_slug}_{key_hash}.m4a"
-        wav_path = self.cache_dir / f"{entry_slug}_{key_hash}.wav"
+        m4a_path = self.cache_dir / f"rcclip_{entry_slug}_{key_hash}.m4a"
+        wav_path = self.cache_dir / f"rcclip_{entry_slug}_{key_hash}.wav"
+        if m4a_path.is_symlink() or wav_path.is_symlink():
+            return None, "", {}, (int(HTTPStatus.INTERNAL_SERVER_ERROR), "Refusing symlinked audio cache clip")
 
         key_lock = self._get_key_lock(key_hash)
         with key_lock:
@@ -2305,8 +2365,16 @@ def _run_server_loop(
             allowlist = {}
 
     resolved_ffmpeg = _discover_ffmpeg(ffmpeg_path)
-    session_cache_dir = resolved_registry / "audio_cache" / _stable_id_slug(session_key, "default")
+    audio_cache_root = resolved_registry / "audio_cache"
+    session_cache_dir = audio_cache_root / _stable_id_slug(session_key, "default")
     pkg_cache_dir = session_cache_dir / _stable_id_slug(meta["package_id"], "pkg")
+    _assert_audio_cache_safe(
+        audio_cache_root,
+        session_cache_dir,
+        pkg_cache_dir,
+        project_dir=project_dir,
+        media_dirs=media_dirs,
+    )
     audio_manager = AudioClipManager(
         allowlist=allowlist,
         ffmpeg_path=resolved_ffmpeg,
@@ -2491,6 +2559,16 @@ def cmd_start(args: argparse.Namespace) -> int:
         _assert_write_path_isolated(
             backup_dir, "backup_dir", project_dir=explicit_project_dir, media_dirs=explicit_media_dirs
         )
+        _audio_root_pre = registry_dir / "audio_cache"
+        _session_cache_pre = _audio_root_pre / _stable_id_slug(session_key, "default")
+        _pkg_cache_pre = _session_cache_pre / _stable_id_slug(meta["package_id"], "pkg")
+        _assert_audio_cache_safe(
+            _audio_root_pre,
+            _session_cache_pre,
+            _pkg_cache_pre,
+            project_dir=explicit_project_dir,
+            media_dirs=explicit_media_dirs,
+        )
         # Validate existing state compatibility without modifying disk.
         ReviewStateStore(state_path, backup_dir, meta).read()
     except Exception as exc:
@@ -2580,6 +2658,16 @@ def cmd_start(args: argparse.Namespace) -> int:
                 )
                 _assert_write_path_isolated(
                     backup_dir, "backup_dir", project_dir=effective_project_dir, media_dirs=inherited_media_dirs
+                )
+                _audio_root_inh = registry_dir / "audio_cache"
+                _session_cache_inh = _audio_root_inh / _stable_id_slug(session_key, "default")
+                _pkg_cache_inh = _session_cache_inh / _stable_id_slug(meta["package_id"], "pkg")
+                _assert_audio_cache_safe(
+                    _audio_root_inh,
+                    _session_cache_inh,
+                    _pkg_cache_inh,
+                    project_dir=effective_project_dir,
+                    media_dirs=inherited_media_dirs,
                 )
             except Exception as exc:
                 print(
@@ -2916,8 +3004,13 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 sess_file.unlink(missing_ok=True)
             except OSError:
                 pass
-            session_audio_cache = registry_dir / "audio_cache" / _stable_id_slug(session_key, "default")
-            if session_audio_cache.exists():
+            audio_cache_root = registry_dir / "audio_cache"
+            session_audio_cache = audio_cache_root / _stable_id_slug(session_key, "default")
+            if (
+                not audio_cache_root.is_symlink()
+                and not session_audio_cache.is_symlink()
+                and session_audio_cache.is_dir()
+            ):
                 shutil.rmtree(session_audio_cache, ignore_errors=True)
     except SessionLockBusyError as exc:
         print(
@@ -2981,6 +3074,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         _assert_write_path_isolated(registry_dir, "registry_dir", project_dir=project_dir, media_dirs=media_dirs)
         if ready_path is not None:
             _assert_write_path_isolated(ready_path, "ready_json", project_dir=project_dir, media_dirs=media_dirs)
+        session_key_pre = _normalize_session_name(args.session)
+        _audio_root_srv = registry_dir / "audio_cache"
+        _session_cache_srv = _audio_root_srv / _stable_id_slug(session_key_pre, "default")
+        _pkg_cache_srv = _session_cache_srv / _stable_id_slug(meta["package_id"], "pkg")
+        _assert_audio_cache_safe(
+            _audio_root_srv,
+            _session_cache_srv,
+            _pkg_cache_srv,
+            project_dir=project_dir,
+            media_dirs=media_dirs,
+        )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

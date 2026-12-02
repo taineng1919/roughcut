@@ -1355,3 +1355,184 @@ console.log('PARITY_OK');
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         assert proc.stdout.strip() == "PARITY_OK"
+
+
+def test_sync_group_append_merges_same_camera_side_and_triggers_partial_audio_conflict(tmp_path: Path) -> None:
+    """Appending a clip from an existing camera merges into that camera's side instead of splitting into a 3rd side."""
+    node_bin = shutil.which("node")
+    assert node_bin, "node is required to test material-notes.html sync-group append behavior"
+
+    html_text = NOTES_HTML.read_text(encoding="utf-8")
+    scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_text)
+    assert len(scripts) == 1
+
+    node_probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const scriptSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function extractFn(src, name) {
+  const idx = src.indexOf('function ' + name + '(');
+  if (idx < 0) throw new Error('Missing function ' + name);
+  let depth = 0, started = false, end = -1;
+  for (let i = idx; i < src.length; i++) {
+    if (src[i] === '{') { depth++; started = true; }
+    else if (src[i] === '}') { depth--; if (started && depth === 0) { end = i + 1; break; } }
+  }
+  if (end < 0) throw new Error('Unclosed function ' + name);
+  return src.slice(idx, end);
+}
+
+const fns = [
+  'parent', 'makeFolders', 'analyzeSelection', 'assetInColumnFolder',
+  'ensureSyncSides', 'reconcileSyncGroup', 'removeAssetFromSync', 'nextSyncNo', 'doSyncBind',
+].map(n => extractFn(scriptSrc, n)).join('\n');
+
+const toasts = [];
+const els = {
+  'note': { value: '', dataset: {} },
+  'content-input': { value: '晨间访谈' },
+};
+let uuidSeq = 1;
+const sandbox = {
+  cmp: new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
+  folders: new Map(),
+  p: null,
+  $: id => els[id] || { value: '', dataset: {} },
+  uuid: () => String(uuidSeq++),
+  assetById: id => (sandbox.p ? sandbox.p.assets.find(a => a.asset_id === id) : null),
+  syncGroupById: id => (sandbox.p && sandbox.p.sync_groups ? sandbox.p.sync_groups.find(g => g.group_id === id) : null),
+  toast: msg => toasts.push(msg),
+  save: () => {},
+  advanceColumns: () => {},
+};
+vm.createContext(sandbox);
+vm.runInContext(fns, sandbox);
+
+function makeProj(colFolders) {
+  const proj = {
+    project_id: 'proj_append',
+    root_name: 'shoot_root',
+    sync_groups: [],
+    columns: colFolders.map(f => ({ folder: f, sel: [] })),
+    assets: [
+      { asset_id: 'a1', relative_path: 'Cam1/A001.mp4', filename: 'A001.mp4', camera_stem: 'A001', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+      { asset_id: 'b1', relative_path: 'Cam2/B001.mp4', filename: 'B001.mp4', camera_stem: 'B001', role: 'unassigned', sync_group_id: null, is_audio_main: true, content_label: '', user_note: '' },
+      { asset_id: 'b2', relative_path: 'Cam2/B002.mp4', filename: 'B002.mp4', camera_stem: 'B002', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+      { asset_id: 'c1', relative_path: 'Cam3/C001.mp4', filename: 'C001.mp4', camera_stem: 'C001', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '' },
+    ],
+  };
+  sandbox.p = proj;
+  sandbox.makeFolders();
+  return proj;
+}
+
+// Case 1: Dedicated camera folder columns (Cam1, Cam2, Cam3)
+const proj1 = makeProj(['Cam1', 'Cam2', 'Cam3']);
+proj1.columns[0].sel = ['a1'];
+proj1.columns[1].sel = ['b1'];
+sandbox.doSyncBind();
+if (proj1.sync_groups.length !== 1) throw new Error('Expected 1 sync group');
+const g1 = proj1.sync_groups[0];
+if (JSON.stringify(g1.camera_sides) !== JSON.stringify([['a1'], ['b1']])) {
+  throw new Error('Unexpected initial camera_sides: ' + JSON.stringify(g1.camera_sides));
+}
+
+// Append A1 (Cam1) + B2 (Cam2, non-audio) -> B2 MUST merge into Cam2 side ['b1', 'b2']!
+proj1.columns[0].sel = ['a1'];
+proj1.columns[1].sel = ['b2'];
+proj1.columns[2].sel = [];
+sandbox.doSyncBind();
+if (JSON.stringify(g1.camera_sides) !== JSON.stringify([['a1'], ['b1', 'b2']])) {
+  throw new Error('Cam2 append split into separate side instead of merging: ' + JSON.stringify(g1.camera_sides));
+}
+if (g1.partial_audio_side !== true) {
+  throw new Error('Expected partial_audio_side === true after appending non-audio clip to audio camera side');
+}
+
+// Snapshot for backend inspect / build-index verification BEFORE adding Cam3
+const exportedForBridge = JSON.parse(JSON.stringify(proj1));
+
+// Appending a genuinely distinct 3rd camera (Cam3/C001.mp4) MUST create a 3rd side
+proj1.columns[0].sel = ['a1'];
+proj1.columns[1].sel = [];
+proj1.columns[2].sel = ['c1'];
+sandbox.doSyncBind();
+if (JSON.stringify(g1.camera_sides) !== JSON.stringify([['a1'], ['b1', 'b2'], ['c1']])) {
+  throw new Error('Distinct 3rd camera failed to create 3rd side: ' + JSON.stringify(g1.camera_sides));
+}
+
+// Case 2: __ALL__ columns fallback (still merges same camera parent folder Cam2)
+const proj2 = makeProj(['__ALL__', '__ALL__']);
+proj2.columns[0].sel = ['a1'];
+proj2.columns[1].sel = ['b1'];
+sandbox.doSyncBind();
+proj2.columns[0].sel = ['a1'];
+proj2.columns[1].sel = ['b2'];
+sandbox.doSyncBind();
+if (JSON.stringify(proj2.sync_groups[0].camera_sides) !== JSON.stringify([['a1'], ['b1', 'b2']])) {
+  throw new Error('__ALL__ fallback failed to merge same-folder camera side: ' + JSON.stringify(proj2.sync_groups[0].camera_sides));
+}
+if (proj2.sync_groups[0].partial_audio_side !== true) {
+  throw new Error('Expected partial_audio_side === true in __ALL__ fallback');
+}
+
+console.log(JSON.stringify(exportedForBridge));
+"""
+    tmp_js = tmp_path / "material_notes_append.js"
+    tmp_js.write_text(scripts[0], encoding="utf-8")
+    proc = subprocess.run(
+        [node_bin, "-e", node_probe, str(tmp_js)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    proj_after = json.loads(proc.stdout)
+
+    # Feed exported project JSON into material_notes_bridge.py inspect & build-index -> MUST fail closed with sync_audio_conflict!
+    media_root = tmp_path / "shoot_root"
+    for rel in ("Cam1/A001.mp4", "Cam2/B001.mp4", "Cam2/B002.mp4", "Cam3/C001.mp4"):
+        p_file = media_root / rel
+        p_file.parent.mkdir(parents=True, exist_ok=True)
+        p_file.write_bytes(b"clip_" + rel.encode("utf-8"))
+
+    notes_payload = {
+        "format": "local-material-notes",
+        "schema_version": 2,
+        "project_id": proj_after["project_id"],
+        "root": {"name": media_root.name, "absolute_path": str(media_root)},
+        "sync_groups": proj_after["sync_groups"],
+        "assets": [
+            {
+                **a,
+                "media_type": "video",
+                "size_bytes": (media_root / a["relative_path"]).stat().st_size,
+                "usage": "audio" if a["is_audio_main"] else "",
+                "dialect": False,
+                "shot_size": "",
+                "custom_usage_tags": [],
+            }
+            for a in proj_after["assets"]
+        ],
+    }
+    notes_path = tmp_path / "material-notes.json"
+    notes_path.write_text(json.dumps(notes_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # inspect reports partial_audio_side conflict & rename_eligible=False; build-index & apply-rename fail closed (exit 1)
+    res_insp = _run_bridge("inspect", "--notes", str(notes_path))
+    assert res_insp.returncode == 0, res_insp.stderr
+    insp = json.loads(res_insp.stdout)
+    assert insp["rename_eligible"] is False
+    assert any(
+        c.get("reason") == "partial_audio_side" and c.get("camera_sides") == [["a1"], ["b1", "b2"]]
+        for c in insp["sync_audio_conflicts"]
+    )
+
+    res_idx = _run_bridge("build-index", "--notes", str(notes_path))
+    assert res_idx.returncode == 1, f"build-index must fail closed on partial_audio_side: {res_idx.stdout} {res_idx.stderr}"
+    err = json.loads(res_idx.stdout)
+    assert err["error_code"] == "sync_audio_conflict"
+    assert any(c.get("reason") == "partial_audio_side" for c in err["details"]["sync_audio_conflicts"])
+
