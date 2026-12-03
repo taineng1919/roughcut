@@ -159,11 +159,11 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         assert phrase in editorial
 
     perception = (SKILL_DIR / "references" / "scene-perception.md").read_text(encoding="utf-8")
-    for phrase in ("多机位联合可用性", "--aux", "L1", "L2", "L3"):
+    for phrase in ("多机位联合可用性", "--aux", "--aux-start", "manifest_path", "L1", "L2", "L3"):
         assert phrase in perception
 
     bridge = (SKILL_DIR / "references" / "roughcut-bridge.md").read_text(encoding="utf-8")
-    for phrase in ("duration_acceptance", "review_data.json", "[文本配音｜出处]"):
+    for phrase in ("duration_acceptance", "playback_groups()", "review_data.json", "[文本配音｜出处]"):
         assert phrase in bridge
 
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
