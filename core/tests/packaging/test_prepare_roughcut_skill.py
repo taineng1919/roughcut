@@ -1634,3 +1634,242 @@ console.log(JSON.stringify(exportedForBridge));
     assert err["error_code"] == "sync_audio_conflict"
     assert any(c.get("reason") == "partial_audio_side" for c in err["details"]["sync_audio_conflicts"])
 
+
+def test_material_notes_selection_navigation_and_sync_guards(tmp_path: Path) -> None:
+    """Verify no auto-select item #1, strict active target, todo-hidden nav, monotonic col IDs, and fail-closed sync."""
+    node_bin = shutil.which("node")
+    assert node_bin, "node is required to test material-notes.html selection and sync logic"
+
+    html_text = NOTES_HTML.read_text(encoding="utf-8")
+    assert "if(!col.sel.length&&items.length)col.sel=[items[0].asset_id]" not in html_text
+    assert "dataset.draft" not in html_text
+    scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_text)
+    assert len(scripts) == 1
+
+    node_probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const scriptSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function extractFn(src, name) {
+  const idx = src.indexOf('function ' + name + '(');
+  if (idx < 0) throw new Error('Missing function ' + name);
+  let depth = 0, started = false, end = -1;
+  for (let i = idx; i < src.length; i++) {
+    if (src[i] === '{') { depth++; started = true; }
+    else if (src[i] === '}') { depth--; if (started && depth === 0) { end = i + 1; break; } }
+  }
+  if (end < 0) throw new Error('Unclosed function ' + name);
+  return src.slice(idx, end);
+}
+
+const fns = [
+  'parent', 'makeFolders', 'columnSlotId', 'nextColumnId', 'assetInColumnFolder',
+  'captureText', 'fileTime', 'sortTimestamp', 'compareByOrder',
+  'isBatchMode', 'getActiveTargets', 'resolveNavTargets',
+  'analyzeSelection', 'resolveAppendResolution',
+  'ensureSyncSides', 'reconcileSyncGroup', 'removeAssetFromSync', 'nextSyncNo', 'doSyncBind',
+].map(n => extractFn(scriptSrc, n)).join('\n');
+
+const toasts = [];
+const els = {
+  'note': { value: '', dataset: {} },
+  'content-input': { value: '无关输入框内容' },
+};
+let uuidSeq = 1;
+const sandbox = {
+  cmp: new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
+  folders: new Map(),
+  p: null,
+  active: null,
+  activeColIdx: 0,
+  colVisible: [],
+  $: id => els[id] || { value: '', dataset: {} },
+  uuid: () => String(uuidSeq++),
+  assetById: id => (sandbox.p ? sandbox.p.assets.find(a => a.asset_id === id) : null),
+  syncGroupById: id => (sandbox.p && sandbox.p.sync_groups ? sandbox.p.sync_groups.find(g => g.group_id === id) : null),
+  current: () => sandbox.assetById(sandbox.active),
+  toast: msg => toasts.push(msg),
+  save: () => {},
+  advanceColumns: cols => {
+    cols.forEach(ci => { if (sandbox.p.columns[ci]) sandbox.p.columns[ci].sel = []; });
+  },
+};
+vm.createContext(sandbox);
+vm.runInContext(fns, sandbox);
+
+// 1. Multi-group mixed selection MUST fail closed without tearing down existing groups
+const proj = {
+  project_id: 'proj_guards',
+  root_name: 'root',
+  columns: [
+    { id: 'c1', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['a1'] },
+    { id: 'c2', folder: 'CamB', sort: 'date_asc', filter: 'all', sel: ['b2'] },
+  ],
+  sync_groups: [
+    { group_id: 'sg1', group_no: 1, content_label: '场次1', camera_sides: [['a1'], ['b1']], camera_side_cols: ['c1', 'c2'], main_asset_ids: ['a1'], aux_asset_ids: ['b1'], note: '' },
+    { group_id: 'sg2', group_no: 2, content_label: '场次2', camera_sides: [['a2'], ['b2']], camera_side_cols: ['c1', 'c2'], main_asset_ids: ['a2'], aux_asset_ids: ['b2'], note: '' },
+  ],
+  assets: [
+    { asset_id: 'a1', relative_path: 'CamA/A01.mp4', filename: 'A01.mp4', camera_stem: 'A01', role: 'main', sync_group_id: 'sg1', is_audio_main: true, content_label: '场次1', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'a2', relative_path: 'CamA/A02.mp4', filename: 'A02.mp4', camera_stem: 'A02', role: 'main', sync_group_id: 'sg2', is_audio_main: true, content_label: '场次2', user_note: '', last_modified_ms: 2000 },
+    { asset_id: 'a3', relative_path: 'CamA/A03.mp4', filename: 'A03.mp4', camera_stem: 'A03', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 3000 },
+    { asset_id: 'b1', relative_path: 'CamB/B01.mp4', filename: 'B01.mp4', camera_stem: 'B01', role: 'aux', sync_group_id: 'sg1', is_audio_main: false, content_label: '场次1', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'b2', relative_path: 'CamB/B02.mp4', filename: 'B02.mp4', camera_stem: 'B02', role: 'aux', sync_group_id: 'sg2', is_audio_main: false, content_label: '场次2', user_note: '', last_modified_ms: 2000 },
+    { asset_id: 'b3', relative_path: 'CamB/B03.mp4', filename: 'B03.mp4', camera_stem: 'B03', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 3000 },
+  ],
+};
+sandbox.p = proj;
+sandbox.makeFolders();
+sandbox.active = 'a1';
+sandbox.doSyncBind();
+if (proj.sync_groups.length !== 2 || proj.assets[0].sync_group_id !== 'sg1' || proj.assets[4].sync_group_id !== 'sg2') {
+  throw new Error('Multi-group selection tore down existing sync groups!');
+}
+
+// 2. Append MUST NOT overwrite existing group's content_label with unrelated #content-input
+proj.columns[0].sel = ['a1'];
+proj.columns[1].sel = ['b3'];
+sandbox.active = 'b3';
+sandbox.doSyncBind();
+if (proj.sync_groups[0].content_label !== '场次1') {
+  throw new Error('Append overwrote existing group content_label: ' + proj.sync_groups[0].content_label);
+}
+if (proj.columns[0].sel.length !== 0 || proj.columns[1].sel.length !== 0) {
+  throw new Error('advanceColumns must clear bound column selections without auto-selecting next');
+}
+
+// 3. Monotonic nextColumnId skips closed/historical camera_side_cols
+proj.columns = [{ id: 'c1', folder: '', sort: 'date_asc', filter: 'all', sel: [] }];
+const nid = sandbox.nextColumnId();
+if (nid !== 'c3') throw new Error('Expected nextColumnId to be c3 (skipping historical c2), got ' + nid);
+
+// 4. Shared root after closing c2 and reopening c3 MUST fail closed as ambiguous_shared_dir (never fabricate 3rd side)
+const projShared = {
+  project_id: 'proj_shared_closed',
+  root_name: 'root',
+  columns: [
+    { id: 'c1', folder: '', sort: 'date_asc', filter: 'all', sel: ['r1'] },
+    { id: 'c3', folder: '', sort: 'date_asc', filter: 'all', sel: ['r3'] },
+  ],
+  sync_groups: [
+    { group_id: 'sg_sh', group_no: 1, content_label: '同目录', camera_sides: [['r1'], ['r2']], camera_side_cols: ['c1', 'c2'], main_asset_ids: ['r1'], aux_asset_ids: ['r2'], note: '' },
+  ],
+  assets: [
+    { asset_id: 'r1', relative_path: 'A1.mp4', filename: 'A1.mp4', camera_stem: 'A1', role: 'main', sync_group_id: 'sg_sh', is_audio_main: true, content_label: '同目录', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'r2', relative_path: 'B1.mp4', filename: 'B1.mp4', camera_stem: 'B1', role: 'aux', sync_group_id: 'sg_sh', is_audio_main: false, content_label: '同目录', user_note: '', last_modified_ms: 1500 },
+    { asset_id: 'r3', relative_path: 'B2.mp4', filename: 'B2.mp4', camera_stem: 'B2', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 2000 },
+  ],
+};
+sandbox.p = projShared;
+sandbox.makeFolders();
+const resAmb = sandbox.resolveAppendResolution(projShared.sync_groups[0], sandbox.analyzeSelection().sides);
+if (resAmb.ok !== false || resAmb.reason !== 'ambiguous_shared_dir') {
+  throw new Error('Expected ambiguous_shared_dir, got ' + JSON.stringify(resAmb));
+}
+sandbox.doSyncBind();
+if (projShared.sync_groups[0].camera_sides.length !== 2 || projShared.assets[2].sync_group_id !== null) {
+  throw new Error('doSyncBind fabricated 3rd side on ambiguous shared root!');
+}
+
+// 5. getActiveTargets strictly targets active when active is not in col.sel (no silent item-#1 mutation)
+sandbox.p = proj;
+sandbox.makeFolders();
+proj.columns = [
+  { id: 'c1', folder: 'CamA', sort: 'date_asc', filter: 'todo', sel: ['a1', 'a2'] },
+];
+sandbox.activeColIdx = 0;
+sandbox.active = 'a3';
+if (sandbox.isBatchMode() !== false) throw new Error('isBatchMode must be false when active is not in col.sel');
+const tgts = sandbox.getActiveTargets();
+if (tgts.length !== 1 || tgts[0].asset_id !== 'a3') {
+  throw new Error('getActiveTargets leaked stale col.sel instead of active: ' + JSON.stringify(tgts.map(x => x.asset_id)));
+}
+
+// 6. resolveNavTargets on hidden active (e.g., organized in todo mode) resolves true neighbors, never wrapping to item #1
+sandbox.colVisible = [[proj.assets[0], proj.assets[2]]]; // a1 (1000), a3 (3000); a2 (2000) hidden!
+sandbox.active = 'a2';
+const navMid = sandbox.resolveNavTargets();
+if (!navMid.prev || navMid.prev.asset_id !== 'a1' || !navMid.next || navMid.next.asset_id !== 'a3') {
+  throw new Error('Hidden middle active nav mismatch: ' + JSON.stringify(navMid));
+}
+// Hidden last item (3000) when only a1 (1000) visible -> prev=a1, next=null (NEVER wraps to a1 as next!)
+sandbox.colVisible = [[proj.assets[0]]];
+sandbox.active = 'a3';
+const navEnd = sandbox.resolveNavTargets();
+if (!navEnd.prev || navEnd.prev.asset_id !== 'a1' || navEnd.next !== null) {
+  throw new Error('Hidden end active must not wrap to first item: ' + JSON.stringify(navEnd));
+}
+
+// 7. Unchecked 3rd column note MUST NOT leak into newly bound group of columns 1 & 2
+const projNoteGuard = {
+  project_id: 'proj_note_guard',
+  root_name: 'root',
+  columns: [
+    { id: 'c1', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['n1'] },
+    { id: 'c2', folder: 'CamB', sort: 'date_asc', filter: 'all', sel: ['n2'] },
+    { id: 'c3', folder: 'CamC', sort: 'date_asc', filter: 'all', sel: [] },
+  ],
+  sync_groups: [],
+  assets: [
+    { asset_id: 'n1', relative_path: 'CamA/N1.mp4', filename: 'N1.mp4', camera_stem: 'N1', role: 'unassigned', sync_group_id: null, is_audio_main: true, content_label: '', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'n2', relative_path: 'CamB/N2.mp4', filename: 'N2.mp4', camera_stem: 'N2', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'n3', relative_path: 'CamC/N3.mp4', filename: 'N3.mp4', camera_stem: 'N3', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '第三栏独立备注', last_modified_ms: 1000 },
+  ],
+};
+sandbox.p = projNoteGuard;
+sandbox.makeFolders();
+sandbox.active = 'n3';
+els['note'].value = '第三栏独立备注';
+sandbox.doSyncBind();
+if (projNoteGuard.sync_groups.length !== 1 || projNoteGuard.sync_groups[0].note !== '' || projNoteGuard.assets[0].user_note !== '' || projNoteGuard.assets[1].user_note !== '') {
+  throw new Error('Unchecked 3rd column note leaked into bound group: ' + JSON.stringify(projNoteGuard.sync_groups[0]));
+}
+els['note'].value = '';
+
+// 8. Two columns selecting different members of the SAME existing camera side MUST fail closed without duplicating member across sides
+const projSameSide = {
+  project_id: 'proj_same_side',
+  root_name: 'root',
+  columns: [
+    { id: 'c1', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['s1'] },
+    { id: 'c2', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['s2'] },
+    { id: 'c3', folder: 'CamC', sort: 'date_asc', filter: 'all', sel: ['s4'] },
+  ],
+  sync_groups: [
+    { group_id: 'sg_ss', group_no: 1, content_label: '同边测试', camera_sides: [['s1', 's2'], ['s3']], camera_side_cols: ['c1', 'c2'], main_asset_ids: ['s1', 's2'], aux_asset_ids: ['s3'], note: '' },
+  ],
+  assets: [
+    { asset_id: 's1', relative_path: 'CamA/S1.mp4', filename: 'S1.mp4', camera_stem: 'S1', role: 'main', sync_group_id: 'sg_ss', is_audio_main: true, content_label: '同边测试', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 's2', relative_path: 'CamA/S2.mp4', filename: 'S2.mp4', camera_stem: 'S2', role: 'main', sync_group_id: 'sg_ss', is_audio_main: true, content_label: '同边测试', user_note: '', last_modified_ms: 1500 },
+    { asset_id: 's3', relative_path: 'CamB/S3.mp4', filename: 'S3.mp4', camera_stem: 'S3', role: 'aux', sync_group_id: 'sg_ss', is_audio_main: false, content_label: '同边测试', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 's4', relative_path: 'CamC/S4.mp4', filename: 'S4.mp4', camera_stem: 'S4', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 1000 },
+  ],
+};
+sandbox.p = projSameSide;
+sandbox.makeFolders();
+const resSameSide = sandbox.resolveAppendResolution(projSameSide.sync_groups[0], sandbox.analyzeSelection().sides);
+if (resSameSide.ok !== false || resSameSide.reason !== 'same_side_across_cols') {
+  throw new Error('Expected same_side_across_cols conflict, got ' + JSON.stringify(resSameSide));
+}
+sandbox.doSyncBind();
+const sideCountWithS2 = projSameSide.sync_groups[0].camera_sides.filter(side => side.includes('s2')).length;
+if (sideCountWithS2 !== 1 || projSameSide.assets[3].sync_group_id !== null) {
+  throw new Error('Same-side across cols duplicated s2 or mutated group: ' + JSON.stringify(projSameSide.sync_groups[0]));
+}
+
+console.log('GUARDS_OK');
+"""
+    tmp_js = tmp_path / "material_notes_guards.js"
+    tmp_js.write_text(scripts[0], encoding="utf-8")
+    proc = subprocess.run(
+        [node_bin, "-e", node_probe, str(tmp_js)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "GUARDS_OK"
+
+
