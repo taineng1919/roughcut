@@ -1039,7 +1039,7 @@ function readDiskCache(){
   return null;
 }
 
-function syncProjectFromDisk(diskProj){
+function syncProjectFromDisk(diskProj,diskCustom){
   if(!p||!diskProj||diskProj.project_id!==p.project_id)return;
   p.root_path=diskProj.root_path||'';
   p.root_path_source=diskProj.root_path_source||null;
@@ -1048,6 +1048,12 @@ function syncProjectFromDisk(diskProj){
   p.custom_tags=diskProj.custom_tags&&typeof diskProj.custom_tags==='object'
     ? {usage:Array.isArray(diskProj.custom_tags.usage)?diskProj.custom_tags.usage.slice():[],shot:Array.isArray(diskProj.custom_tags.shot)?diskProj.custom_tags.shot.slice():[]}
     : {usage:[],shot:[]};
+  if(diskCustom&&typeof diskCustom==='object'){
+    cache.custom_tags={
+      usage:mergeTagList(diskCustom.usage||[],BUILTIN_USAGES),
+      shot:mergeTagList(diskCustom.shot||[],SHOTS)
+    };
+  }
   p.sync_groups=Array.isArray(diskProj.sync_groups)?JSON.parse(JSON.stringify(diskProj.sync_groups)):[];
   p.assets=Array.isArray(diskProj.assets)?JSON.parse(JSON.stringify(diskProj.assets)):[];
   ensureProjectDefaults(p);
@@ -1079,13 +1085,12 @@ function persist(){
   p.updated_at=new Date().toISOString();
   if(diskIdx<0)diskProjects.push(p);else diskProjects[diskIdx]=p;
   ensureCacheCustomTags();
-  const diskCustom=disk&&disk.custom_tags&&typeof disk.custom_tags==='object'?disk.custom_tags:{usage:[],shot:[]};
   const nextCache={
     projects:diskProjects,
     last:p.project_id,
     custom_tags:{
-      usage:mergeTagList((cache.custom_tags.usage||[]).concat(diskCustom.usage||[]),BUILTIN_USAGES),
-      shot:mergeTagList((cache.custom_tags.shot||[]).concat(diskCustom.shot||[]),SHOTS)
+      usage:mergeTagList(cache.custom_tags.usage||[],BUILTIN_USAGES),
+      shot:mergeTagList(cache.custom_tags.shot||[],SHOTS)
     }
   };
   try{
@@ -1520,6 +1525,21 @@ function renderSyncCard(info,a){
       return '<button type="button" class="sync-clip-btn" data-sync-locate="'+esc(x.asset_id)+'" title="定位并查看 '+esc(x.filename)+'">'+esc(clipLabel(x))+'</button>';
     }).join('<span>+</span>');
 
+    const curCol=p.columns[activeColIdx];
+    const hasOtherUnboundPair=curCol&&curCol.sel.length===0&&!info.hasOverlap&&info.sides.length>=2&&info.existingGroupIds.length===0;
+    let otherBindHTML='';
+    if(hasOtherUnboundPair){
+      const omAssets=info.mains.map(assetById).filter(Boolean);
+      const oaAssets=info.auxes.map(assetById).filter(Boolean);
+      const omStr=omAssets.map(clipLabel).join('+');
+      const oaStr=oaAssets.map(clipLabel).join('+');
+      const oMainLbl=info.mainByAudio?'主轨(收声)':'主轨';
+      otherBindHTML='<div class="sync-cand-bar">'
+        +'<span>其他栏已勾选未绑定素材：'+oMainLbl+' <code>'+esc(omStr)+'</code> ↔ 副轨 <code>'+esc(oaStr)+'</code></span>'
+        +'<button id="btn-sync" type="button" class="btn-sync" data-sync-bind="1">绑定对轨</button>'
+        +'</div>';
+    }
+
     body.innerHTML=''
       +'<div class="sync-head">'
         +'<div class="sync-title">'
@@ -1536,7 +1556,8 @@ function renderSyncCard(info,a){
       +'<div class="sync-members">'
         +'<span>'+mainLbl+'</span>'+mBtns+(mDur?'<span>('+time(mDur)+')</span>':'')
         +'<span>↔ 副轨</span>'+aBtns+(aDur?'<span>('+time(aDur)+')</span>':'')
-      +'</div>';
+      +'</div>'
+      +otherBindHTML;
     return;
   }
 
@@ -2052,7 +2073,7 @@ function addCustomTag(group,rawVal){
   } else {
     toast('已添加自定义标签「'+name+'」，点击即可应用');
   }
-  save();renderColumns();
+  persist();renderColumns();
   return true;
 }
 
@@ -2088,7 +2109,7 @@ function renameCustomTag(group,oldName,rawNew){
     }
   });
   customTagEditor=null;
-  save();renderColumns();
+  persist();renderColumns();
   toast('已将「'+oldName+'」修改为「'+next+'」'+(updated?'（已同步 '+updated+' 条素材）':''));
   return true;
 }
@@ -2110,7 +2131,7 @@ function performDeleteCustomTag(group,name){
     }
   });
   if(customTagEditor&&customTagEditor.group===group&&customTagEditor.oldName===name)customTagEditor=null;
-  save();renderColumns();
+  persist();renderColumns();
   toast('已删除标签「'+name+'」'+(removed?'（已从 '+removed+' 条素材移除）':''));
 }
 
@@ -2563,6 +2584,9 @@ async function connect(items,dropPath){
     }).filter(function(x){return x.filename&&!x.filename.startsWith('._')&&x.filename!=='.DS_Store'});
     const xs=raw.filter(function(x){return x.media_type&&x.relative_path});
     if(!xs.length){toast('没有找到视频、图片或音频素材。');return}
+
+    const latestDisk=readDiskCache();
+    if(latestDisk){cache=latestDisk;ensureCacheCustomTags();}
 
     const sigs=new Set(xs.map(function(x){return x.relative_path+'|'+x.file.size+'|'+x.file.lastModified}));
     let previous=null,best=0;
@@ -3171,15 +3195,17 @@ document.addEventListener('drop',function(e){if(e.dataTransfer&&Array.from(e.dat
 window.addEventListener('pagehide',function(){if(saveTimer)persist()});
 document.addEventListener('visibilitychange',function(){if(document.hidden&&saveTimer)persist()});
 window.addEventListener('storage',function(e){
-  if(e.key!==KEY||!p)return;
+  if(e.key!==KEY)return;
   const disk=readDiskCache();
   if(!disk)return;
+  if(!p){cache=disk;ensureCacheCustomTags();return}
+  cache.projects=disk.projects.slice();
   const diskProj=disk.projects.find(function(x){return x.project_id===p.project_id});
   if(!diskProj||diskProj.writer_tab_id===TAB_ID)return;
   const diskRev=Number(diskProj.revision)||0;
   if(diskRev<=lastSyncedRevision)return;
   if(!saveTimer&&!storageConflict){
-    syncProjectFromDisk(diskProj);
+    syncProjectFromDisk(diskProj,disk.custom_tags);
   }
 });
 
