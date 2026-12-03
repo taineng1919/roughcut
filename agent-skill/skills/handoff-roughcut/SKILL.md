@@ -112,5 +112,6 @@ Brief/Outline 门禁，也不要直接调用低层 Proposal 写入口。
 
 提交后调用 `content_draft_read` 核对 canonical 原文、顺序、选段和
 `duration_acceptance`。外部定稿不是 exact candidate 的已批准；仍需现有初稿确认、
-采用和导出授权。未录解说保持 narration，由 Core 在后续粗剪候选中自动生成
+采用和导出授权。如导演需要精读审阅、划词批注或独立终审核查，提交后可按需衔接入
+`script-roughcut` 渲染 `Roughcut / 台本` 或执行可选只读终审（不新增强制门禁）。未录解说保持 narration，由 Core 在后续粗剪候选中自动生成
 placeholder；不要伪造语音、转录或 ticks。

@@ -22,13 +22,15 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 
 ### 1. 输入真值来源（只读）
 - 所有同期声候选、精确时间码（`ticks`）、`segment_id` 与人物信息，**只能**来自 Roughcut 官方只读工具（`workflow_status`、`project_open`、`readable_transcript_read`、`agent_context` / `multi_source_context`、`content_draft_read`）。
-- 禁止直接修改或绕过工具解析项目内部 `transcripts/*.json` 或 `project.json`。
-- 如存在多机位设置，副机位绝不进入 ASR、Brief、Outline 或 `source_excerpt`；副机位仅在 Step 1 现场画面感知时只读参考其画面景别，并把切机建议写入展示层画面提示卡供后期精剪参考。
+- 禁止直接修改或绕过工具解析项目内部 `transcripts/*.json` 或 `project.json`；为 Step 3 零历史终审提供只读原始转录参考时，也必须通过 `markdown_export` 导出到项目外临时目录或由具只读工具权限的审阅者调用 `readable_transcript_read`，绝不让审阅者直读内部 `transcripts/*.json`。
+- 如存在多机位设置，副机位绝不进入 ASR、Brief、Outline 或 `source_excerpt`；副机位（支持 1–N 个同步副机位）仅在 Step 1 现场画面感知时与主轨联合评估画面可用性（主轨声音可用＋任一同步机位画面可用即可成立），并把切机建议写入展示层画面提示卡供后期精剪参考。
+- **外部非转录文字资产（可选条件模块）**：若用户明确提供了书稿、信件、作品等非转录文本资产，仅作只读引用，绝不篡改原始转录；其中需占独立朗读时长的进入 `narration` 并用清晰前缀区分 `[解说]` 与 `[文本配音｜出处]`（展示层映射为 `type: "解说"` 并保留出处与录制状态），仅作叠压呈现的原文卡/事实字卡只进展示层 `字幕` 卡，绝不冒充 `narration`。
 
-### 2. 输出回写与精确三元组绑定规范（对齐 Core `submit_draft` / `approve_draft` 契约）
+### 2. 输出回写、时长真值闭环与精确三元组绑定规范（对齐 Core `submit_draft` / `approve_draft` 契约）
 - 本 Skill **不在 Core 中设立“必须独立评审 PASS 才允许提交”的硬门**。正常路径在完成独立终审后（或用户明确跳过、轻量微调、单会话无子代理宿主降级、或 2 轮后仍余待决项转交导演拍板时），通过 `create-roughcut` / `revise-roughcut` 既定的 `workflow_action(submit_draft)` 协议写入不可变子稿：
   - `source_excerpt` 仅包含同一 Source/Transcript 上连续、未跳段的 exact refs，且**省略 `canonical_text`**（由 Core 派生）；跳段或切换素材必须拆分为独立 block；严格保留 `continuous_ranges` 语义（绝不把同一段完整连续讲话切成零碎孤句）；
   - 仅真实发声的解说/文本配音进入 `narration`；纯画面提示、双机位切点备注、叠压信息条与片尾纯花字**保留在展示层审阅卡片中，绝不塞入 `narration` 污染粗剪时长**；
+  - **Step 3 预核算 vs Step 4 Core 真值闭环**：Step 3 审阅包按**连续引用区间跨度**（含块内自然气口，加未录解说预估并注明；无词级时间码的段内裁切仅标 `待实听定点`）做时长预核算；Step 4 `workflow_action(submit_draft)` 完成后，一律以 `content_draft_read` 返回的 Core `duration_acceptance` 为唯一时长真值。若 Core 回读出现轻微 `over_target` / `under_target`，按“优先增删独立备选支线或重复例证、不碎切连续原话”做轻量时长收敛并回写新子稿；仅当收敛引起实质结构或因果变化时才重跑独立终审，避免死循环；
   - 每次 `workflow_action(submit_draft)` 完成后，**必须从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组字段构建 `content_draft_ref`**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿）；
   - 随即调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`（`target_duration_ticks`、`actual_duration_ticks`、`delta_ticks`、`status`、`accepted_upper_bound_ticks`）、`status` 与 `confirmed_by_user`（`content_draft_read` 校验候选自身与直系父稿），若大纲存在用户显式顺序要求，同步完成 explicit order acceptance 检查。
 - **如实三态交付回执**：每次向用户交付初稿或改稿时，摘要顶部必须固定输出三态之一（严禁伪造 `已通过`）：
@@ -67,12 +69,13 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 
 ---
 
-## 四、导演批注回读闭环
+## 四、导演批注回读与展示层继承闭环
 
 当导演通知已写完批注（读盘实时存档 `*_state.json`）或导出批注 JSON 时：
 1. 先核对 `package_id` / `draft_id` 与当前 Roughcut 活动候选稿精确一致（若不一致立即停止并向导演确认，防止跨版本误改），并确认各端已显示 `已保存` 且无未处理冲突；
 2. 同时回读 `comments[]`（含单段与跨段 `endEntryId` / `entryIds` / `rangeLabel` 批注）与任何残留旧版 `drafts{}`（若有未转存的非空旧草稿，主动向导演确认是否一并纳入，不默默忽略也不擅自执行）；
-3. 将全部确认批注编号整理为「本轮改稿核销清单」，进入 Step 1（若批注涉及现场画面核验）→ Step 2（局部改稿 + 邻域防断层）→ Step 3（独立终审逐条核销）→ Step 4（回写不可变子稿、从新 `receipt.mutation` 提取三元组重新渲染并热切审阅会话）。
+3. **继承上一版展示层元数据（防丢二级分层与画面卡）**：因 Roughcut Core 仅保存一级 `section_title` 与音频 `blocks`，局部改稿重新构建 `review_data.json` 时，必须同时读回上一版 `review_data.json`（或归档展示快照），对未受改动段落继承其二级小节（`subId / subTitle`）、画面卡、字幕卡及已确认的 `已校字 / 待核听` 标注，只对本轮改稿触及的段落重新生成并更新 `draftBlockId`；
+4. 将全部确认批注编号整理为「本轮改稿核销清单」，进入 Step 1（若批注涉及现场画面核验）→ Step 2（局部改稿 + 邻域与跨章防断层）→ Step 3（独立终审逐条核销）→ Step 4（回写不可变子稿、从新 `receipt.mutation` 提取三元组重新渲染并热切审阅会话）。
 
 ---
 
