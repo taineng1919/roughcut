@@ -1067,8 +1067,9 @@ function syncProjectFromDisk(diskProj,diskCustom){
   toast('已同步另一标签页的最新修改');
 }
 
-function persist(){
+function persist(opts){
   clearTimeout(saveTimer);saveTimer=null;if(!p)return;
+  const writeCustomTags=!!(opts&&opts.writeCustomTags);
   const disk=readDiskCache();
   const diskProjects=disk&&Array.isArray(disk.projects)?disk.projects.slice():cache.projects.slice();
   const diskIdx=diskProjects.findIndex(function(x){return x.project_id===p.project_id});
@@ -1085,12 +1086,15 @@ function persist(){
   p.updated_at=new Date().toISOString();
   if(diskIdx<0)diskProjects.push(p);else diskProjects[diskIdx]=p;
   ensureCacheCustomTags();
+  const sourceCustom=(!writeCustomTags&&disk&&disk.custom_tags&&typeof disk.custom_tags==='object')
+    ? disk.custom_tags
+    : cache.custom_tags;
   const nextCache={
     projects:diskProjects,
     last:p.project_id,
     custom_tags:{
-      usage:mergeTagList(cache.custom_tags.usage||[],BUILTIN_USAGES),
-      shot:mergeTagList(cache.custom_tags.shot||[],SHOTS)
+      usage:mergeTagList(sourceCustom.usage||[],BUILTIN_USAGES),
+      shot:mergeTagList(sourceCustom.shot||[],SHOTS)
     }
   };
   try{
@@ -2073,7 +2077,7 @@ function addCustomTag(group,rawVal){
   } else {
     toast('已添加自定义标签「'+name+'」，点击即可应用');
   }
-  persist();renderColumns();
+  persist({writeCustomTags:true});renderColumns();
   return true;
 }
 
@@ -2109,7 +2113,7 @@ function renameCustomTag(group,oldName,rawNew){
     }
   });
   customTagEditor=null;
-  persist();renderColumns();
+  persist({writeCustomTags:true});renderColumns();
   toast('已将「'+oldName+'」修改为「'+next+'」'+(updated?'（已同步 '+updated+' 条素材）':''));
   return true;
 }
@@ -2131,7 +2135,7 @@ function performDeleteCustomTag(group,name){
     }
   });
   if(customTagEditor&&customTagEditor.group===group&&customTagEditor.oldName===name)customTagEditor=null;
-  persist();renderColumns();
+  persist({writeCustomTags:true});renderColumns();
   toast('已删除标签「'+name+'」'+(removed?'（已从 '+removed+' 条素材移除）':''));
 }
 
@@ -2585,6 +2589,16 @@ async function connect(items,dropPath){
     const xs=raw.filter(function(x){return x.media_type&&x.relative_path});
     if(!xs.length){toast('没有找到视频、图片或音频素材。');return}
 
+    const aux=raw.filter(function(x){return !x.media_type});
+    const baseAssets=xs.map(function(x){
+      const a={relative_path:x.relative_path,filename:x.filename,camera_stem:camera(x.filename),media_type:x.media_type,size_bytes:x.file.size,last_modified_ms:x.file.lastModified,duration_seconds:null};
+      a.present_in_selected_directory=true;
+      a.sidecar_relative_paths=aux.filter(function(b){return nearbySidecar(a,b)}).map(function(b){return b.relative_path});
+      return {asset:a,file:x.file};
+    });
+
+    await readCaptureDates(baseAssets.map(function(b){return b.asset}),aux);
+
     const latestDisk=readDiskCache();
     if(latestDisk){cache=latestDisk;ensureCacheCustomTags();}
 
@@ -2602,9 +2616,9 @@ async function connect(items,dropPath){
       const k=fingerprint(a);if(!oldPrint.has(k))oldPrint.set(k,[]);oldPrint.get(k).push(a);
     });
 
-    const used=new Set(),nextBindings=new Map(),aux=raw.filter(function(x){return !x.media_type});
-    const assets=xs.map(function(x){
-      const a={relative_path:x.relative_path,filename:x.filename,camera_stem:camera(x.filename),media_type:x.media_type,size_bytes:x.file.size,last_modified_ms:x.file.lastModified};
+    const used=new Set(),nextBindings=new Map();
+    const assets=baseAssets.map(function(entry){
+      const a=entry.asset;
       let old=oldPath.get(a.relative_path);
       if(old&&(old.size_bytes!==a.size_bytes||old.last_modified_ms!==a.last_modified_ms))old=null;
       if(!old){const matches=oldPrint.get(fingerprint(a))||[];if(matches.length===1&&!used.has(matches[0].asset_id))old=matches[0]}
@@ -2612,7 +2626,7 @@ async function connect(items,dropPath){
       a.first_relative_path=old?old.first_relative_path||old.relative_path:a.relative_path;
       a.user_note=old?old.user_note:'';
       a.note_updated_at=old?old.note_updated_at:null;
-      a.duration_seconds=old?old.duration_seconds:null;
+      a.duration_seconds=(old&&old.duration_seconds)?old.duration_seconds:a.duration_seconds;
       a.role=old&&old.role?old.role:'unassigned';
       a.sync_group_id=old&&old.sync_group_id?old.sync_group_id:null;
       a.content_label=old&&old.content_label?old.content_label:'';
@@ -2622,14 +2636,11 @@ async function connect(items,dropPath){
       a.shot_size=old&&old.shot_size?old.shot_size:'';
       a.custom_usage_tags=old&&Array.isArray(old.custom_usage_tags)?old.custom_usage_tags.slice():[];
       if(old&&Array.isArray(old.tags))a.tags=old.tags.slice();
-      a.present_in_selected_directory=true;
-      a.sidecar_relative_paths=aux.filter(function(b){return nearbySidecar(a,b)}).map(function(b){return b.relative_path});
       if(old)used.add(old.asset_id);
-      nextBindings.set(a.asset_id,x.file);
+      nextBindings.set(a.asset_id,entry.file);
       return a;
     });
 
-    await readCaptureDates(assets,aux);
     const unmatched=previous?previous.assets.filter(function(a){return !used.has(a.asset_id)&&isAssetOrganized(a)}).map(function(a){return Object.assign({},a,{present_in_selected_directory:false})}):[];
     const known=dropPath||'';
     p={
@@ -2645,9 +2656,7 @@ async function connect(items,dropPath){
       auxiliary_files:aux.map(function(x){return {relative_path:x.relative_path,size_bytes:x.file.size}})
     };
     ensureProjectDefaults(p);
-    const diskForConnect=readDiskCache();
-    const diskMatchConnect=diskForConnect&&diskForConnect.projects.find(function(x){return x.project_id===p.project_id});
-    lastSyncedRevision=diskMatchConnect?(Number(diskMatchConnect.revision)||0):(Number(previous&&previous.revision)||0);
+    lastSyncedRevision=Number(previous&&previous.revision)||0;
     storageConflict=false;
     bindings=nextBindings;active=null;activeColIdx=0;editingSyncGroupId=null;
     makeFolders();ensureColumns();pathUI();renderColumns();persist();
@@ -3198,6 +3207,12 @@ window.addEventListener('storage',function(e){
   if(e.key!==KEY)return;
   const disk=readDiskCache();
   if(!disk)return;
+  if(disk.custom_tags&&typeof disk.custom_tags==='object'){
+    cache.custom_tags={
+      usage:mergeTagList(disk.custom_tags.usage||[],BUILTIN_USAGES),
+      shot:mergeTagList(disk.custom_tags.shot||[],SHOTS)
+    };
+  }
   if(!p){cache=disk;ensureCacheCustomTags();return}
   cache.projects=disk.projects.slice();
   const diskProj=disk.projects.find(function(x){return x.project_id===p.project_id});
