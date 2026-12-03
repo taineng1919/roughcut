@@ -16,7 +16,7 @@ starts after `roughcut-basics` has established the user-confirmed source scope.
 或生成视频。进入当前 Project 的素材集合和进入 ASR/content scope 的 Source 集合是两个独立集合：
 用户确认进入 Project 的全部媒体必须先导入 Project，之后才用 `source_authorizations`/`transcribe`
 决定哪些已导入 Source 进入内容/ASR，不能反过来过滤 Project import。只有主粗剪已采用且相关授权仍然有效，
-才启动一次对轨。不得替用户决定切机、替换或混音。副机位不做 ASR、不进入内容整理，也不参与大纲、初稿或成片内容决定；
+才启动一次对轨。不得替用户决定切机、替换或混音。副机位不做 ASR、不进入内容整理，也不进入大纲或 Draft 原声引用（大纲确认后仅允许按 `script-roughcut` 现场画面感知规程作只读画面可用性核验与展示层切机参考，绝不替用户自动切机或改变主收声引用范围）；
 声音对轨直接使用原 Source 音轨，不要求副机位 Transcript。说话人区分只是主收声 Source 的参数，
 不会把副机位加入 ASR 范围。
 
@@ -210,7 +210,7 @@ Draft 前或生成过程中报告缺口；不得删除/合并该章、虚构内�
 Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
 以下工具名是内部执行链；即使底层存在多个确认对象，也不要把它们作为用户导航名称。
 多机位任务先收集并向用户逐项回读主机位、副机位分组和素材授权；这次分组确认只保存
-授权，不调用对轨。副机位虽已导入 Project，但不得进入 Brief、Outline、Draft 或内容决定；完成第 11 步的 exact adopt 后，必须再次确认同一授权仍有效。
+授权，不调用对轨。副机位虽已导入 Project，但不得进入 Brief、Outline 或 Draft 原声引用（大纲确认后仅允许在 `script-roughcut` 现场感知环节只读核验画面可用性并写入展示层切机参考，绝不替用户自动切机）；完成第 11 步的 exact adopt 后，必须再次确认同一授权仍有效。
 
 1. 调用 `workflow_status`，只使用它返回的 current confirmation basis、presented
    subject、allowed action 和 exact bindings；再调用 `project_open` 读取当前 revision。
