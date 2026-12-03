@@ -1801,6 +1801,63 @@ if (!navEnd.prev || navEnd.prev.asset_id !== 'a1' || navEnd.next !== null) {
   throw new Error('Hidden end active must not wrap to first item: ' + JSON.stringify(navEnd));
 }
 
+// 7. Unchecked 3rd column note MUST NOT leak into newly bound group of columns 1 & 2
+const projNoteGuard = {
+  project_id: 'proj_note_guard',
+  root_name: 'root',
+  columns: [
+    { id: 'c1', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['n1'] },
+    { id: 'c2', folder: 'CamB', sort: 'date_asc', filter: 'all', sel: ['n2'] },
+    { id: 'c3', folder: 'CamC', sort: 'date_asc', filter: 'all', sel: [] },
+  ],
+  sync_groups: [],
+  assets: [
+    { asset_id: 'n1', relative_path: 'CamA/N1.mp4', filename: 'N1.mp4', camera_stem: 'N1', role: 'unassigned', sync_group_id: null, is_audio_main: true, content_label: '', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'n2', relative_path: 'CamB/N2.mp4', filename: 'N2.mp4', camera_stem: 'N2', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 'n3', relative_path: 'CamC/N3.mp4', filename: 'N3.mp4', camera_stem: 'N3', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '第三栏独立备注', last_modified_ms: 1000 },
+  ],
+};
+sandbox.p = projNoteGuard;
+sandbox.makeFolders();
+sandbox.active = 'n3';
+els['note'].value = '第三栏独立备注';
+sandbox.doSyncBind();
+if (projNoteGuard.sync_groups.length !== 1 || projNoteGuard.sync_groups[0].note !== '' || projNoteGuard.assets[0].user_note !== '' || projNoteGuard.assets[1].user_note !== '') {
+  throw new Error('Unchecked 3rd column note leaked into bound group: ' + JSON.stringify(projNoteGuard.sync_groups[0]));
+}
+els['note'].value = '';
+
+// 8. Two columns selecting different members of the SAME existing camera side MUST fail closed without duplicating member across sides
+const projSameSide = {
+  project_id: 'proj_same_side',
+  root_name: 'root',
+  columns: [
+    { id: 'c1', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['s1'] },
+    { id: 'c2', folder: 'CamA', sort: 'date_asc', filter: 'all', sel: ['s2'] },
+    { id: 'c3', folder: 'CamC', sort: 'date_asc', filter: 'all', sel: ['s4'] },
+  ],
+  sync_groups: [
+    { group_id: 'sg_ss', group_no: 1, content_label: '同边测试', camera_sides: [['s1', 's2'], ['s3']], camera_side_cols: ['c1', 'c2'], main_asset_ids: ['s1', 's2'], aux_asset_ids: ['s3'], note: '' },
+  ],
+  assets: [
+    { asset_id: 's1', relative_path: 'CamA/S1.mp4', filename: 'S1.mp4', camera_stem: 'S1', role: 'main', sync_group_id: 'sg_ss', is_audio_main: true, content_label: '同边测试', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 's2', relative_path: 'CamA/S2.mp4', filename: 'S2.mp4', camera_stem: 'S2', role: 'main', sync_group_id: 'sg_ss', is_audio_main: true, content_label: '同边测试', user_note: '', last_modified_ms: 1500 },
+    { asset_id: 's3', relative_path: 'CamB/S3.mp4', filename: 'S3.mp4', camera_stem: 'S3', role: 'aux', sync_group_id: 'sg_ss', is_audio_main: false, content_label: '同边测试', user_note: '', last_modified_ms: 1000 },
+    { asset_id: 's4', relative_path: 'CamC/S4.mp4', filename: 'S4.mp4', camera_stem: 'S4', role: 'unassigned', sync_group_id: null, is_audio_main: false, content_label: '', user_note: '', last_modified_ms: 1000 },
+  ],
+};
+sandbox.p = projSameSide;
+sandbox.makeFolders();
+const resSameSide = sandbox.resolveAppendResolution(projSameSide.sync_groups[0], sandbox.analyzeSelection().sides);
+if (resSameSide.ok !== false || resSameSide.reason !== 'same_side_across_cols') {
+  throw new Error('Expected same_side_across_cols conflict, got ' + JSON.stringify(resSameSide));
+}
+sandbox.doSyncBind();
+const sideCountWithS2 = projSameSide.sync_groups[0].camera_sides.filter(side => side.includes('s2')).length;
+if (sideCountWithS2 !== 1 || projSameSide.assets[3].sync_group_id !== null) {
+  throw new Error('Same-side across cols duplicated s2 or mutated group: ' + JSON.stringify(projSameSide.sync_groups[0]));
+}
+
 console.log('GUARDS_OK');
 """
     tmp_js = tmp_path / "material_notes_guards.js"

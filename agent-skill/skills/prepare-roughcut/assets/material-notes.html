@@ -551,6 +551,8 @@ let cache={projects:[],last:null,custom_tags:{usage:[],shot:[]}},p=null,bindings
 let active=null,activeColIdx=0,colVisible=[],media=null,url=null,wide=false,saveTimer=null,toastTimer=null,lastFocus=null,dragCount=0;
 let customTagEditor=null,confirmAction=null,ctxTarget=null,lastCustomClick=null;
 let editingSyncGroupId=null,isComposingContent=false;
+const TAB_ID='tab-'+uuid();
+let lastSyncedRevision=0,storageConflict=false;
 
 const AGENT_PROMPT=[
 '请按这份 local-material-notes JSON（支持 schema_version 1/2）整理本地素材。只在 root.absolute_path 指定的目录内操作；逐条核对相对路径、文件大小及文件是否存在。找不到或不匹配的记录保留并报告，不用同名文件替代。不要处理其他目录。',
@@ -1029,14 +1031,70 @@ function isAssetOrganized(a){
 }
 function organizedCount(){return p?p.assets.filter(isAssetOrganized).length:0}
 
+function readDiskCache(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(KEY)||'null');
+    if(raw&&Array.isArray(raw.projects))return raw;
+  }catch(e){}
+  return null;
+}
+
+function syncProjectFromDisk(diskProj){
+  if(!p||!diskProj||diskProj.project_id!==p.project_id)return;
+  p.root_path=diskProj.root_path||'';
+  p.root_path_source=diskProj.root_path_source||null;
+  p.updated_at=diskProj.updated_at||p.updated_at;
+  p.revision=Number(diskProj.revision)||0;
+  p.custom_tags=diskProj.custom_tags&&typeof diskProj.custom_tags==='object'
+    ? {usage:Array.isArray(diskProj.custom_tags.usage)?diskProj.custom_tags.usage.slice():[],shot:Array.isArray(diskProj.custom_tags.shot)?diskProj.custom_tags.shot.slice():[]}
+    : {usage:[],shot:[]};
+  p.sync_groups=Array.isArray(diskProj.sync_groups)?JSON.parse(JSON.stringify(diskProj.sync_groups)):[];
+  p.assets=Array.isArray(diskProj.assets)?JSON.parse(JSON.stringify(diskProj.assets)):[];
+  ensureProjectDefaults(p);
+  lastSyncedRevision=p.revision;
+  storageConflict=false;
+  makeFolders();ensureColumns();pathUI();renderColumns();
+  if(active&&assetById(active)&&document.activeElement!==$('note')&&document.activeElement!==$('content-input')){
+    selectAsset(active);
+  }
+  $('save-state').textContent='已同步另一标签页';
+  toast('已同步另一标签页的最新修改');
+}
+
 function persist(){
   clearTimeout(saveTimer);saveTimer=null;if(!p)return;
+  const disk=readDiskCache();
+  const diskProjects=disk&&Array.isArray(disk.projects)?disk.projects.slice():cache.projects.slice();
+  const diskIdx=diskProjects.findIndex(function(x){return x.project_id===p.project_id});
+  const diskProj=diskIdx>=0?diskProjects[diskIdx]:null;
+  const diskRev=diskProj?(Number(diskProj.revision)||0):0;
+  if(diskProj&&diskRev>lastSyncedRevision){
+    storageConflict=true;
+    $('save-state').textContent='另一标签页已更新 · 已暂停覆盖';
+    toast('检测到另一标签页已保存更新，为防覆盖已暂停暂存（请导出当前页或刷新同步）');
+    return;
+  }
+  p.revision=Math.max(diskRev,lastSyncedRevision)+1;
+  p.writer_tab_id=TAB_ID;
   p.updated_at=new Date().toISOString();
-  const i=cache.projects.findIndex(function(x){return x.project_id===p.project_id});
-  if(i<0)cache.projects.push(p);else cache.projects[i]=p;
-  cache.last=p.project_id;
-  try{localStorage.setItem(KEY,JSON.stringify(cache));$('save-state').textContent='已暂存'}
-  catch(e){$('save-state').textContent='暂存失败，请导出';toast('浏览器未能暂存，请及时导出场记。')}
+  if(diskIdx<0)diskProjects.push(p);else diskProjects[diskIdx]=p;
+  ensureCacheCustomTags();
+  const diskCustom=disk&&disk.custom_tags&&typeof disk.custom_tags==='object'?disk.custom_tags:{usage:[],shot:[]};
+  const nextCache={
+    projects:diskProjects,
+    last:p.project_id,
+    custom_tags:{
+      usage:mergeTagList((cache.custom_tags.usage||[]).concat(diskCustom.usage||[]),BUILTIN_USAGES),
+      shot:mergeTagList((cache.custom_tags.shot||[]).concat(diskCustom.shot||[]),SHOTS)
+    }
+  };
+  try{
+    localStorage.setItem(KEY,JSON.stringify(nextCache));
+    cache=nextCache;
+    lastSyncedRevision=p.revision;
+    storageConflict=false;
+    $('save-state').textContent='已暂存';
+  }catch(e){$('save-state').textContent='暂存失败，请导出';toast('浏览器未能暂存，请及时导出场记。')}
 }
 function save(){if(!p)return;clearTimeout(saveTimer);$('save-state').textContent='暂存中…';saveTimer=setTimeout(persist,220)}
 
@@ -1266,7 +1324,6 @@ function getEditCandidates(){
   if(!p)return {colIdx:activeColIdx,ids:[]};
   const col=p.columns[activeColIdx];
   if(col&&col.sel.length)return {colIdx:activeColIdx,ids:col.sel.slice()};
-  if(active&&assetById(active))return {colIdx:activeColIdx,ids:[active]};
   return {colIdx:activeColIdx,ids:[]};
 }
 
@@ -1277,6 +1334,7 @@ function resolveAppendResolution(g,sides){
   const resolvedTargets=new Array(sides.length).fill(-1);
   const sideSlotIds=sides.map(function(s){return columnSlotId(s.colIdx)});
   let multiSideConflict=false;
+  let sameSideAcrossCols=false;
   // Pass 1: exact existing asset membership in a side
   sides.forEach(function(s,si){
     const hitIndices=[];
@@ -1284,12 +1342,14 @@ function resolveAppendResolution(g,sides){
       if(s.ids.some(function(id){return side.includes(id)}))hitIndices.push(idx2);
     });
     if(hitIndices.length>1){multiSideConflict=true;return}
-    if(hitIndices.length===1&&!claimedSideIdx.has(hitIndices[0])){
+    if(hitIndices.length===1){
+      if(claimedSideIdx.has(hitIndices[0])){sameSideAcrossCols=true;return}
       claimedSideIdx.add(hitIndices[0]);
       resolvedTargets[si]=hitIndices[0];
     }
   });
   if(multiSideConflict)return {ok:false,reason:'multi_side_conflict',resolvedTargets:resolvedTargets};
+  if(sameSideAcrossCols)return {ok:false,reason:'same_side_across_cols',resolvedTargets:resolvedTargets};
   // Pass 2: explicit UI camera column slot ID match
   sides.forEach(function(s,si){
     if(resolvedTargets[si]>=0)return;
@@ -1517,8 +1577,11 @@ function renderSyncCard(info,a){
         +'<button id="btn-sync" type="button" class="btn-sync-soft" data-sync-bind="1">+ 将 '+esc(unboundNames)+' 加入 #'+esc(targetG.group_no)+'</button>'
         +'</div>';
     } else {
+      const reasonText=res.reason==='ambiguous_shared_dir'
+        ?'同目录无法自动判断机位边'
+        :'勾选了该对轨组多处已有成员，请按机位边调整';
       body.innerHTML='<div class="sync-row">'
-        +'<div id="sel-line" class="sel-line" style="flex:1"><span class="sync-subhint">另一栏 <code>'+esc(boundNames)+'</code> 已在 <b>对轨 #'+esc(targetG.group_no)+'</b> 中，同目录无法自动判断机位边</span></div>'
+        +'<div id="sel-line" class="sel-line" style="flex:1"><span class="sync-subhint">另一栏 <code>'+esc(boundNames)+'</code> 已在 <b>对轨 #'+esc(targetG.group_no)+'</b> 中，'+reasonText+'</span></div>'
         +'<button type="button" class="btn-sync-soft" data-sync-enter-edit="'+esc(targetG.group_id)+'">打开 对轨 #'+esc(targetG.group_no)+' 选边加入</button>'
         +'</div>';
     }
@@ -1599,15 +1662,17 @@ function renderInspectorControls(){
   $('note-box').classList.toggle('is-batch',isBatch);
   $('batch-banner').classList.toggle('hidden',!isBatch);
   if(isBatch){
+    const batchKey=activeColIdx+':'+(p.columns[activeColIdx]?p.columns[activeColIdx].sel.slice().sort().join(','):'');
     $('note-title').textContent='批量详细备注（机位 '+(activeColIdx+1)+' · 已选 '+n+' 条 · 不进文件名）';
     $('batch-banner-text').textContent='当前已多选 机位 '+(activeColIdx+1)+' 的 '+n+' 条：口述后需点下方按钮写入，避免误覆盖单条旧备注';
     $('note-state').textContent='待点击按钮写入';
     $('note-hint').textContent='默认追加保留原备注';
     $('batch-note-actions').classList.remove('hidden');
     $('btn-note-append').textContent='追加写入这 '+n+' 条';
-    if(noteEl.dataset.mode!=='batch'){
+    if(noteEl.dataset.mode!=='batch'||noteEl.dataset.batchKey!==batchKey){
       noteEl.value='';
       noteEl.dataset.mode='batch';
+      noteEl.dataset.batchKey=batchKey;
     }
     noteEl.placeholder='批量口述这 '+n+' 条的共同背景、情绪或精剪用途，说完点「追加写入这 '+n+' 条」（不会冲掉单条已有备注）。';
   } else {
@@ -1617,6 +1682,7 @@ function renderInspectorControls(){
     if(noteEl.dataset.mode==='batch'){
       noteEl.value=a?a.user_note:'';
       delete noteEl.dataset.mode;
+      delete noteEl.dataset.batchKey;
     }
     $('note-state').textContent='自动暂存';
     noteEl.placeholder='宽松口述：拍了什么细节、情绪如何、哪几秒最好、哪里有杂音或景别变化、资料边界等。\n\n这里的长文字绝不会塞进文件名，完整写入素材表供精剪使用。';
@@ -1674,6 +1740,7 @@ function selectAsset(id){
   if(!isBatch){
     $('note').value=a.user_note||'';
     delete $('note').dataset.mode;
+    delete $('note').dataset.batchKey;
   }
   document.querySelectorAll('.file-row').forEach(function(b){b.classList.toggle('active',b.dataset.id===id)});
   renderInspectorControls();
@@ -1811,7 +1878,7 @@ function toggleUsage(kindVal){
     if(targets.length>1)toast((allOn?'已取消 ':'已标为 ')+targets.length+' 条「'+lbl+'」');
     reconcileTouchedGroups(targets,targets.length===1);
   }
-  save();renderColumns();
+  persist();renderColumns();
 }
 
 function toggleDialect(){
@@ -1826,7 +1893,7 @@ function toggleDialect(){
   });
   if(targets.length>1)toast((allOn?'已取消 ':'已标为 ')+targets.length+' 条「方言」');
   reconcileTouchedGroups(targets,targets.length===1);
-  save();renderColumns();
+  persist();renderColumns();
 }
 
 function toggleShot(shotVal){
@@ -1837,7 +1904,7 @@ function toggleShot(shotVal){
     syncDerivedTags(a);
   });
   if(targets.length>1)toast(allOn?('已清除 '+targets.length+' 条景别'):('已为 '+targets.length+' 条设为「'+shotVal+'」'));
-  save();renderColumns();
+  persist();renderColumns();
 }
 
 function snapshotTargetsForTag(group,targets){
@@ -2094,7 +2161,8 @@ function doSyncBind(){
     return;
   }
 
-  const note=$('note').dataset.mode==='batch'?'':$('note').value.trim();
+  const activeInBind=(typeof active!=='undefined'&&active&&info.allIds.includes(active));
+  const note=activeInBind&&$('note').dataset.mode!=='batch'?$('note').value.trim():'';
   const typedContent=$('content-input').value.trim();
   const now=new Date().toISOString();
 
@@ -2111,6 +2179,7 @@ function doSyncBind(){
     const resolvedTargets=new Array(info.sides.length).fill(-1);
     const sideSlotIds=info.sides.map(function(s){return columnSlotId(s.colIdx)});
     let multiSideConflict=false;
+    let sameSideAcrossCols=false;
     // Pass 1: exact existing asset membership in a side
     info.sides.forEach(function(s,si){
       const hitIndices=[];
@@ -2118,7 +2187,8 @@ function doSyncBind(){
         if(s.ids.some(function(id){return side.includes(id)}))hitIndices.push(idx2);
       });
       if(hitIndices.length>1){multiSideConflict=true;return}
-      if(hitIndices.length===1&&!claimedSideIdx.has(hitIndices[0])){
+      if(hitIndices.length===1){
+        if(claimedSideIdx.has(hitIndices[0])){sameSideAcrossCols=true;return}
         claimedSideIdx.add(hitIndices[0]);
         resolvedTargets[si]=hitIndices[0];
         if(!g.camera_side_cols[hitIndices[0]])g.camera_side_cols[hitIndices[0]]=sideSlotIds[si];
@@ -2126,6 +2196,10 @@ function doSyncBind(){
     });
     if(multiSideConflict){
       toast('同一栏选到了该对轨组不同机位边的素材，请点「修改绑定」按机位边调整');
+      return;
+    }
+    if(sameSideAcrossCols){
+      toast('多个栏位勾选了该对轨组同一机位边的已有成员，请点「修改绑定」按机位边调整');
       return;
     }
     // Pass 2: explicit UI camera column slot ID match (immune to card-folder switches or shared root)
@@ -2202,7 +2276,8 @@ function doSyncBind(){
       s.ids.forEach(function(id){
         const a=assetById(id);if(!a)return;
         if(a.sync_group_id&&a.sync_group_id!==g.group_id)return;
-        if(!targetSide.includes(id))targetSide.push(id);
+        const alreadyInGroup=g.camera_sides.some(function(side){return side.includes(id)});
+        if(!alreadyInGroup)targetSide.push(id);
         a.sync_group_id=g.group_id;
         if(g.content_label&&!a.content_label.trim())a.content_label=g.content_label;
       });
@@ -2246,7 +2321,8 @@ function doSyncBind(){
       :(g.main_by_audio&&info.mainColIdx>0?'（已按收声设主轨）':''));
     toast('已绑定 对轨 #'+no+'（主 '+g.main_asset_ids.length+' ↔ 副 '+g.aux_asset_ids.length+'）'+suffix);
   }
-  save();
+  if(typeof persist==='function')persist();
+  else save();
   const touched=[];
   p.columns.forEach(function(c,i){if(c.sel.length)touched.push(i)});
   advanceColumns(touched);
@@ -2264,7 +2340,7 @@ function unbindSyncGroup(groupId){
   });
   p.sync_groups=p.sync_groups.filter(function(x){return x.group_id!==g.group_id});
   if(editingSyncGroupId===g.group_id)editingSyncGroupId=null;
-  save();renderColumns();
+  persist();renderColumns();
   toast('已解除 对轨 #'+no);
 }
 
@@ -2321,7 +2397,7 @@ function addCandidatesToSyncSide(sideIdx){
   if(!g.camera_side_cols[sideIdx])g.camera_side_cols[sideIdx]=columnSlotId(cand.colIdx);
   reconcileSyncGroup(g,p,true);
   if(p.columns[cand.colIdx])p.columns[cand.colIdx].sel=[];
-  save();renderColumns();
+  persist();renderColumns();
   toast('已加入 '+added+' 条素材到 对轨 #'+g.group_no);
 }
 
@@ -2359,7 +2435,7 @@ function replaceSyncSideWithCandidates(sideIdx){
   });
   reconcileSyncGroup(g,p,true);
   if(p.columns[cand.colIdx])p.columns[cand.colIdx].sel=[];
-  save();renderColumns();
+  persist();renderColumns();
   toast('已替换 对轨 #'+g.group_no+' 的该机位素材');
 }
 
@@ -2388,7 +2464,7 @@ function addNewSyncSideWithCandidates(){
   });
   reconcileSyncGroup(g,p,true);
   if(p.columns[cand.colIdx])p.columns[cand.colIdx].sel=[];
-  save();renderColumns();
+  persist();renderColumns();
   toast('已为 对轨 #'+g.group_no+' 新增机位边');
 }
 
@@ -2545,6 +2621,10 @@ async function connect(items,dropPath){
       auxiliary_files:aux.map(function(x){return {relative_path:x.relative_path,size_bytes:x.file.size}})
     };
     ensureProjectDefaults(p);
+    const diskForConnect=readDiskCache();
+    const diskMatchConnect=diskForConnect&&diskForConnect.projects.find(function(x){return x.project_id===p.project_id});
+    lastSyncedRevision=diskMatchConnect?(Number(diskMatchConnect.revision)||0):(Number(previous&&previous.revision)||0);
+    storageConflict=false;
     bindings=nextBindings;active=null;activeColIdx=0;editingSyncGroupId=null;
     makeFolders();ensureColumns();pathUI();renderColumns();persist();
     toast('已打开 '+xs.length+' 条素材'+(previous?'（已恢复原场记、标签与对轨）':''));
@@ -2673,6 +2753,10 @@ async function importJSON(file){
       auxiliary_files:d.auxiliary_files||[]
     };
     ensureProjectDefaults(p);
+    const diskForImport=readDiskCache();
+    const diskMatchImport=diskForImport&&diskForImport.projects.find(function(x){return x.project_id===p.project_id});
+    lastSyncedRevision=diskMatchImport?(Number(diskMatchImport.revision)||0):0;
+    storageConflict=false;
     bindings=keep;active=null;activeColIdx=0;editingSyncGroupId=null;
     makeFolders();ensureColumns();pathUI();renderColumns();persist();
     toast('已导入 '+p.assets.length+' 条记录；重新连接原目录即可预览');
@@ -2722,7 +2806,7 @@ function toggleColumnSelectAll(idx,forceSelectAll){
   if(!items.length)return;
   activeColIdx=idx;
   if(!forceSelectAll&&col.sel.length===items.length){
-    col.sel=(active&&items.some(function(x){return x.asset_id===active}))?[active]:[];
+    col.sel=[];
     renderColumns();
     if(active&&assetById(active))selectAsset(active);
   } else {
@@ -2753,7 +2837,7 @@ $('columns-area').addEventListener('click',function(e){
     else if(kindRm==='custom-usage'){const tv=rm.dataset.val;if(Array.isArray(a.custom_usage_tags))a.custom_usage_tags=a.custom_usage_tags.filter(function(t){return t!==tv})}
     else if(kindRm==='shot'){a.shot_size=''}
     syncDerivedTags(a);
-    save();renderColumns();if(active===aid)selectAsset(aid);return;
+    persist();renderColumns();if(active===aid)selectAsset(aid);return;
   }
 
   const cc=e.target.closest('[data-close-col]');
@@ -2874,7 +2958,7 @@ $('sync-card').onclick=function(e){
   const doneBtn=e.target.closest('[data-sync-edit-done]');
   if(doneBtn){editingSyncGroupId=null;renderInspectorControls();return}
   const rmCur=e.target.closest('[data-sync-remove-cur]');
-  if(rmCur){removeAssetFromSync(rmCur.dataset.syncRemoveCur);save();renderColumns();toast('已将该素材移出对轨');return}
+  if(rmCur){removeAssetFromSync(rmCur.dataset.syncRemoveCur);persist();renderColumns();toast('已将该素材移出对轨');return}
   const unbindBtn=e.target.closest('[data-sync-unbind-group]');
   if(unbindBtn){unbindSyncGroup(unbindBtn.dataset.syncUnbindGroup);return}
   const editRm=e.target.closest('[data-sync-edit-rm]');
@@ -2883,7 +2967,7 @@ $('sync-card').onclick=function(e){
     removeAssetFromSync(editRm.dataset.syncEditRm);
     const stillExists=prevGid&&syncGroupById(prevGid);
     if(!stillExists)editingSyncGroupId=null;
-    save();renderColumns();
+    persist();renderColumns();
     toast(stillExists?'已移出该条素材':'已解除该对轨');
     return;
   }
@@ -3085,15 +3169,30 @@ document.addEventListener('dragover',function(e){if(e.dataTransfer&&Array.from(e
 document.addEventListener('dragleave',function(){dragCount=Math.max(0,dragCount-1);if(!dragCount)$('drop-mask').classList.remove('show')});
 document.addEventListener('drop',function(e){if(e.dataTransfer&&Array.from(e.dataTransfer.types).includes('Files')){e.preventDefault();dragCount=0;$('drop-mask').classList.remove('show');drop(e.dataTransfer).catch(function(err){toast('拖入失败：'+err.message)})}});
 window.addEventListener('pagehide',function(){if(saveTimer)persist()});
+document.addEventListener('visibilitychange',function(){if(document.hidden&&saveTimer)persist()});
+window.addEventListener('storage',function(e){
+  if(e.key!==KEY||!p)return;
+  const disk=readDiskCache();
+  if(!disk)return;
+  const diskProj=disk.projects.find(function(x){return x.project_id===p.project_id});
+  if(!diskProj||diskProj.writer_tab_id===TAB_ID)return;
+  const diskRev=Number(diskProj.revision)||0;
+  if(diskRev<=lastSyncedRevision)return;
+  if(!saveTimer&&!storageConflict){
+    syncProjectFromDisk(diskProj);
+  }
+});
 
 try{
-  const saved=JSON.parse(localStorage.getItem(KEY)||'null');
+  const saved=readDiskCache();
   if(saved&&Array.isArray(saved.projects)){
     cache=saved;
     p=cache.projects.find(function(x){return x.project_id===cache.last})||null;
     if(p){
       ensureProjectDefaults(p);
       if(Array.isArray(p.columns))p.columns.forEach(function(c){c.sel=[]});
+      lastSyncedRevision=Number(p.revision)||0;
+      storageConflict=false;
     }
   }
 }catch(e){}
