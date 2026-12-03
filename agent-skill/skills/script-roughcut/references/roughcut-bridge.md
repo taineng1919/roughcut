@@ -30,9 +30,10 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 - 本 Skill **不在 Core 中设立“必须独立评审 PASS 才允许提交”的硬门**。正常路径在完成独立终审后（或用户明确跳过、轻量微调、单会话无子代理宿主降级、或 2 轮后仍余待决项转交导演拍板时），通过 `create-roughcut` / `revise-roughcut` 既定的 `workflow_action(submit_draft)` 协议写入不可变子稿：
   - `source_excerpt` 仅包含同一 Source/Transcript 上连续、未跳段的 exact refs，且**省略 `canonical_text`**（由 Core 派生）；跳段或切换素材必须拆分为独立 block；严格保留 `continuous_ranges` 语义（绝不把同一段完整连续讲话切成零碎孤句）；
   - 仅真实发声的解说/文本配音进入 `narration`；纯画面提示、双机位切点备注、叠压信息条与片尾纯花字**保留在展示层审阅卡片中，绝不塞入 `narration` 污染粗剪时长**；
-  - **Step 3 预核算 vs Step 4 Core 真值闭环**：Step 3 审阅包对齐 Core `playback_groups()` 口径做预核算（仅对将作为 `continuous_ranges` 合并播放的范围按首尾跨度计入组内气口，其余跨说话人、超 `0.5s` 停顿或显式切开的 `refs` 逐条按 `end_ticks - start_ticks` 累加，加未录解说预估并注明；无词级时间码的段内裁切仅标 `待实听定点`）；Step 4 `workflow_action(submit_draft)` 完成后，一律以 `content_draft_read` 返回的 Core `duration_acceptance` 为唯一时长真值。若 Core 回读出现 `over_target` / `under_target`：
-    - **首稿或用户明确授权全稿重排时**：按“优先增删独立备选支线或重复例证、不碎切连续原话”做轻量时长收敛并回写新子稿；仅当收敛引起实质结构或因果变化时才重跑独立终审，避免死循环；
-    - **局部定向改稿（`revise-roughcut`）时**：**严格遵守导演点名的 mutable 范围，绝不擅自扩大范围或跨章增删未授权 block 来凑时长**；若点名范围内无法配平或素材不足，遵循 `revise-roughcut` 如实回报 `duration_acceptance` 偏差/缺口并附跨章备选建议，由导演决定是否扩大改稿范围或显式接受当前时长；
+  - **Step 3 预核算 vs Step 4 Core 真值闭环**：Step 3 审阅包对齐 Core `playback_groups()` 与解说播放口径做预核算（同期声仅对将作为 `continuous_ranges` 合并播放的范围按首尾跨度计入组内气口，其余跨说话人、超 `0.5s` 停顿或显式切开的 `refs` 逐条按 `end_ticks - start_ticks` 累加；已录解说按 `recorded_refs` 精确时长累加；未录解说按估时累加并注明状态；无词级时间码的段内裁切仅标 `待实听定点`）；Step 4 `workflow_action(submit_draft)` 完成后，一律以 `content_draft_read` 返回的 Core `duration_acceptance` 为唯一时长真值。若 Core 回读出现 `over_target` / `under_target`：
+    - **导演已明确接受当前精确候选的该项时长偏差时**：按 `create-roughcut` / `revise-roughcut` 规范原样保留 Core `duration_acceptance` 状态与显式接受记录，**不再擅自增删内容或另起收敛子稿**（避免交付稿与已审版本分叉）；
+    - **首稿或用户明确授权全稿重排（且未经导演显式接受该偏差）时**：按“优先增删独立备选支线或重复例证、不碎切连续原话”做轻量时长收敛并回写新子稿；仅当收敛引起实质结构或因果变化时才重跑独立终审，避免死循环；
+    - **局部定向改稿（`revise-roughcut`，且未经导演显式接受该偏差）时**：**严格遵守导演点名的 mutable 范围，绝不擅自扩大范围或跨章增删未授权 block 来凑时长**；若点名范围内无法配平或素材不足，遵循 `revise-roughcut` 如实回报 `duration_acceptance` 偏差/缺口并附跨章备选建议，由导演决定是否扩大改稿范围或显式接受当前时长；
   - 每次 `workflow_action(submit_draft)` 完成后，**必须从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组字段构建 `content_draft_ref`**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿）；
   - 随即调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`（`target_duration_ticks`、`actual_duration_ticks`、`delta_ticks`、`status`、`accepted_upper_bound_ticks`）、`status` 与 `confirmed_by_user`（`content_draft_read` 校验候选自身与直系父稿），若大纲存在用户显式顺序要求，同步完成 explicit order acceptance 检查。
 - **如实三态交付回执**：每次向用户交付初稿或改稿时，摘要顶部必须固定输出三态之一（严禁伪造 `已通过`）：
