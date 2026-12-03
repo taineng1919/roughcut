@@ -16,7 +16,7 @@ starts after `roughcut-basics` has established the user-confirmed source scope.
 或生成视频。进入当前 Project 的素材集合和进入 ASR/content scope 的 Source 集合是两个独立集合：
 用户确认进入 Project 的全部媒体必须先导入 Project，之后才用 `source_authorizations`/`transcribe`
 决定哪些已导入 Source 进入内容/ASR，不能反过来过滤 Project import。只有主粗剪已采用且相关授权仍然有效，
-才启动一次对轨。不得替用户决定切机、替换或混音。副机位不做 ASR、不进入内容整理，也不参与大纲、初稿或成片内容决定；
+才启动一次对轨。不得替用户决定切机、替换或混音。副机位不做 ASR、不进入内容整理，也不进入大纲或 Draft 原声引用（大纲确认后仅允许按 `script-roughcut` 现场画面感知规程作只读画面可用性核验与展示层切机参考，绝不替用户自动切机或改变主收声引用范围）；
 声音对轨直接使用原 Source 音轨，不要求副机位 Transcript。说话人区分只是主收声 Source 的参数，
 不会把副机位加入 ASR 范围。
 
@@ -44,6 +44,8 @@ starts after `roughcut-basics` has established the user-confirmed source scope.
 目标时长：X 分 X 秒
 其他要求：
 ```
+
+说明：上述“建议排除”中的提问与重复主要针对冗长或无效内容；真正触发人物自然回应的极短提问、有情绪价值的口语重复与现场动作短句，在大纲确认后按 `script-roughcut` 的采访/现场分轨原则判断取舍，不机械一刀切。
 
 主题表示具体内容主题，成片类型表示作品类型，两者不能互相替代。Agent 读取完整授权文稿后可以先给出
 1–3 个主题建议；用户确认后，剪辑要求中的主题必须保存为用户最终确认的具体主题。
@@ -208,7 +210,7 @@ Draft 前或生成过程中报告缺口；不得删除/合并该章、虚构内�
 Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
 以下工具名是内部执行链；即使底层存在多个确认对象，也不要把它们作为用户导航名称。
 多机位任务先收集并向用户逐项回读主机位、副机位分组和素材授权；这次分组确认只保存
-授权，不调用对轨。副机位虽已导入 Project，但不得进入 Brief、Outline、Draft 或内容决定；完成第 11 步的 exact adopt 后，必须再次确认同一授权仍有效。
+授权，不调用对轨。副机位虽已导入 Project，但不得进入 Brief、Outline 或 Draft 原声引用（大纲确认后仅允许在 `script-roughcut` 现场感知环节只读核验画面可用性并写入展示层切机参考，绝不替用户自动切机）；完成第 11 步的 exact adopt 后，必须再次确认同一授权仍有效。
 
 1. 调用 `workflow_status`，只使用它返回的 current confirmation basis、presented
    subject、allowed action 和 exact bindings；再调用 `project_open` 读取当前 revision。
@@ -261,7 +263,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    完整状态回报后直接以新的 action ID 调用 `workflow_action(approve_outline)`，不得再问“请确认这个
    大纲”；若有实质变化则仍展示变化并等待确认。`submit_outline` 与 `approve_outline` 始终使用不同且
    保留的 action ID；这次 directed approval 只跨 Outline gate，不得跨初稿确认、粗剪采用或正式导出。
-7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接体检 → 按需 L1/L2/L3 现场画面感知 → 编排与邻域防断层 → 零历史只读独立终审，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
+7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接与采访/现场识材分轨 → 现场类按需多机位 L1/L2/L3 画面感知，采访默认跳过、纯文本宿主无阻降级 → 按五类分轨尺编排与防断层 → 零历史只读独立终审，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
    调用 `workflow_action(submit_draft)`，**并从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组 `{artifact_id, schema_version, content_hash}`**（切勿拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿），然后调用 `content_draft_read` 读回完整候选和
    `duration_acceptance`。在向用户回读或调用 `workflow_action(approve_draft)` 前，必须以当前 approved
    Outline 的 `required_content_coverage.evidence_refs` 重建上面的临时 checklist，并建立 section/content

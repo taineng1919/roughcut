@@ -76,7 +76,7 @@ refs, schemas, action names and artifact names out of normal user guidance.
    一条不能漏；已有 Project 只要求本轮确认媒体全部存在且 exact match，可以保留不参与本轮任务的历史 Source。
    历史/额外 Source 不得自动进入当前 ASR/content scope 或机位授权。
    多机位项目中，只有用户确认的主收声/内容主线机位进入本轮内容整理和 ASR；副机位必须先作为 Source 导入 Project。
-   副机位虽已导入 Project，也只用于后续声音对轨与平行画面输出；不做 ASR，也不进入内容整理、提纲、初稿或成片内容决定；
+   副机位虽已导入 Project，也只用于后续声音对轨、平行画面输出及大纲确认后按 `script-roughcut` 规程的只读现场画面核验；不做 ASR，也不进入内容整理、提纲或 Draft 原声引用，更不自动切机；
    副机位声音对轨直接读取原 Source 音轨，
    不需要副机位 Transcript。不得声称副机位转录是自动选镜、自动切机或声音对轨的前置条件；当前产品不提供自动选镜或切机。
    副机位不得出现在 `source_authorizations`，即使 `transcribe=false` 也必须 fail closed；
@@ -249,7 +249,7 @@ scope reapproval 语义；scope 修正仍须先说明错误范围及影响、取
    不在 allowed actions 时停止，只问一个明确问题。
    多机位时，这里的内容 scope 只列主收声/内容主线 Source；副机位虽已导入 Project 并保留用户确认的
    机位分组授权，但不得加入 `source_authorizations`，不得为满足 `required_transcripts_ready` 把它改成
-   `transcribe=true`；副机位不进入 Brief、Outline、Draft 或任何内容决定。声音对轨直接读取授权的原 Source 音轨，不依赖副机位 Transcript。
+   `transcribe=true`；副机位不进入 Brief、Outline、Draft 或任何内容决定（此处指不作为 ASR/转录/Draft 原声引用源，也不替用户自动切机；大纲确认后仅允许按 `script-roughcut` 作只读现场画面可用性核验与展示层切机参考）。声音对轨直接读取授权的原 Source 音轨，不依赖副机位 Transcript。
    副机位的 setup 只接受 `multicam_setup` 与 exact `source_pairs`；若误把副机位放进
    `source_authorizations`（包括 `transcribe=false`），立即停止并回报 Core 的 fail-closed 结果。
    若首个 Decision 前发现当前 scope 已误含副机位，先向用户说明将撤回错误内容范围，再从最新
