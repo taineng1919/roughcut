@@ -146,29 +146,105 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         "review_package.md",
         "最多 2 轮",
         "不支持独立子代理",
+        "防跑崩硬底线",
+        "反代码审计",
         "反过度清洗",
-        "P0-G",
-        "P0-H",
+        "三棱镜",
+        "建设性张力",
+        "PASS WITH POLISH",
+        "后期精剪可选配料",
+        "已确认大纲必达核心节拍与 Brief 明确「必须保留」内容核验",
+        "书摘/信件原文叠压卡",
+        "Core `approve_draft` 会直接硬拒绝",
         "markdown_export",
         "transcripts/*.json",
     ):
         assert phrase in checklist
 
     editorial = (SKILL_DIR / "references" / "editorial-principles.md").read_text(encoding="utf-8")
-    for phrase in ("采访", "现场", "五类功能", "L3", "邻域", "跨章", "事实分歧"):
+    for phrase in (
+        "采访",
+        "现场",
+        "五类功能",
+        "L3",
+        "邻域",
+        "跨章",
+        "事实分歧",
+        "脱纲盲捞",
+        "精剪减法建议位",
+        "PPT",
+        "后期精剪可选配料",
+        "书摘/信件原文叠压卡",
+        "Brief 明确要求“必须保留”的内容及已确认大纲中的必达核心节拍",
+        "Core `approve_draft` 会硬拦截",
+    ):
         assert phrase in editorial
+
+    create_skill_md = (ROOT / "agent-skill" / "skills" / "create-roughcut" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for phrase in (
+        "预期最终成片时长",
+        "粗剪目标时长",
+        "精剪减法建议位",
+        "脱纲盲捞",
+        "Core 初稿确认与粗剪生成仍以当前剪辑要求目标的 `+10%` 为硬上限",
+    ):
+        assert phrase in create_skill_md
 
     perception = (SKILL_DIR / "references" / "scene-perception.md").read_text(encoding="utf-8")
     for phrase in ("多机位联合可用性", "--aux", "--aux-start", "manifest_path", "L1", "L2", "L3"):
         assert phrase in perception
 
     bridge = (SKILL_DIR / "references" / "roughcut-bridge.md").read_text(encoding="utf-8")
-    for phrase in ("duration_acceptance", "playback_groups()", "review_data.json", "[文本配音｜出处]"):
+    for phrase in (
+        "duration_acceptance",
+        "playback_groups()",
+        "review_data.json",
+        "[文本配音｜出处]",
+        "Core `approve_draft` 硬拒绝",
+    ):
         assert phrase in bridge
 
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     for state_phrase in ("独立评审：已通过", "独立评审：已执行·待导演拍板", "独立评审：已跳过"):
         assert state_phrase in skill_md
+
+
+def test_cross_skill_continuous_over_target_and_overlay_whitelist_consistency() -> None:
+    """Verify no skill path allows verbal waiver of Core-rejected continuous over_target drafts or drifts on overlay cards."""
+    create_md = (ROOT / "agent-skill" / "skills" / "create-roughcut" / "SKILL.md").read_text(encoding="utf-8")
+    revise_md = (ROOT / "agent-skill" / "skills" / "revise-roughcut" / "SKILL.md").read_text(encoding="utf-8")
+    script_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    editorial_md = (SKILL_DIR / "references" / "editorial-principles.md").read_text(encoding="utf-8")
+    checklist_md = (SKILL_DIR / "references" / "review-checklist.md").read_text(encoding="utf-8")
+    bridge_md = (SKILL_DIR / "references" / "roughcut-bridge.md").read_text(encoding="utf-8")
+
+    # Every duration readback & approve_draft gate across create/revise/script/bridge must guard continuous_ranges + over_target
+    for label, text in (
+        ("create-roughcut", create_md),
+        ("revise-roughcut", revise_md),
+        ("script-roughcut", script_md),
+        ("review-checklist", checklist_md),
+        ("roughcut-bridge", bridge_md),
+    ):
+        assert "continuous_ranges" in text and "over_target" in text, f"{label} missing continuous_ranges over_target guard"
+        assert "仅限" in text or "硬拒绝" in text, f"{label} missing explicit non-blocking scope qualification"
+
+    # Both approve_draft entry checks (create-roughcut Step 9, script-roughcut Section 3, and bridge section 3) must verify no continuous over_target block
+    assert "未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态" in create_md
+    assert '未处于“含 `continuous_ranges` 且 `duration_acceptance.status == "over_target"`' in script_md
+    assert "不可仅凭口头接受进入 `approve_draft`" in bridge_md
+    bridge_approve_lines = [line for line in bridge_md.splitlines() if "对话批准直通 `approve_draft`" in line]
+    assert len(bridge_approve_lines) == 1
+    assert "script-roughcut 主文档第三节" in bridge_approve_lines[0]
+    assert "含 `continuous_ranges` 且 `over_target` 的 Core 硬拒状态" in bridge_approve_lines[0]
+    assert "不得仅凭口头接受调用 `approve_draft`" in revise_md
+
+    # Overlay subtitle whitelist must stay aligned across bridge, editorial, and chief-editor checklist (both quote & verified fact cards)
+    assert "原文卡/事实字卡" in bridge_md
+    for label, text in (("editorial-principles", editorial_md), ("review-checklist", checklist_md)):
+        assert "书摘/信件原文叠压卡与已核实事实字卡" in text, f"{label} drifted from bridge overlay whitelist"
 
 
 def test_render_review_page_binding_validation_and_escaping(tmp_path: Path) -> None:

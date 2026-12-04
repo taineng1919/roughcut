@@ -50,7 +50,13 @@ starts after `roughcut-basics` has established the user-confirmed source scope.
 主题表示具体内容主题，成片类型表示作品类型，两者不能互相替代。Agent 读取完整授权文稿后可以先给出
 1–3 个主题建议；用户确认后，剪辑要求中的主题必须保存为用户最终确认的具体主题。
 先提供推荐方案，用户可修改选项。目标时长是粗剪下限：默认范围为目标时长至目标时长 +10%，
-可选宽松范围至 +20%；不得生成短于目标的粗剪。真实可用内容不足时先报告缺口，不能填充、虚构
+可选宽松范围至 +20%；不得生成短于目标的粗剪。注意：对包含连续原声（`continuous_ranges`）的候选稿，
+Core 初稿确认与粗剪生成仍以当前剪辑要求目标的 `+10%` 为硬上限（超出即报 `over_target` 并拒绝确认，不读取口头豁免）。
+因此，若用户希望首稿采用“宽进后删”（把更多鲜活同期声带进粗剪或后期精剪再做减法），
+在确认剪辑要求时应主动区分「预期最终成片时长」与写入本次剪辑要求的「粗剪目标时长」
+（例如预期成片 12 分钟，经用户确认后把这档宽进余量前置计入剪辑要求，将粗剪目标设为约 14 分钟，
+使实际初稿落在当前剪辑要求目标的 `target .. target + 10%` 内由 Core 自动保护上限，
+并在初稿附单提供可整块拿掉的精剪减法建议位，确保确认初稿与导出一路绿灯）。真实可用内容不足时先报告缺口，不能填充、虚构
 或机械重复；不修改剪辑要求结构或既有软目标校验器。先回读剪辑要求摘要，只整理用户输入、Agent
 建议项和仍待说明的事实缺口；不在这里提前提出开头、主体、结尾或大纲。等待用户确认后才保存剪辑
 要求；在这次确认前不生成剪辑方案、不采用粗剪、也不正式导出。
@@ -60,8 +66,7 @@ starts after `roughcut-basics` has established the user-confirmed source scope.
 默认接受区间是含边界的 `target .. target + floor(target * 10 / 100)`，status 只能是
 `within_target`、`under_target` 或 `over_target`。actual 只信任当前候选 exact refs 的 Core
 duration truth，不用字数、自然语言、Agent 估算或另一套 timeline/UI 重算。
-under/over 是非阻塞 warning，但不得静默 approve/adopt：优先回到改稿路径；若用户明确接受保留
-under/over，必须回报 gap/偏差并记录这次显式接受。凡用户要求 `within_target` 而 status 未达到，
+under/over 在提交与回读阶段是非阻塞 warning，但不得静默 approve/adopt：优先回到改稿路径；若用户明确接受保留（仅限 `under_target` 或不含 `continuous_ranges` 且不触发 Core 确认拒绝的偏差），必须回报 gap/偏差并记录这次显式接受；对含 `continuous_ranges` 且超出当前剪辑要求目标 `+10%`（`over_target`）的候选，Core 会在确认初稿时硬拒绝，不得仅凭口头接受直接确认，须先配平回目标 `+10%` 内或重新确认剪辑要求的粗剪目标并提交对应新候选。凡用户要求 `within_target` 而 status 未达到，
 必须停止验收，不能用素材不足、Skill 摘要或自然语言声称满足目标。候选 stale 或 refs
 变化后停止旧 readback，重新读取当前 candidate；不得复用旧摘要或自动重放写入。
 如果用户明确声明 chronological、causal 或 progressive 要求（例如“按时间顺序”“先因后果”“先基础再步骤”，
@@ -263,7 +268,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    完整状态回报后直接以新的 action ID 调用 `workflow_action(approve_outline)`，不得再问“请确认这个
    大纲”；若有实质变化则仍展示变化并等待确认。`submit_outline` 与 `approve_outline` 始终使用不同且
    保留的 action ID；这次 directed approval 只跨 Outline gate，不得跨初稿确认、粗剪采用或正式导出。
-7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接与采访/现场识材分轨 → 现场类按需多机位 L1/L2/L3 画面感知，采访默认跳过、纯文本宿主无阻降级 → 按五类分轨尺编排与防断层 → 零历史只读独立终审，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
+7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接、Pass 1 脱纲盲捞三色金矿与采访/现场识材分轨 → 现场类按需多机位 L1/L2/L3 画面感知，采访默认跳过、纯文本宿主无阻降级 → Pass 2 金矿撑骨、五类分轨编排、防碎切与去 PPT 字幕补丁 → 零历史只读电视主编独立审片，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
    调用 `workflow_action(submit_draft)`，**并从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组 `{artifact_id, schema_version, content_hash}`**（切勿拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿），然后调用 `content_draft_read` 读回完整候选和
    `duration_acceptance`。在向用户回读或调用 `workflow_action(approve_draft)` 前，必须以当前 approved
    Outline 的 `required_content_coverage.evidence_refs` 重建上面的临时 checklist，并建立 section/content
@@ -309,7 +314,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    WorkflowRun 驱动的启动必须使用 `roughcut review <project> --run-id <run_id>`；该入口只读取
    指定的持久 run 并使用其 current exact bindings/candidate，禁止按 latest 或聊天记忆猜测。
 9. 向用户展示完整初稿后，只有获得该 exact candidate 的明确确认才重新读取
-   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致、确认各审阅端已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 直接调用 `workflow_action(approve_draft)`（由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
+   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致且未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态、确认各审阅端已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 直接调用 `workflow_action(approve_draft)`（由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
    confirmed child 和待审阅粗剪候选；动作后只读取 receipt/status，不再调用
    `content_draft_confirm` 或 `content_draft_propose`。初稿页按钮必须走同一 façade。
 10. 未录解说不阻塞：draft narration 经用户确认后由 Core 在粗剪候选中自动生成

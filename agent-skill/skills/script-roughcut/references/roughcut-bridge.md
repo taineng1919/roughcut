@@ -31,16 +31,16 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
   - `source_excerpt` 仅包含同一 Source/Transcript 上连续、未跳段的 exact refs，且**省略 `canonical_text`**（由 Core 派生）；跳段或切换素材必须拆分为独立 block；严格保留 `continuous_ranges` 语义（绝不把同一段完整连续讲话切成零碎孤句）；
   - 仅真实发声的解说/文本配音进入 `narration`；纯画面提示、双机位切点备注、叠压信息条与片尾纯花字**保留在展示层审阅卡片中，绝不塞入 `narration` 污染粗剪时长**；
   - **Step 3 预核算 vs Step 4 Core 真值闭环**：Step 3 审阅包对齐 Core `playback_groups()` 与解说播放口径做预核算（同期声仅对将作为 `continuous_ranges` 合并播放的范围按首尾跨度计入组内气口，其余跨说话人、超 `0.5s` 停顿或显式切开的 `refs` 逐条按 `end_ticks - start_ticks` 累加；已录解说按 `recorded_refs` 精确时长累加；未录解说按估时累加并注明状态；无词级时间码的段内裁切仅标 `待实听定点`）；Step 4 `workflow_action(submit_draft)` 完成后，一律以 `content_draft_read` 返回的 Core `duration_acceptance` 为唯一时长真值。若 Core 回读出现 `over_target` / `under_target`：
-    - **导演已明确接受当前精确候选的该项时长偏差时**：按 `create-roughcut` / `revise-roughcut` 规范原样保留 Core `duration_acceptance` 状态与显式接受记录，**不再擅自增删内容或另起收敛子稿**（避免交付稿与已审版本分叉）；
+    - **导演已明确接受当前精确候选的非阻塞时长偏差时**（仅限 `under_target` 或不含 `continuous_ranges` 且不触发 Core 拒绝的偏差；注意：含 `continuous_ranges` 且超出当前 Brief `+10%` 的 `over_target` 候选会被 Core `approve_draft` 硬拒绝，不能仅凭口头接受放行，须先配平回 `within_target` 或由导演另行调整 Brief 粗剪目标）：按 `create-roughcut` / `revise-roughcut` 规范原样保留 Core `duration_acceptance` 状态与显式接受记录，**不再擅自增删内容或另起收敛子稿**（避免交付稿与已审版本分叉）；
     - **首稿或用户明确授权全稿重排（且未经导演显式接受该偏差）时**：按“优先增删独立备选支线或重复例证、不碎切连续原话”做轻量时长收敛并回写新子稿；仅当收敛引起实质结构或因果变化时才重跑独立终审，避免死循环；
-    - **局部定向改稿（`revise-roughcut`，且未经导演显式接受该偏差）时**：**严格遵守导演点名的 mutable 范围，绝不擅自扩大范围或跨章增删未授权 block 来凑时长**；若点名范围内无法配平或素材不足，遵循 `revise-roughcut` 如实回报 `duration_acceptance` 偏差/缺口并附跨章备选建议，由导演决定是否扩大改稿范围或显式接受当前时长；
+    - **局部定向改稿（`revise-roughcut`，且未经导演显式接受非阻塞偏差）时**：**严格遵守导演点名的 mutable 范围，绝不擅自扩大范围或跨章增删未授权 block 来凑时长**；若点名范围内无法配平或素材不足，遵循 `revise-roughcut` 如实回报 `duration_acceptance` 偏差/缺口并附跨章备选建议，由导演决定是否扩大改稿范围配平或重新调整 Brief 粗剪目标（仅不触发 Core 拒绝确认的 `under_target` 或不含 `continuous_ranges` 的偏差可由导演显式接受当前时长；含 `continuous_ranges` 的 `over_target` 候选不可仅凭口头接受进入 `approve_draft`）；
   - 每次 `workflow_action(submit_draft)` 完成后，**必须从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组字段构建 `content_draft_ref`**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿）；
   - 随即调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`（`target_duration_ticks`、`actual_duration_ticks`、`delta_ticks`、`status`、`accepted_upper_bound_ticks`）、`status` 与 `confirmed_by_user`（`content_draft_read` 校验候选自身与直系父稿），若大纲存在用户显式顺序要求，同步完成 explicit order acceptance 检查。
 - **如实三态交付回执**：每次向用户交付初稿或改稿时，摘要顶部必须固定输出三态之一（严禁伪造 `已通过`）：
-  - `独立评审：已通过（模型 / 第 N 轮，修复 X 处 P0）`
-  - `独立评审：已执行·待导演拍板（模型 / 已完成 2 轮，剩余 M 处待决或未通过项：<逐条列出选项与风险>）`
+  - `独立评审：已通过（模型 / 第 N 轮，结论 PASS 或 PASS WITH POLISH，已处理 X 处硬伤/主编升级项）`
+  - `独立评审：已执行·待导演拍板（模型 / 已完成 2 轮，剩余 M 处建设性张力或未通过项：<逐条列出选项与风险>）`
   - `独立评审：已跳过（原因：用户明确要求跳过 / 单处零星微调 / 当前宿主不支持独立子代理）`
-- **严禁越权跨越门禁**：审阅页交付或独立终审 `PASS` 均**不等于**导演批准初稿，严禁自动调用 `approve_draft`、`adopt_roughcut` 或导出动作。
+- **严禁越权跨越门禁**：审阅页交付或独立终审 `PASS` / `PASS WITH POLISH` 均**不等于**导演批准初稿，严禁自动调用 `approve_draft`、`adopt_roughcut` 或导出动作。
 
 ---
 
@@ -66,7 +66,7 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
      - 默认监听本机 `127.0.0.1`（`--open` 自动拉起本机默认浏览器，零防火墙弹窗）；
      - 用户用自然语言要求局域网/另一台电脑打开时启用 `--lan` 双栈 `[::]`，配随机 `access_token`（仅 `start --lan` 单次 JSON stdout 返回 `authorized_mdns_url` 与 `authorized_lan_url` 供 Agent 直接在对话中交给控制机用户首次点击，访问后换发按 session 隔离的 `HttpOnly; SameSite=Strict` Cookie 并清掉地址栏 `?token=`；常规 `status`、`/api/health` 与全部日志严格脱敏不泄令牌；同会话 V1→V2 热切换自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`）；
      - 服务端基于单调递增 `state_revision` 与逐项 `baseRev` 执行无时钟依赖结构化合并，客户端以 `state_revision` 优先处理乱序响应并独立处理写入确认与冲突提示。
-   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本并通过四项绑定核验（`workflow_status` run/stage/outline 正常、`content_draft_read` 确认候选 `current` 且 `confirmed_by_user == False`、精确三元组与最新审阅页一致、各端均已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户明确确认可见版本号）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
+   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本，且逐项通过 script-roughcut 主文档第三节「导演对话批准初稿前的四项核验」唯一权威清单（包括确认候选未处于含 `continuous_ranges` 且 `over_target` 的 Core 硬拒状态；不在此另立独立或缩略核验清单）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
 2. **Roughcut 原生 `roughcut review` 页面（按需兜底）**：
    - 保留完整可用，仅在用户明确要求浏览器内直接拖选删移文字、网页内试听原片视频、或在浏览器中连续播放 Virtual Timeline 粗剪预览时按需启动。
 
