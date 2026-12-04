@@ -153,6 +153,9 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         "建设性张力",
         "PASS WITH POLISH",
         "后期精剪可选配料",
+        "已确认大纲必达核心节拍与 Brief 明确「必须保留」内容核验",
+        "书摘/信件原文叠压卡",
+        "Core `approve_draft` 会直接硬拒绝",
         "markdown_export",
         "transcripts/*.json",
     ):
@@ -171,13 +174,22 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         "精剪减法建议位",
         "PPT",
         "后期精剪可选配料",
+        "书摘/信件原文叠压卡",
+        "Brief 明确要求“必须保留”的内容及已确认大纲中的必达核心节拍",
+        "Core `approve_draft` 会硬拦截",
     ):
         assert phrase in editorial
 
     create_skill_md = (ROOT / "agent-skill" / "skills" / "create-roughcut" / "SKILL.md").read_text(
         encoding="utf-8"
     )
-    for phrase in ("预期最终成片时长", "粗剪目标时长", "精剪减法建议位", "脱纲盲捞"):
+    for phrase in (
+        "预期最终成片时长",
+        "粗剪目标时长",
+        "精剪减法建议位",
+        "脱纲盲捞",
+        "Core 初稿确认与粗剪生成仍以当前剪辑要求目标的 `+10%` 为硬上限",
+    ):
         assert phrase in create_skill_md
 
     perception = (SKILL_DIR / "references" / "scene-perception.md").read_text(encoding="utf-8")
@@ -185,7 +197,13 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         assert phrase in perception
 
     bridge = (SKILL_DIR / "references" / "roughcut-bridge.md").read_text(encoding="utf-8")
-    for phrase in ("duration_acceptance", "playback_groups()", "review_data.json", "[文本配音｜出处]"):
+    for phrase in (
+        "duration_acceptance",
+        "playback_groups()",
+        "review_data.json",
+        "[文本配音｜出处]",
+        "Core `approve_draft` 硬拒绝",
+    ):
         assert phrase in bridge
 
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
