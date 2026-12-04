@@ -44,7 +44,7 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
 - **A 类金矿先行、严禁 PPT 字幕补丁**：用 Pass 1 捞出的 A 类一手小事、低谷摩擦与态度锋芒撑起大纲主线，同一事实有 A 类具体经历绝不用 B/C 类概括句顶替；严禁用解释性字幕条糊逻辑断层，严格遵守三层素材红绿灯（🔴 禁编造与补拍/补采、🟢 粗剪正文立足已有实拍与原声、🔵 后期精剪辅助素材须显式挂标 `[后期精剪可选配料·非现有实拍]`）与缺陷采访诚实原则；
 - **分轨套尺与防碎切护栏**：严格区分 **① 信息口述（严查逻辑单轴、背景锚点、本人自述优先、先作品/证据后评价、闭合反转出点、上下文前后 1–2 段回看）** 与 **②–⑤ 现场动作/互动问答/情绪状态/指物演示（不按主谓宾硬删，重声画合体与临场节奏；L3 下统一遵循 `references/editorial-principles.md`「L3 现场保守保留统一口径」）**；自然口语整段保留，仅对严重绕圈啰嗦作克制段级跳接（单段原则上 ≤1–2 次、严禁孤句孤岛、跳接与重排后强制盲听连读防悬空指代）；
 - 删改、移动、替换任意段落时，立即回查新旧位置前后各 2 句及跨章伏笔回收；超长时优先砍独立支线、重复例证与空泛评价，附单必列 2–4 块不伤核心戏眼的「精剪减法建议位」；局部定向改稿严守导演点名的 mutable 范围，绝不擅自跨章扩改凑时长；
-- 核算精确时长配平（Step 3 前对齐 Core `playback_groups()` / `continuous_ranges` 与已录/未录解说口径预核算；Step 4 提交后以 Roughcut Core `duration_acceptance` 为唯一真值闭环，若导演已显式接受当前候选时长偏差则保留原样不再另起收敛子稿）。
+- 核算精确时长配平（Step 3 前对齐 Core `playback_groups()` / `continuous_ranges` 与已录/未录解说口径预核算；Step 4 提交后以 Roughcut Core `duration_acceptance` 为唯一真值闭环，若导演已显式接受当前候选的非阻塞时长偏差——仅限 `under_target` 或不含 `continuous_ranges` 且不触发 Core 拒绝确认的偏差——则保留原样不再另起收敛子稿；含 `continuous_ranges` 且超出 Brief `+10%` 的 `over_target` 候选仍会被 Core `approve_draft` 硬拒绝，须先配平或另行调整 Brief 粗剪目标）。
 
 ### Step 3｜零历史独立只读电视主编审片闭环（默认必跑，最多 2 轮收敛，支持无阻降级）
 按 `references/review-checklist.md` 执行：
@@ -96,7 +96,7 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
 
 当用户在对话中表示“确认初稿 / 确认台本 / 定版”时，**不需要强制打开老版 `roughcut review` 页面**，但调用 `workflow_action(approve_draft)` 前必须完成以下四项核验：
 
-1. 调用 `workflow_status` 确认当前仍是同一 `run_id`、处于 `draft_review`、`outline` 批准为 `current` 且存在 `draft_anchor_ref`；同时调用 `content_draft_read(candidate_id)` 确认候选 `status == "current"` 且 `confirmed_by_user == False`（多代改稿如 V3→V2→V1 若需预检祖先，可沿 `parent_draft_id` 向上 `content_draft_read` 校验至 `draft_anchor_ref.artifact_id`；权威的完整祖先链与逐代哈希校验由 Core `workflow_action(approve_draft)` 执行）；
+1. 调用 `workflow_status` 确认当前仍是同一 `run_id`、处于 `draft_review`、`outline` 批准为 `current` 且存在 `draft_anchor_ref`；同时调用 `content_draft_read(candidate_id)` 确认候选 `status == "current"`、`confirmed_by_user == False`，且未处于“含 `continuous_ranges` 且 `duration_acceptance.status == "over_target"`（超出 Brief `+10%`）”的 Core 硬拒状态（若处于该状态不得调用 `approve_draft`，须先配平回目标 `+10%` 内或重新确认粗剪目标后提交对应新候选；多代改稿如 V3→V2→V1 若需预检祖先，可沿 `parent_draft_id` 向上 `content_draft_read` 校验至 `draft_anchor_ref.artifact_id`；权威的完整祖先链与逐代哈希校验由 Core `workflow_action(approve_draft)` 执行）；
 2. 核对目标候选的 `artifact_id`、`schema_version`、`content_hash` 三元组与最近交付 `Roughcut / 台本` 绑定的 `receipt.mutation` `content_draft_ref` 完全一致；
 3. 确认各审阅端页头均已显示 `已保存` 且无未解决并发冲突，并读取该版本对应的实时存档状态文件（含单段与跨段 `endEntryId` / `entryIds` / `rangeLabel` 批注），确认无未处理的最新保存批注或残留旧草稿（若有，先列出请用户确认是否先改稿或明确忽略）；
 4. **防旧标签页误批**：核实用户明确确认了当前页头可见的 `version_label` / 短 `draft_id`（例如“确认 V2 定版”）；若用户只说了模糊的“确认/定版”且此前发生过同会话热切换，必须先复述最新版的 `version_label`、短 `draft_id`、精确时长与最新改动摘要，待用户明确确认该可见版本后，再传入精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 调用 `workflow_action(approve_draft)`。

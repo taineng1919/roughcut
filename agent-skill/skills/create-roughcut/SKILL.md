@@ -66,8 +66,7 @@ Core 初稿确认与粗剪生成仍以当前剪辑要求目标的 `+10%` 为硬�
 默认接受区间是含边界的 `target .. target + floor(target * 10 / 100)`，status 只能是
 `within_target`、`under_target` 或 `over_target`。actual 只信任当前候选 exact refs 的 Core
 duration truth，不用字数、自然语言、Agent 估算或另一套 timeline/UI 重算。
-under/over 是非阻塞 warning，但不得静默 approve/adopt：优先回到改稿路径；若用户明确接受保留
-under/over，必须回报 gap/偏差并记录这次显式接受。凡用户要求 `within_target` 而 status 未达到，
+under/over 在提交与回读阶段是非阻塞 warning，但不得静默 approve/adopt：优先回到改稿路径；若用户明确接受保留（仅限 `under_target` 或不含 `continuous_ranges` 且不触发 Core 确认拒绝的偏差），必须回报 gap/偏差并记录这次显式接受；对含 `continuous_ranges` 且超出当前剪辑要求目标 `+10%`（`over_target`）的候选，Core 会在确认初稿时硬拒绝，不得仅凭口头接受直接确认，须先配平回目标 `+10%` 内或重新确认剪辑要求的粗剪目标并提交对应新候选。凡用户要求 `within_target` 而 status 未达到，
 必须停止验收，不能用素材不足、Skill 摘要或自然语言声称满足目标。候选 stale 或 refs
 变化后停止旧 readback，重新读取当前 candidate；不得复用旧摘要或自动重放写入。
 如果用户明确声明 chronological、causal 或 progressive 要求（例如“按时间顺序”“先因后果”“先基础再步骤”，
@@ -315,7 +314,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    WorkflowRun 驱动的启动必须使用 `roughcut review <project> --run-id <run_id>`；该入口只读取
    指定的持久 run 并使用其 current exact bindings/candidate，禁止按 latest 或聊天记忆猜测。
 9. 向用户展示完整初稿后，只有获得该 exact candidate 的明确确认才重新读取
-   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致、确认各审阅端已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 直接调用 `workflow_action(approve_draft)`（由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
+   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致且未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态、确认各审阅端已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 直接调用 `workflow_action(approve_draft)`（由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
    confirmed child 和待审阅粗剪候选；动作后只读取 receipt/status，不再调用
    `content_draft_confirm` 或 `content_draft_propose`。初稿页按钮必须走同一 façade。
 10. 未录解说不阻塞：draft narration 经用户确认后由 Core 在粗剪候选中自动生成

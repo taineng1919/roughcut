@@ -92,8 +92,8 @@ Outline/candidate/blocks 重复 readback 必须确定性一致。candidate stale
    `target .. target + floor(target * 10 / 100)`，status 只能是 `within_target`、
    `under_target` 或 `over_target`。
    该摘要必须原样使用 Core 的 exact-ref duration truth；Skill 不按字数、自然语言、Agent 估算、
-   UI 重算或自己的 timeline 重算。`under_target`/`over_target` 只产生清楚的非阻塞 warning，但不得静默
-   approve/adopt：优先 revise；若用户明确接受保留，必须回报 gap/偏差并记录显式接受。要求
+   UI 重算或自己的 timeline 重算。`under_target`/`over_target` 在提交与回读阶段只产生清楚的非阻塞 warning，但不得静默
+   approve/adopt：优先 revise；若用户明确接受保留（仅限 `under_target` 或不含 `continuous_ranges` 且不触发 Core 拒绝确认的偏差），必须回报 gap/偏差并记录显式接受；对含 `continuous_ranges` 且超出当前 Brief 目标 `+10%`（`over_target`）的候选，Core 会在 `approve_draft` 时硬拒绝，不得仅凭口头接受调用 `approve_draft`，须先配平回目标 `+10%` 内或另行调整粗剪目标并提交新候选。要求
    `within_target` 而未满足时停止验收，不能声称满足目标。素材不足时必须明确报告 gap，不能把缺口静默写成满足目标。候选 stale 或 refs 变化后必须重新读取当前 candidate，丢弃旧摘要；页面刷新直接
    读取新的 current child，不得设计
    “查看新稿/继续当前稿”选择，不得自动确认初稿。

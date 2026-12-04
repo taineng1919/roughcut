@@ -211,6 +211,38 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         assert state_phrase in skill_md
 
 
+def test_cross_skill_continuous_over_target_and_overlay_whitelist_consistency() -> None:
+    """Verify no skill path allows verbal waiver of Core-rejected continuous over_target drafts or drifts on overlay cards."""
+    create_md = (ROOT / "agent-skill" / "skills" / "create-roughcut" / "SKILL.md").read_text(encoding="utf-8")
+    revise_md = (ROOT / "agent-skill" / "skills" / "revise-roughcut" / "SKILL.md").read_text(encoding="utf-8")
+    script_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    editorial_md = (SKILL_DIR / "references" / "editorial-principles.md").read_text(encoding="utf-8")
+    checklist_md = (SKILL_DIR / "references" / "review-checklist.md").read_text(encoding="utf-8")
+    bridge_md = (SKILL_DIR / "references" / "roughcut-bridge.md").read_text(encoding="utf-8")
+
+    # Every duration readback & approve_draft gate across create/revise/script/bridge must guard continuous_ranges + over_target
+    for label, text in (
+        ("create-roughcut", create_md),
+        ("revise-roughcut", revise_md),
+        ("script-roughcut", script_md),
+        ("review-checklist", checklist_md),
+        ("roughcut-bridge", bridge_md),
+    ):
+        assert "continuous_ranges" in text and "over_target" in text, f"{label} missing continuous_ranges over_target guard"
+        assert "仅限" in text or "硬拒绝" in text, f"{label} missing explicit non-blocking scope qualification"
+
+    # Both approve_draft entry checks (create-roughcut Step 9 & script-roughcut Section 3) must verify no continuous over_target block
+    assert "未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态" in create_md
+    assert '未处于“含 `continuous_ranges` 且 `duration_acceptance.status == "over_target"`' in script_md
+    assert "不可仅凭口头接受进入 `approve_draft`" in bridge_md
+    assert "不得仅凭口头接受调用 `approve_draft`" in revise_md
+
+    # Overlay subtitle whitelist must stay aligned across bridge, editorial, and chief-editor checklist (both quote & verified fact cards)
+    assert "原文卡/事实字卡" in bridge_md
+    for label, text in (("editorial-principles", editorial_md), ("review-checklist", checklist_md)):
+        assert "书摘/信件原文叠压卡与已核实事实字卡" in text, f"{label} drifted from bridge overlay whitelist"
+
+
 def test_render_review_page_binding_validation_and_escaping(tmp_path: Path) -> None:
     data = _sample_review_data()
     in_path = tmp_path / "review_data.json"
