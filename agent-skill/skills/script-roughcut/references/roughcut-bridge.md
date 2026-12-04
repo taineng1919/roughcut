@@ -66,7 +66,7 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
      - 默认监听本机 `127.0.0.1`（`--open` 自动拉起本机默认浏览器，零防火墙弹窗）；
      - 用户用自然语言要求局域网/另一台电脑打开时启用 `--lan` 双栈 `[::]`，配随机 `access_token`（仅 `start --lan` 单次 JSON stdout 返回 `authorized_mdns_url` 与 `authorized_lan_url` 供 Agent 直接在对话中交给控制机用户首次点击，访问后换发按 session 隔离的 `HttpOnly; SameSite=Strict` Cookie 并清掉地址栏 `?token=`；常规 `status`、`/api/health` 与全部日志严格脱敏不泄令牌；同会话 V1→V2 热切换自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`）；
      - 服务端基于单调递增 `state_revision` 与逐项 `baseRev` 执行无时钟依赖结构化合并，客户端以 `state_revision` 优先处理乱序响应并独立处理写入确认与冲突提示。
-   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本并通过四项绑定核验（`workflow_status` run/stage/outline 正常、`content_draft_read` 确认候选 `current` 且 `confirmed_by_user == False`、精确三元组与最新审阅页一致、各端均已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户明确确认可见版本号）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
+   - **对话批准直通 `approve_draft`**：当导演明确确认当前可见版本，且逐项通过 script-roughcut 主文档第三节「导演对话批准初稿前的四项核验」唯一权威清单（包括确认候选未处于含 `continuous_ranges` 且 `over_target` 的 Core 硬拒状态；不在此另立独立或缩略核验清单）后，Agent 直接传入精确三元组调用 `workflow_action(approve_draft)`，由 Core 内 `_draft_ancestry` 执行权威完整祖先链校验，**不再强制拉起老版 `roughcut review` 页面**。
 2. **Roughcut 原生 `roughcut review` 页面（按需兜底）**：
    - 保留完整可用，仅在用户明确要求浏览器内直接拖选删移文字、网页内试听原片视频、或在浏览器中连续播放 Virtual Timeline 粗剪预览时按需启动。
 

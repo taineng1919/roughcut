@@ -231,10 +231,14 @@ def test_cross_skill_continuous_over_target_and_overlay_whitelist_consistency() 
         assert "continuous_ranges" in text and "over_target" in text, f"{label} missing continuous_ranges over_target guard"
         assert "仅限" in text or "硬拒绝" in text, f"{label} missing explicit non-blocking scope qualification"
 
-    # Both approve_draft entry checks (create-roughcut Step 9 & script-roughcut Section 3) must verify no continuous over_target block
+    # Both approve_draft entry checks (create-roughcut Step 9, script-roughcut Section 3, and bridge section 3) must verify no continuous over_target block
     assert "未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态" in create_md
     assert '未处于“含 `continuous_ranges` 且 `duration_acceptance.status == "over_target"`' in script_md
     assert "不可仅凭口头接受进入 `approve_draft`" in bridge_md
+    bridge_approve_lines = [line for line in bridge_md.splitlines() if "对话批准直通 `approve_draft`" in line]
+    assert len(bridge_approve_lines) == 1
+    assert "script-roughcut 主文档第三节" in bridge_approve_lines[0]
+    assert "含 `continuous_ranges` 且 `over_target` 的 Core 硬拒状态" in bridge_approve_lines[0]
     assert "不得仅凭口头接受调用 `approve_draft`" in revise_md
 
     # Overlay subtitle whitelist must stay aligned across bridge, editorial, and chief-editor checklist (both quote & verified fact cards)
