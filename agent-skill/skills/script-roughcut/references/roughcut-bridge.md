@@ -37,10 +37,10 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
   - 每次 `workflow_action(submit_draft)` 完成后，**必须从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组字段构建 `content_draft_ref`**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿）；
   - 随即调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`（`target_duration_ticks`、`actual_duration_ticks`、`delta_ticks`、`status`、`accepted_upper_bound_ticks`）、`status` 与 `confirmed_by_user`（`content_draft_read` 校验候选自身与直系父稿），若大纲存在用户显式顺序要求，同步完成 explicit order acceptance 检查。
 - **如实三态交付回执**：每次向用户交付初稿或改稿时，摘要顶部必须固定输出三态之一（严禁伪造 `已通过`）：
-  - `独立评审：已通过（模型 / 第 N 轮，修复 X 处 P0）`
-  - `独立评审：已执行·待导演拍板（模型 / 已完成 2 轮，剩余 M 处待决或未通过项：<逐条列出选项与风险>）`
+  - `独立评审：已通过（模型 / 第 N 轮，结论 PASS 或 PASS WITH POLISH，已处理 X 处硬伤/主编升级项）`
+  - `独立评审：已执行·待导演拍板（模型 / 已完成 2 轮，剩余 M 处建设性张力或未通过项：<逐条列出选项与风险>）`
   - `独立评审：已跳过（原因：用户明确要求跳过 / 单处零星微调 / 当前宿主不支持独立子代理）`
-- **严禁越权跨越门禁**：审阅页交付或独立终审 `PASS` 均**不等于**导演批准初稿，严禁自动调用 `approve_draft`、`adopt_roughcut` 或导出动作。
+- **严禁越权跨越门禁**：审阅页交付或独立终审 `PASS` / `PASS WITH POLISH` 均**不等于**导演批准初稿，严禁自动调用 `approve_draft`、`adopt_roughcut` 或导出动作。
 
 ---
 

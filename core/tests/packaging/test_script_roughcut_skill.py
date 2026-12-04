@@ -146,17 +146,39 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         "review_package.md",
         "最多 2 轮",
         "不支持独立子代理",
+        "防跑崩硬底线",
+        "反代码审计",
         "反过度清洗",
-        "P0-G",
-        "P0-H",
+        "三棱镜",
+        "建设性张力",
+        "PASS WITH POLISH",
+        "后期精剪可选配料",
         "markdown_export",
         "transcripts/*.json",
     ):
         assert phrase in checklist
 
     editorial = (SKILL_DIR / "references" / "editorial-principles.md").read_text(encoding="utf-8")
-    for phrase in ("采访", "现场", "五类功能", "L3", "邻域", "跨章", "事实分歧"):
+    for phrase in (
+        "采访",
+        "现场",
+        "五类功能",
+        "L3",
+        "邻域",
+        "跨章",
+        "事实分歧",
+        "脱纲盲捞",
+        "精剪减法建议位",
+        "PPT",
+        "后期精剪可选配料",
+    ):
         assert phrase in editorial
+
+    create_skill_md = (ROOT / "agent-skill" / "skills" / "create-roughcut" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for phrase in ("预期最终成片时长", "粗剪目标时长", "精剪减法建议位", "脱纲盲捞"):
+        assert phrase in create_skill_md
 
     perception = (SKILL_DIR / "references" / "scene-perception.md").read_text(encoding="utf-8")
     for phrase in ("多机位联合可用性", "--aux", "--aux-start", "manifest_path", "L1", "L2", "L3"):

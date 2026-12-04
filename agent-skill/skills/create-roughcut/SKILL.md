@@ -50,7 +50,10 @@ starts after `roughcut-basics` has established the user-confirmed source scope.
 主题表示具体内容主题，成片类型表示作品类型，两者不能互相替代。Agent 读取完整授权文稿后可以先给出
 1–3 个主题建议；用户确认后，剪辑要求中的主题必须保存为用户最终确认的具体主题。
 先提供推荐方案，用户可修改选项。目标时长是粗剪下限：默认范围为目标时长至目标时长 +10%，
-可选宽松范围至 +20%；不得生成短于目标的粗剪。真实可用内容不足时先报告缺口，不能填充、虚构
+可选宽松范围至 +20%；不得生成短于目标的粗剪。若用户希望首稿采用“宽进后删”（把更多鲜活同期声带进粗剪或后期精剪再做减法），
+在确认剪辑要求时应主动区分「预期最终成片时长」与写入本次剪辑要求的「粗剪目标时长」
+（例如预期成片 12 分钟，经用户确认后可将粗剪目标设为约 14 分钟，由 Core 默认 `+10%` 接受区间保护粗剪上限，
+并在初稿附单提供可整块拿掉的精剪减法建议位，确保确认初稿与导出一路绿灯）。真实可用内容不足时先报告缺口，不能填充、虚构
 或机械重复；不修改剪辑要求结构或既有软目标校验器。先回读剪辑要求摘要，只整理用户输入、Agent
 建议项和仍待说明的事实缺口；不在这里提前提出开头、主体、结尾或大纲。等待用户确认后才保存剪辑
 要求；在这次确认前不生成剪辑方案、不采用粗剪、也不正式导出。
@@ -263,7 +266,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    完整状态回报后直接以新的 action ID 调用 `workflow_action(approve_outline)`，不得再问“请确认这个
    大纲”；若有实质变化则仍展示变化并等待确认。`submit_outline` 与 `approve_outline` 始终使用不同且
    保留的 action ID；这次 directed approval 只跨 Outline gate，不得跨初稿确认、粗剪采用或正式导出。
-7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接与采访/现场识材分轨 → 现场类按需多机位 L1/L2/L3 画面感知，采访默认跳过、纯文本宿主无阻降级 → 按五类分轨尺编排与防断层 → 零历史只读独立终审，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
+7. 大纲批准后、调用 `workflow_action(submit_draft)` 之前，默认按 `script-roughcut` 软护栏执行成稿编排（大纲交接、Pass 1 脱纲盲捞三色金矿与采访/现场识材分轨 → 现场类按需多机位 L1/L2/L3 画面感知，采访默认跳过、纯文本宿主无阻降级 → Pass 2 金矿撑骨、五类分轨编排、防碎切与去 PPT 字幕补丁 → 零历史只读电视主编独立审片，最多 2 轮收敛；若用户明确跳过、轻量微调或当前宿主不支持独立子代理则诚实降级并在交付顶部如实输出三态评审回执，绝不在 Core 增加硬门）。保留用户明确的 `order_requirement`（未明确则固定为 `none`），才使用完整有序 blocks、精确 bindings、Brief ref 与 `context_hash`
    调用 `workflow_action(submit_draft)`，**并从本次提交返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组 `{artifact_id, schema_version, content_hash}`**（切勿拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 覆盖 V2/V3 修订子稿），然后调用 `content_draft_read` 读回完整候选和
    `duration_acceptance`。在向用户回读或调用 `workflow_action(approve_draft)` 前，必须以当前 approved
    Outline 的 `required_content_coverage.evidence_refs` 重建上面的临时 checklist，并建立 section/content
