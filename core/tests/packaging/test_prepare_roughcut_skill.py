@@ -254,6 +254,15 @@ def test_prepare_roughcut_open_source_sanitization_and_html_contract() -> None:
     assert "nearbySidecar" in html
     assert "xml|metadata|sidecars?" in html
     assert "进入 Roughcut 粗剪起请勿再手动重命名或移动硬盘中的原素材文件" in html
+    assert "严禁额外要求用户“先备份/拷贝原素材”" in html
+    assert "aborted_no_changes" in html
+    assert "in_progress" in html
+
+    skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    assert "严禁额外要求用户“先备份/拷贝原素材”" in skill_md
+    assert "aborted_no_changes" in skill_md
+    assert "in_progress" in skill_md
+    assert "--confirm-no-external-refs" in skill_md
 
 
 def test_inspect_path_containment_sidecars_and_external_project_guard(tmp_path: Path) -> None:

@@ -572,17 +572,154 @@
     };
   }
 
-  // Normalized document-ordered dual-end DOM segment resolution (Text-node safe)
+  // Normalized document-ordered DOM body-text intersection resolution (Text-node & spillover safe)
   function resolveSelectionAudioRange(sel, entriesById) {
     if (!sel || typeof sel.rangeCount !== 'number' || sel.rangeCount < 1) return null;
-    const text = String(sel).trim();
-    if (!text) return null;
+    const rawText = String(sel).trim();
+    if (!rawText) return null;
     const range = typeof sel.getRangeAt === 'function' ? sel.getRangeAt(0) : null;
     if (!range || range.collapsed) return null;
     const toEl = node => (node ? (node.nodeType === 1 ? node : node.parentElement) : null);
     const startEl = toEl(range.startContainer);
     const endEl = toEl(range.endContainer);
     if (!startEl || !endEl) return null;
+
+    // Unified real-DOM path: intersect range strictly with non-empty body text nodes inside #script
+    const scriptEl = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+      ? document.getElementById('script')
+      : null;
+    const hasRealDomRange = Boolean(
+      scriptEl
+      && typeof document.createTreeWalker === 'function'
+      && typeof document.createRange === 'function'
+      && typeof Range !== 'undefined'
+      && typeof range.compareBoundaryPoints === 'function'
+      && typeof NodeFilter !== 'undefined'
+      && typeof scriptEl.querySelectorAll === 'function'
+    );
+    if (hasRealDomRange) {
+      const mainEl = typeof document.getElementById === 'function' ? document.getElementById('main') : null;
+      const inChrome = el => Boolean(
+        el
+        && typeof el.closest === 'function'
+        && el.closest('header, nav, aside, .float-bar, .toast, .iframe-banner')
+      );
+      if (mainEl && typeof mainEl.contains === 'function') {
+        const startInMain = mainEl.contains(startEl);
+        const endInMain = mainEl.contains(endEl);
+        // Ignore whole-page Ctrl/Cmd+A or selections starting/ending purely outside #main
+        if (!startInMain && !endInMain) return null;
+        if (!startInMain && inChrome(startEl)) return null;
+      }
+
+      const hitCardIds = [];
+      const hitCardSet = new Set();
+      const segIndicesByCard = new Map();
+      const blockChunks = [];
+      let currentBlock = null;
+      let currentChunk = '';
+      const clipped = document.createRange();
+      const walker = document.createTreeWalker(scriptEl, NodeFilter.SHOW_TEXT);
+      let tn = walker.nextNode();
+      while (tn) {
+        const val = tn.nodeValue || '';
+        if (val.length > 0) {
+          const parentEl = tn.parentElement;
+          const bodyEl = parentEl && typeof parentEl.closest === 'function'
+            ? parentEl.closest('.turn-txt, .p-text')
+            : null;
+          const cardEl = bodyEl && typeof bodyEl.closest === 'function'
+            ? bodyEl.closest('.entry-card[data-id]')
+            : null;
+          const cardId = cardEl && cardEl.dataset ? cardEl.dataset.id : '';
+          if (bodyEl && cardId) {
+            let cmpStartToEnd = 1;
+            let cmpEndToStart = -1;
+            let cmpStartToStart = 0;
+            let cmpEndToEnd = 0;
+            let cmpOk = true;
+            try {
+              clipped.selectNodeContents(tn);
+              // DOM spec: START_TO_END compares range.end vs clipped.start (<= 0 => range ends at/before tn start)
+              cmpStartToEnd = range.compareBoundaryPoints(Range.START_TO_END, clipped);
+              if (cmpStartToEnd <= 0) break;
+              // DOM spec: END_TO_START compares range.start vs clipped.end (>= 0 => range starts at/after tn end)
+              cmpEndToStart = range.compareBoundaryPoints(Range.END_TO_START, clipped);
+              if (cmpEndToStart >= 0) {
+                tn = walker.nextNode();
+                continue;
+              }
+              cmpStartToStart = range.compareBoundaryPoints(Range.START_TO_START, clipped);
+              cmpEndToEnd = range.compareBoundaryPoints(Range.END_TO_END, clipped);
+            } catch (_) {
+              cmpOk = false;
+            }
+            if (cmpOk) {
+              try {
+                if (cmpStartToStart > 0) clipped.setStart(range.startContainer, range.startOffset);
+                if (cmpEndToEnd < 0) clipped.setEnd(range.endContainer, range.endOffset);
+                const piece = clipped.toString();
+                if (piece.length > 0) {
+                  if (bodyEl !== currentBlock) {
+                    if (currentChunk) blockChunks.push(currentChunk);
+                    currentBlock = bodyEl;
+                    currentChunk = piece;
+                  } else {
+                    currentChunk += piece;
+                  }
+                  if (!hitCardSet.has(cardId)) {
+                    hitCardSet.add(cardId);
+                    hitCardIds.push(cardId);
+                  }
+                  const segEl = parentEl.closest('[data-seg-idx]');
+                  if (segEl && segEl.dataset && segEl.dataset.segIdx != null && segEl.dataset.segIdx !== '') {
+                    const segNum = Number(segEl.dataset.segIdx);
+                    if (!segIndicesByCard.has(cardId)) segIndicesByCard.set(cardId, []);
+                    segIndicesByCard.get(cardId).push(segNum);
+                  }
+                }
+              } catch (_) {}
+            }
+          }
+        }
+        tn = walker.nextNode();
+      }
+      if (currentChunk) blockChunks.push(currentChunk);
+      const cleanText = blockChunks.join('\n').trim();
+      if (!hitCardIds.length || !cleanText) return null;
+      if (hitCardIds.length > 1) {
+        return {
+          sameCard: false,
+          entryId: hitCardIds[0],
+          endEntryId: hitCardIds[hitCardIds.length - 1],
+          text: cleanText,
+          audioRange: null,
+        };
+      }
+      const entryId = hitCardIds[0];
+      const entry = entriesById ? entriesById[entryId] : null;
+      const segs = entry && Array.isArray(entry.audioSegments) ? entry.audioSegments : [];
+      if (!segs.length || (entry && entry.nonContiguousAudio)) {
+        return { sameCard: true, entryId, text: cleanText, audioRange: null };
+      }
+      const rawIndices = segIndicesByCard.get(entryId) || [];
+      const validIdx = rawIndices.filter(i => Number.isInteger(i) && i >= 0 && i < segs.length);
+      if (!validIdx.length) {
+        return { sameCard: true, entryId, text: cleanText, audioRange: null };
+      }
+      const minIdx = Math.min(...validIdx);
+      const maxIdx = Math.max(...validIdx);
+      return {
+        sameCard: true,
+        entryId,
+        text: cleanText,
+        minIdx,
+        maxIdx,
+        audioRange: [segs[minIdx].startSeconds, segs[maxIdx].endSeconds],
+      };
+    }
+
+    // Minimal-mock compatibility path (standalone Node VM unit tests without real DOM Range APIs)
     const startCard = typeof startEl.closest === 'function' ? startEl.closest('.entry-card[data-id]') : null;
     const endCard = typeof endEl.closest === 'function' ? endEl.closest('.entry-card[data-id]') : null;
     if (!startCard || !endCard) return null;
@@ -590,7 +727,7 @@
     const endId = endCard.dataset ? endCard.dataset.id : '';
     if (!startId || !endId) return null;
     if (startCard !== endCard) {
-      return { sameCard: false, entryId: startId, endEntryId: endId, text, audioRange: null };
+      return { sameCard: false, entryId: startId, endEntryId: endId, text: rawText, audioRange: null };
     }
     const inStartBody = typeof startEl.closest === 'function' ? startEl.closest('.turn-txt, .p-text') : null;
     const inEndBody = typeof endEl.closest === 'function' ? endEl.closest('.turn-txt, .p-text') : null;
@@ -600,7 +737,7 @@
     const entry = entriesById ? entriesById[entryId] : null;
     const segs = entry && Array.isArray(entry.audioSegments) ? entry.audioSegments : [];
     if (!segs.length || (entry && entry.nonContiguousAudio)) {
-      return { sameCard: true, entryId, text, audioRange: null };
+      return { sameCard: true, entryId, text: rawText, audioRange: null };
     }
 
     const indices = [];
@@ -627,14 +764,14 @@
     }
     const validIdx = indices.filter(i => Number.isInteger(i) && i >= 0 && i < segs.length);
     if (!validIdx.length) {
-      return { sameCard: true, entryId, text, audioRange: null };
+      return { sameCard: true, entryId, text: rawText, audioRange: null };
     }
     const minIdx = Math.min(...validIdx);
     const maxIdx = Math.max(...validIdx);
     return {
       sameCard: true,
       entryId,
-      text,
+      text: rawText,
       minIdx,
       maxIdx,
       audioRange: [segs[minIdx].startSeconds, segs[maxIdx].endSeconds],
@@ -827,6 +964,11 @@
   let noteComposing = false;
   let editingId = null;
   let pendingQuote = '';
+  let pendingQuoteAuto = false;
+  let suppressAutoQuoteKey = '';
+  let pendingScriptRerender = false;
+  let lastPointerDownInAside = false;
+  let pointerSelecting = false;
   let curCh = sections.length ? sections[0].id : '';
   let lastDeleted = null;
 
@@ -1074,7 +1216,7 @@
     audioEnabled = false;
     stopPlayer();
     updateHeaderSaveState();
-    renderScript(false);
+    if (!syncAudioControlsInPlace()) renderScript(false);
     toast('台本已更新到新版本，请刷新页面');
   }
 
@@ -1351,6 +1493,122 @@
     return `<div class="p-text">${highlightText(e.text)}</div>`;
   }
 
+  function playerHTML(e) {
+    const b = clipBounds(e);
+    if (!b) return '';
+    const dur = Math.max(0.1, b.end - b.start);
+    const subL = ((b.coreStart - b.start) / dur * 100).toFixed(2);
+    const subW = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2);
+    return `<div class="player" id="pl-${esc(e.id)}" data-pid="${esc(e.id)}">
+        <button type="button" class="pl-btn" data-toggle="${esc(e.id)}" title="播放 / 暂停（空格）">${ICON_BOTH}</button>
+        <span class="pl-cur">${mmss1(b.start)}</span>
+        <span class="pl-track" data-track="${esc(e.id)}" title="点击或拖动跳转，← → 进退 2 秒"><span class="pl-bar"><span class="pl-sub" style="left:${subL}%;width:${subW}%"></span><span class="pl-fill"></span></span></span>
+        <span class="pl-end">${mmss1(b.end)}</span>
+        <span class="pl-tag">含前后 2s</span>
+      </div>`;
+  }
+
+  function syncAudioControlsInPlace() {
+    if (typeof document.querySelectorAll !== 'function') return false;
+    const domCards = [...document.querySelectorAll('.entry-card[data-id]')];
+    if (!domCards.length) return false;
+    for (const card of domCards) {
+      const id = card.dataset && card.dataset.id;
+      const e = E(id);
+      if (!e) continue;
+      const playable = canPlayEntry(e);
+      const existingPlayer = typeof card.querySelector === 'function' ? card.querySelector('.player') : null;
+      let detail = typeof card.querySelector === 'function' ? card.querySelector('.p-detail') : null;
+      if (playable) {
+        if (!existingPlayer) {
+          const pHtml = playerHTML(e);
+          if (pHtml) {
+            if (!detail && typeof document.createElement === 'function') {
+              detail = document.createElement('div');
+              detail.className = 'p-detail';
+              card.appendChild(detail);
+            }
+            if (detail && typeof detail.insertAdjacentHTML === 'function') {
+              detail.insertAdjacentHTML('afterbegin', pHtml);
+            }
+          }
+        }
+      } else if (existingPlayer && typeof existingPlayer.remove === 'function') {
+        existingPlayer.remove();
+        if (detail && detail.children && !detail.children.length && typeof detail.remove === 'function') {
+          detail.remove();
+        }
+      }
+      if (typeof card.querySelectorAll === 'function') {
+        for (const ln of card.querySelectorAll('.orig .ln')) {
+          if (ln && ln.classList) ln.classList.toggle('playable', playable);
+        }
+      }
+    }
+    if (player) syncPlayerUI();
+    return true;
+  }
+
+  function hasLiveScriptSelection() {
+    const sel = typeof getSelection === 'function' ? getSelection() : null;
+    if (!sel || typeof sel.rangeCount !== 'number' || sel.rangeCount < 1) return false;
+    const range = typeof sel.getRangeAt === 'function' ? sel.getRangeAt(0) : null;
+    if (!range || range.collapsed) return false;
+    const scriptEl = $('script');
+    if (!scriptEl || typeof scriptEl.contains !== 'function') return false;
+    const toEl = n => (n ? (n.nodeType === 1 ? n : n.parentElement) : null);
+    const sEl = toEl(range.startContainer);
+    const eEl = toEl(range.endContainer);
+    return Boolean((sEl && scriptEl.contains(sEl)) || (eEl && scriptEl.contains(eEl)));
+  }
+
+  function flushPendingScriptRerender() {
+    if (!pendingScriptRerender) return;
+    pendingScriptRerender = false;
+    renderScript(false);
+  }
+
+  function syncScriptBadgesInPlace() {
+    if (typeof document.querySelectorAll !== 'function') return false;
+    const domCards = [...document.querySelectorAll('.entry-card[data-id]')];
+    if (!domCards.length) return false;
+    const desiredIds = entries.filter(visible).map(e => e.id);
+    const mountedIds = domCards.map(el => el.dataset && el.dataset.id);
+    const listMatches = desiredIds.length === mountedIds.length && desiredIds.every((id, i) => id === mountedIds[i]);
+    if (!listMatches) {
+      if (hasLiveScriptSelection()) {
+        pendingScriptRerender = true;
+      } else {
+        pendingScriptRerender = false;
+        renderScript(false);
+        return true;
+      }
+    } else {
+      pendingScriptRerender = false;
+    }
+    for (const card of domCards) {
+      const id = card.dataset && card.dataset.id;
+      const n = notesOn(id).length;
+      if (card.classList) card.classList.toggle('has-note', n > 0);
+      const right = typeof card.querySelector === 'function' ? card.querySelector('.p-right') : null;
+      if (!right) continue;
+      const badge = typeof right.querySelector === 'function' ? right.querySelector('.p-notes') : null;
+      if (n > 0) {
+        const badgeHtml = `${ICON_NOTE}${n}`;
+        if (badge) {
+          badge.title = `${n} 条${NOUN}`;
+          if (badge.innerHTML !== badgeHtml) badge.innerHTML = badgeHtml;
+        } else if (typeof right.insertAdjacentHTML === 'function') {
+          right.insertAdjacentHTML('afterbegin', `<span class="p-notes" title="${n} 条${NOUN}">${badgeHtml}</span>`);
+        }
+      } else if (badge && typeof badge.remove === 'function') {
+        badge.remove();
+      }
+    }
+    if (audioEnabled) syncAudioControlsInPlace();
+    return true;
+  }
+
   function cardHTML(e) {
     const s = srcInfo(e);
     const n = notesOn(e.id).length;
@@ -1364,17 +1622,7 @@
     let detailParts = '';
     const playable = canPlayEntry(e);
     if (playable) {
-      const b = clipBounds(e);
-      const dur = Math.max(0.1, b.end - b.start);
-      const subL = ((b.coreStart - b.start) / dur * 100).toFixed(2);
-      const subW = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2);
-      detailParts += `<div class="player" id="pl-${esc(e.id)}" data-pid="${esc(e.id)}">
-        <button type="button" class="pl-btn" data-toggle="${esc(e.id)}" title="播放 / 暂停（空格）">${ICON_BOTH}</button>
-        <span class="pl-cur">${mmss1(b.start)}</span>
-        <span class="pl-track" data-track="${esc(e.id)}" title="点击或拖动跳转，← → 进退 2 秒"><span class="pl-bar"><span class="pl-sub" style="left:${subL}%;width:${subW}%"></span><span class="pl-fill"></span></span></span>
-        <span class="pl-end">${mmss1(b.end)}</span>
-        <span class="pl-tag">含前后 2s</span>
-      </div>`;
+      detailParts += playerHTML(e);
     }
     const origBtn = e.fullSourceText
       ? `<button type="button" class="d-orig-btn" data-orig="${esc(e.id)}">展开原始转录上下文</button>`
@@ -1817,14 +2065,7 @@
     if (t.scrollHeight) t.style.height = t.scrollHeight + 'px';
   }
 
-  function renderAside(focusNew) {
-    const box = $('asideBody');
-    if (!box) return;
-    const r = selRange();
-    if (!r) {
-      box.innerHTML = `<div class="empty-state"><b>点击中间任意段落开始${NOUN}</b>每段可写多条${NOUN}，边写边保存。<br>按住 <kbd>Shift</kbd> 点另一段可框选多段一起${NOUN}。<br>划选台词可「听选区」或「引用到${NOUN}」。<br>快捷键：<kbd>↑</kbd> <kbd>↓</kbd> 换段 · <kbd>空格</kbd> 播停 · <kbd>←</kbd> <kbd>→</kbd> 进退 2s</div>`;
-      return;
-    }
+  function computeAsideData(r) {
     const single = r[0] === r[1];
     const e0 = E(r[0]);
     const e1 = E(r[1]);
@@ -1846,7 +2087,6 @@
       sub = `${s0 ? `第${chNum(s0.id)}章` : ''}${e0.subTitle ? ' · ' + esc(e0.subTitle) : ''}${e1.subId && e1.subId !== e0.subId ? ' → ' + esc(e1.subTitle || e1.subId) : ''}`;
       list = comments.filter(n => n.entryId === r[0] && (n.endEntryId || n.entryId) === r[1]);
     }
-
     const shown = new Set(list.map(n => n.id));
     const others = comments
       .filter(n => {
@@ -1854,21 +2094,52 @@
         return ent && e0 && ent.chapter === e0.chapter && !shown.has(n.id);
       })
       .sort((x, y) => (IDX.get(x.entryId) ?? 0) - (IDX.get(y.entryId) ?? 0));
+    const noteCntText = list.length ? `${list.length} 条 · 点文字可直接修改` : (single ? '' : '会同时标在这几段上');
+    const othersHtml = others.length ? others.map(n => {
+      const ent = E(n.entryId);
+      const subHead = ent && ent.subTitle ? ent.subTitle.split(' ')[0] : '';
+      return `<button type="button" class="other" data-go="${esc(n.id)}"><div class="o-where">${esc(n.rangeLabel || rangeLabelFor(n.entryId, n.endEntryId))}${subHead ? ' · ' + esc(subHead) : ''}</div><div class="o-text">${esc(n.text)}</div></button>`;
+    }).join('') : `<div class="o-empty">本章其他段落还没有${NOUN}</div>`;
+    return { single, s0, title, sub, list, others, noteCntText, othersHtml };
+  }
+
+  function syncAsideListsInPlace() {
+    const box = $('asideBody');
+    const r = selRange();
+    if (!box || !r || typeof box.querySelector !== 'function') return false;
+    const noteList = box.querySelector('#noteList');
+    const otherList = box.querySelector('#otherNotesList');
+    if (!noteList || !otherList) return false;
+    const d = computeAsideData(r);
+    noteList.innerHTML = d.list.map(n => noteHTML(n, d.single)).join('');
+    const noteCnt = box.querySelector('#noteCnt');
+    if (noteCnt) noteCnt.textContent = d.noteCntText;
+    const otherCnt = box.querySelector('#otherNotesCnt');
+    if (otherCnt) otherCnt.textContent = `${d.others.length} 条`;
+    otherList.innerHTML = d.othersHtml;
+    return true;
+  }
+
+  function renderAside(focusNew) {
+    const box = $('asideBody');
+    if (!box) return;
+    const r = selRange();
+    if (!r) {
+      box.innerHTML = `<div class="empty-state"><b>点击中间任意段落开始${NOUN}</b>每段可写多条${NOUN}，边写边保存。<br>按住 <kbd>Shift</kbd> 点另一段可框选多段一起${NOUN}。<br>划选台词可直接在右侧引用${NOUN}，也可点击浮条「听选区」。<br>快捷键：<kbd>↑</kbd> <kbd>↓</kbd> 换段 · <kbd>空格</kbd> 播停 · <kbd>←</kbd> <kbd>→</kbd> 进退 2s</div>`;
+      return;
+    }
+    const { single, s0, title, sub, list, others, noteCntText, othersHtml } = computeAsideData(r);
 
     box.innerHTML = `
       <div><div class="ctx-title">${title}</div><div class="ctx-sub">${sub}</div></div>
       <div>
-        <div class="sec-h">${single ? `本段${NOUN}` : `这个范围的${NOUN}`} <span id="noteCnt">${list.length ? `${list.length} 条 · 点文字可直接修改` : (single ? '' : '会同时标在这几段上')}</span></div>
+        <div class="sec-h">${single ? `本段${NOUN}` : `这个范围的${NOUN}`} <span id="noteCnt">${noteCntText}</span></div>
         <div id="noteList">${list.map(n => noteHTML(n, single)).join('')}</div>
         ${newNoteHTML()}
       </div>
       <div>
-        <div class="sec-h">${s0 ? `第${chNum(s0.id)}章的其他${NOUN}` : `本章其他${NOUN}`} <span>${others.length} 条</span></div>
-        ${others.length ? others.map(n => {
-          const ent = E(n.entryId);
-          const subHead = ent && ent.subTitle ? ent.subTitle.split(' ')[0] : '';
-          return `<button type="button" class="other" data-go="${esc(n.id)}"><div class="o-where">${esc(n.rangeLabel || rangeLabelFor(n.entryId, n.endEntryId))}${subHead ? ' · ' + esc(subHead) : ''}</div><div class="o-text">${esc(n.text)}</div></button>`;
-        }).join('') : `<div class="o-empty">本章其他段落还没有${NOUN}</div>`}
+        <div class="sec-h">${s0 ? `第${chNum(s0.id)}章的其他${NOUN}` : `本章其他${NOUN}`} <span id="otherNotesCnt">${others.length} 条</span></div>
+        <div id="otherNotesList">${othersHtml}</div>
       </div>`;
 
     const ed = typeof box.querySelector === 'function' ? box.querySelector('.n-edit[data-edit]') : null;
@@ -1881,16 +2152,56 @@
     }
   }
 
+  function syncSelectedCardsInPlace(a, b) {
+    const nextB = b || a;
+    const changed = selA !== a || selB !== nextB;
+    selA = a;
+    selB = nextB;
+    liveSelRange = null;
+    if (!selA || selA !== selB || (player && player.id !== selA)) stopPlayer();
+    if (changed && typeof document.querySelectorAll === 'function') {
+      const domCards = document.querySelectorAll('.entry-card[data-id]');
+      const singleNow = isSingle();
+      for (const el of domCards) {
+        const id = el.dataset && el.dataset.id;
+        if (!id || !el.classList) continue;
+        el.classList.toggle('sel', inSel(id));
+        el.classList.toggle('single', singleNow && selA === id);
+      }
+    }
+    return changed;
+  }
+
   function setSel(a, b, scrollTo) {
     const before = selRange() ? idsBetween(...selRange()) : [];
     selA = a;
     selB = b || a;
     editingId = null;
     pendingQuote = '';
+    pendingQuoteAuto = false;
+    suppressAutoQuoteKey = '';
     liveSelRange = null;
     const after = selRange() ? idsBetween(...selRange()) : [];
     if (!a || a !== selB || (player && player.id !== a)) stopPlayer();
-    refreshCards([...new Set([...before, ...after])]);
+    if (pendingScriptRerender) {
+      flushPendingScriptRerender();
+    } else if (typeof document.querySelectorAll === 'function') {
+      const domCards = document.querySelectorAll('.entry-card[data-id]');
+      if (domCards && domCards.length) {
+        const singleNow = isSingle();
+        for (const el of domCards) {
+          const id = el.dataset && el.dataset.id;
+          if (!id || !el.classList) continue;
+          el.classList.toggle('sel', inSel(id));
+          el.classList.toggle('single', singleNow && selA === id);
+        }
+        if (audioEnabled) syncAudioControlsInPlace();
+      } else {
+        refreshCards([...new Set([...before, ...after])]);
+      }
+    } else {
+      refreshCards([...new Set([...before, ...after])]);
+    }
     if (scrollTo && typeof document.querySelector === 'function') {
       const el = document.querySelector(`.entry-card[data-id="${scrollTo}"]`);
       if (el && typeof el.scrollIntoView === 'function') {
@@ -2152,8 +2463,20 @@
     renderConflictBanner();
     renderLegacyDraftBanner();
     renderNav();
-    renderScript(false);
-    if (!editingId && !noteComposing) renderAside(false);
+    if (!syncScriptBadgesInPlace()) renderScript(false);
+    if (!editingId && !noteComposing) {
+      const newTextEl = $('newText');
+      const keepNewNoteAlive = Boolean(
+        newTextEl
+        && (
+          (typeof document !== 'undefined' && document.activeElement === newTextEl)
+          || String(newTextEl.value || '').length > 0
+        )
+      );
+      if (!keepNewNoteAlive || !syncAsideListsInPlace()) {
+        renderAside(false);
+      }
+    }
   }
 
   function applyAuthoritativeSnapshot(remoteState, reqSeq) {
@@ -2441,7 +2764,15 @@
         dl.style.display = '';
         dl.download = DATA.download_filename || `${safeFileStem(DATA.title)}_台本.html`;
       }
-      if (audioEnabled && isSingle()) refreshCards([selA]);
+      if (audioEnabled) {
+        if (!syncAudioControlsInPlace() && isSingle()) refreshCards([selA]);
+        if (fb && fb.classList && fb.classList.contains('show') && activeFloatSelection) {
+          const e = E(activeFloatSelection.entryId);
+          const canPlaySeg = Boolean(activeFloatSelection.sameCard && e && canPlayEntry(e) && activeFloatSelection.audioRange);
+          if ($('fbPlay')) $('fbPlay').style.display = canPlaySeg ? '' : 'none';
+          if ($('fbSep')) $('fbSep').style.display = canPlaySeg ? '' : 'none';
+        }
+      }
     } catch (_) {
       apiUrl = '';
       serverMode = 'offline';
@@ -3122,31 +3453,146 @@
     });
   }
 
-  // Text selection floating bar
+  // Text selection floating bar + direct right-panel quote sync
   const fb = $('floatBar');
   let activeFloatSelection = null;
+  let selChangeTimer = null;
+
+  function selectionSignature(info) {
+    if (!info || !info.entryId) return '';
+    return `${info.entryId}|${info.endEntryId || info.entryId}|${info.text || ''}`;
+  }
+
+  function positionFloatBar(range) {
+    if (!fb || !range) return;
+    let r = null;
+    if (typeof range.getClientRects === 'function') {
+      const rects = [...range.getClientRects()].filter(x => x && (x.width > 0 || x.height > 0));
+      if (rects.length) r = rects[rects.length - 1];
+    }
+    if (!r && typeof range.getBoundingClientRect === 'function') {
+      r = range.getBoundingClientRect();
+    }
+    if (!r) return;
+    const winW = typeof innerWidth === 'number' ? innerWidth : 1024;
+    const winH = typeof innerHeight === 'number' ? innerHeight : 800;
+    const rectBottom = typeof r.bottom === 'number' ? r.bottom : (r.top + (r.height || 0));
+    const barW = fb.offsetWidth || 168;
+    const barH = fb.offsetHeight || 30;
+    const preferBelow = rectBottom + barH + 14 <= winH;
+    const topPx = preferBelow ? (rectBottom + 8) : Math.max(60, r.top - barH - 8);
+    fb.style.left = Math.max(12, Math.min(winW - barW - 12, r.left + (r.width || 0) / 2 - barW / 2)) + 'px';
+    fb.style.top = Math.max(60, topPx) + 'px';
+  }
+
+  function clearAutoPendingQuoteIfIdle() {
+    if (!pendingQuoteAuto) return;
+    const nt = $('newText');
+    const activeNew = Boolean(
+      nt
+      && (
+        (typeof document !== 'undefined' && document.activeElement === nt)
+        || String(nt.value || '').trim().length > 0
+      )
+    );
+    if (editingId || noteComposing || activeNew) return;
+    pendingQuote = '';
+    pendingQuoteAuto = false;
+    renderAside(false);
+  }
+
+  function handleSelectionChange(evTarget) {
+    if (!fb) return;
+    const sel = typeof getSelection === 'function' ? getSelection() : null;
+    const resolved = resolveSelectionAudioRange(sel, entById);
+    if (!resolved || !resolved.entryId) {
+      fb.classList.remove('show');
+      activeFloatSelection = null;
+      suppressAutoQuoteKey = '';
+      const inAside = Boolean(
+        lastPointerDownInAside
+        || (evTarget && typeof evTarget.closest === 'function' && evTarget.closest('#aside'))
+        || (
+          typeof document !== 'undefined'
+          && document.activeElement
+          && typeof document.activeElement.closest === 'function'
+          && document.activeElement.closest('#aside')
+        )
+      );
+      if (!inAside) {
+        clearAutoPendingQuoteIfIdle();
+        flushPendingScriptRerender();
+      }
+      return;
+    }
+
+    const sig = selectionSignature(resolved);
+    if (suppressAutoQuoteKey && suppressAutoQuoteKey !== sig) {
+      suppressAutoQuoteKey = '';
+    }
+
+    const nt = $('newText');
+    const hasTypedNew = Boolean(nt && String(nt.value || '').trim().length > 0);
+    if (
+      !editingId
+      && !noteComposing
+      && !hasTypedNew
+      && (!pendingQuote || pendingQuoteAuto)
+      && sig !== suppressAutoQuoteKey
+    ) {
+      const targetEnd = resolved.endEntryId || resolved.entryId;
+      const nextQuote = resolved.text.slice(0, 140);
+      const shouldUpdateCards = !resolved.sameCard || !inSel(resolved.entryId) || pendingQuoteAuto;
+      const cardsChanged = shouldUpdateCards
+        ? syncSelectedCardsInPlace(resolved.entryId, targetEnd)
+        : false;
+      const quoteChanged = pendingQuote !== nextQuote || !pendingQuoteAuto;
+      pendingQuote = nextQuote;
+      pendingQuoteAuto = true;
+      if (cardsChanged) {
+        renderConflictBanner();
+        renderLegacyDraftBanner();
+      }
+      if (cardsChanged || quoteChanged) {
+        renderAside(false);
+      }
+    }
+
+    const e = E(resolved.entryId);
+    const canPlaySeg = Boolean(resolved.sameCard && e && canPlayEntry(e) && resolved.audioRange);
+    if ($('fbPlay')) $('fbPlay').style.display = canPlaySeg ? '' : 'none';
+    if ($('fbSep')) $('fbSep').style.display = canPlaySeg ? '' : 'none';
+    activeFloatSelection = resolved;
+    fb.classList.add('show');
+    const range = sel && typeof sel.getRangeAt === 'function' && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    positionFloatBar(range);
+  }
+
   if (typeof document.addEventListener === 'function' && fb) {
+    document.addEventListener('mousedown', ev => {
+      const t = ev && ev.target;
+      if (t && typeof fb.contains === 'function' && fb.contains(t)) return;
+      if (!ev || ev.button === undefined || ev.button === 0) pointerSelecting = true;
+      lastPointerDownInAside = Boolean(t && typeof t.closest === 'function' && t.closest('#aside'));
+    });
     document.addEventListener('mouseup', ev => {
+      pointerSelecting = false;
       if ((typeof fb.contains === 'function' && fb.contains(ev.target)) || ev.shiftKey || scrubbing) return;
-      setTimeout(() => {
-        const sel = typeof getSelection === 'function' ? getSelection() : null;
-        const resolved = resolveSelectionAudioRange(sel, entById);
-        if (!resolved || !resolved.entryId) {
-          fb.classList.remove('show');
-          activeFloatSelection = null;
-          return;
-        }
-        const e = E(resolved.entryId);
-        const canPlaySeg = Boolean(resolved.sameCard && e && canPlayEntry(e) && resolved.audioRange);
-        if ($('fbPlay')) $('fbPlay').style.display = canPlaySeg ? '' : 'none';
-        if ($('fbSep')) $('fbSep').style.display = canPlaySeg ? '' : 'none';
-        const r = sel.getRangeAt(0).getBoundingClientRect();
-        const winW = typeof innerWidth === 'number' ? innerWidth : 1024;
-        fb.style.left = Math.max(12, Math.min(winW - 200, r.left + r.width / 2 - 80)) + 'px';
-        fb.style.top = Math.max(60, r.top - 38) + 'px';
-        activeFloatSelection = resolved;
-        fb.classList.add('show');
-      }, 0);
+      clearTimeout(selChangeTimer);
+      setTimeout(() => handleSelectionChange(ev && ev.target), 0);
+    });
+    document.addEventListener('pointercancel', () => { pointerSelecting = false; });
+    document.addEventListener('selectionchange', () => {
+      if (scrubbing || pointerSelecting) return;
+      const tag = typeof document !== 'undefined' && document.activeElement && document.activeElement.tagName;
+      if (tag && /INPUT|TEXTAREA/.test(tag)) return;
+      clearTimeout(selChangeTimer);
+      selChangeTimer = setTimeout(() => {
+        if (scrubbing || pointerSelecting) return;
+        const curTag = typeof document !== 'undefined' && document.activeElement && document.activeElement.tagName;
+        if (curTag && /INPUT|TEXTAREA/.test(curTag)) return;
+        handleSelectionChange(null);
+      }, 80);
     });
     fb.addEventListener('mousedown', ev => { if (ev.preventDefault) ev.preventDefault(); });
   }
@@ -3154,10 +3600,15 @@
     $('fbPlay').addEventListener('click', () => {
       const info = activeFloatSelection;
       if (fb && fb.classList) fb.classList.remove('show');
+      activeFloatSelection = null;
       const s = typeof getSelection === 'function' ? getSelection() : null;
       if (s && s.removeAllRanges) s.removeAllRanges();
-      if (!info || !info.sameCard || !info.audioRange) return;
+      if (!info || !info.sameCard || !info.audioRange) {
+        flushPendingScriptRerender();
+        return;
+      }
       if (!(isSingle() && selA === info.entryId)) setSel(info.entryId, info.entryId);
+      else flushPendingScriptRerender();
       playSegment(info.entryId, info.audioRange[0], info.audioRange[1], '选区');
     });
   }
@@ -3165,15 +3616,23 @@
     $('fbQuote').addEventListener('click', () => {
       const info = activeFloatSelection;
       if (fb && fb.classList) fb.classList.remove('show');
+      activeFloatSelection = null;
       const s = typeof getSelection === 'function' ? getSelection() : null;
       if (s && s.removeAllRanges) s.removeAllRanges();
-      if (!info || !info.entryId) return;
+      if (!info || !info.entryId) {
+        flushPendingScriptRerender();
+        return;
+      }
       if (!info.sameCard && info.endEntryId) {
         setSel(info.entryId, info.endEntryId);
       } else if (!inSel(info.entryId)) {
         setSel(info.entryId, info.entryId);
+      } else {
+        flushPendingScriptRerender();
       }
+      suppressAutoQuoteKey = '';
       pendingQuote = info.text.slice(0, 140);
+      pendingQuoteAuto = false;
       editingId = null;
       renderAside(true);
     });
@@ -3222,6 +3681,7 @@
     comments.push(n);
     dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev: 0, editGen: ++editGenCounter });
     pendingQuote = '';
+    pendingQuoteAuto = false;
     editingId = n.id;
 
     const box = $('newNote');
@@ -3346,7 +3806,11 @@
         return;
       }
       if (t.id === 'qx') {
+        const curSel = typeof getSelection === 'function' ? getSelection() : null;
+        const curInfo = activeFloatSelection || resolveSelectionAudioRange(curSel, entById);
+        suppressAutoQuoteKey = selectionSignature(curInfo);
         pendingQuote = '';
+        pendingQuoteAuto = false;
         renderAside(true);
         return;
       }
@@ -3429,6 +3893,7 @@
 
   // Lifecycle & cross-tab recovery hooks
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', () => { pointerSelecting = false; });
     window.addEventListener('focus', () => {
       syncImportedLegacyDraftsFromStorage();
       renderLegacyDraftBanner();

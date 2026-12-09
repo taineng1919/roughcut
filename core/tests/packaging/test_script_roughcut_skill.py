@@ -3713,6 +3713,77 @@ const flush = () => new Promise(r => setTimeout(r, 15));
     throw new Error('Finding #7 failed: stale loadedmetadata resumed playback after Escape!');
   }
 
+  // --- Auto-quote sync on selection, float-bar below positioning, #newText preservation, and #qx anti-resurrection ---
+  const hAuto = createHarness({ protocol: 'file:', data: baseData });
+  const autoNode = makeCardNode('S01-002');
+  const autoRangeObj = {
+    collapsed: false,
+    startContainer: autoNode,
+    endContainer: autoNode,
+    getBoundingClientRect: () => ({ left: 120, top: 180, width: 100, height: 22 }),
+  };
+  hAuto.setSelection({
+    rangeCount: 1,
+    toString: () => '第二段划词自动引用',
+    removeAllRanges: () => {},
+    getRangeAt: () => autoRangeObj,
+  });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  const autoAside = hAuto.elements.get('asideBody').innerHTML;
+  if (!autoAside.includes('第 2 段') || !autoAside.includes('第二段划词自动引用')) {
+    throw new Error('Auto-quote failed: selecting text must immediately sync quote into asideBody: ' + autoAside);
+  }
+  const fbTopNum = parseFloat(hAuto.elements.get('floatBar').style.top || '0');
+  if (!(fbTopNum >= 202)) {
+    throw new Error('FloatBar must prefer positioning below selection (avoiding Edge Mini Menu), got top=' + fbTopNum);
+  }
+  // Clicking inside #aside (collapsing selection) MUST keep pendingQuote intact for typing
+  const asideTarget = { closest: sel => (sel === '#aside' ? hAuto.doc.getElementById('aside') : null) };
+  hAuto.doc.dispatch('mousedown', { target: asideTarget });
+  hAuto.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+  hAuto.doc.dispatch('mouseup', { target: asideTarget, shiftKey: false });
+  if (!hAuto.elements.get('asideBody').innerHTML.includes('第二段划词自动引用')) {
+    throw new Error('Clicking inside #aside must preserve auto-synced pendingQuote');
+  }
+  // Clicking #qx dismisses the quote and prevents identical selection from resurrecting it
+  hAuto.doc.dispatch('mousedown', { target: {} });
+  hAuto.setSelection({
+    rangeCount: 1,
+    toString: () => '可撤销的引用片段',
+    removeAllRanges: () => {},
+    getRangeAt: () => autoRangeObj,
+  });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hAuto.elements.get('asideBody').innerHTML.includes('可撤销的引用片段')) {
+    throw new Error('Second auto-quote did not appear before #qx test');
+  }
+  hAuto.elements.get('asideBody').dispatch('click', { target: { id: 'qx', closest: () => null } });
+  if (hAuto.elements.get('asideBody').innerHTML.includes('可撤销的引用片段')) {
+    throw new Error('Clicking #qx did not clear pendingQuote');
+  }
+  // Re-dispatching mouseup/selectionchange for identical selection MUST NOT resurrect dismissed quote
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (hAuto.elements.get('asideBody').innerHTML.includes('可撤销的引用片段')) {
+    throw new Error('Dismissed quote was resurrected by identical selection event');
+  }
+  // Clicking outside #aside with collapsed selection clears idle auto-quote
+  hAuto.setSelection({
+    rangeCount: 1,
+    toString: () => '待取消自动引用',
+    removeAllRanges: () => {},
+    getRangeAt: () => autoRangeObj,
+  });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hAuto.elements.get('asideBody').innerHTML.includes('待取消自动引用')) {
+    throw new Error('Fresh auto-quote did not appear');
+  }
+  hAuto.doc.dispatch('mousedown', { target: {} });
+  hAuto.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (hAuto.elements.get('asideBody').innerHTML.includes('待取消自动引用')) {
+    throw new Error('Collapsing selection outside #aside must clear idle auto-quote');
+  }
+
   console.log('ROUND1_VM_ALL_OK');
 })().catch(err => {
   console.error(err && err.stack ? err.stack : err);

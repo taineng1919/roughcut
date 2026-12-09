@@ -51,22 +51,25 @@ python3 "<skill-dir>/scripts/material_notes_bridge.py" inspect \
 
 ### 第 3 步：明确二选一与外部引用红线
 
-在执行任何磁盘改名之前，必须核对以下前置条件并请用户明确二选一：
+在执行任何磁盘改名之前，必须核对以下前置条件，并在**同一次简洁确认**中请用户确认是否已被其他剪辑工程引用及作出明确二选一：
 
-- **禁止改名情形**（满足任一条即禁止重命名原文件，仅提供选项 2）：
-  1. `inspect` 在根目录发现 Roughcut 项目标记（如 `project.json`）或在已知 Roughcut 工作区命中任何 `linked` 外部引用；
-  2. 用户无法确认这批素材尚未导入现有 Roughcut / 达芬奇 / FCP 工程；
+- **禁止改名情形**（满足任一条即禁止重命名原文件，仅提供「仅生成索引」）：
+  1. `inspect` 在根目录发现 Roughcut 项目标记（如 `project.json`）或在已知 Roughcut 工作区命中任何 `linked` 外部引用，或存在无法读取/校验的已知项目清单（`unreadable_project_manifests` 非空）；
+  2. 用户无法确认这批素材尚未导入现有 Roughcut / 达芬奇 / FCP 等剪辑工程；
   3. 目标文件系统不支持内核级原子无覆盖改名原语（脚本返回 `no_atomic_noclobber_primitive`）。
-- **明确二选一**（未命中禁改情形且用户确认无外部引用时）：
-  - **选项 1（事务化无覆盖可逆重命名原视频文件 + 生成索引）**：
-    1. 先执行 `apply-rename --dry-run` 展示精确「旧路径 → 新路径」对照表（仅改视频文件；保留原相机编号前缀；方言后缀严格位于扩展名前末尾 `__方言` 以原生对接 Roughcut 云端转录；不动同级或 `XML/` 子目录的伴随文件；保留 `reject` 与未填内容短名的 `archive` 原名；绝不删除任何文件）；
-    2. 取得用户确认无外部引用并明确选择改名后，带 `--confirm-no-external-refs` 执行 `apply-rename`，在 `<root>/素材整理结果/` 原子产出 `rename_journal.json`、`rename_map.json` 与路径已同步更新的 `material_index.json`。
-  - **选项 2（不改硬盘原文件名，仅生成索引）**：
+- **明确二选一**（未命中禁止改名情形时，只提供以下两个选择）：
+  - **选项 1（仅生成索引，不改硬盘原文件名）**：
     - 执行 `build-index`，零文件修改，在 `<root>/素材整理结果/` 原子产出 `material_index.json`。
+  - **选项 2（重命名原视频文件并生成索引）**：
+    1. 先执行 `apply-rename --dry-run` 展示精确「旧路径 → 新路径」对照表（仅改视频文件；保留原相机编号前缀；方言后缀严格位于扩展名前末尾 `__方言` 以原生对接 Roughcut 云端转录；不动同级或 `XML/` 子目录的伴随文件；保留 `reject` 与未填内容短名的 `archive` 原名；绝不删除任何文件）；
+    2. 取得用户确认这批素材尚未导入现有剪辑工程并明确选择重命名后，带 `--confirm-no-external-refs` 执行 `apply-rename`，在 `<root>/素材整理结果/` 原子产出 `rename_journal.json`、`rename_map.json` 与路径已同步更新的 `material_index.json`。
+- **严禁额外要求备份原素材**：`scripts/material_notes_bridge.py` 仅做同目录无覆盖重命名，并已内置写前日志（`rename_journal.json`）、文件指纹校验与 `rollback-rename` 一键还原；只要未命中上述禁止改名情形、且用户已确认无外部工程引用并明确选择重命名，**必须直接按流程执行，严禁额外要求用户“先备份/拷贝原素材”或以“未备份”为由拒绝重命名、强制降级为仅生成索引**。
 
 ### 第 4 步：中断恢复与可逆回滚边界
 
-- 若改名过程意外中断，按用户意图调用 `recover-rename --journal <rename_journal.json> --notes <notes.json> --mode complete|reconcile-index`：
+- 若改名过程意外中断（例如 Windows 上有浏览器预览页或播放器正占用待改名视频导致文件锁报错），**无需备份原素材**；先请用户关闭占用文件的页面或播放器，再按 `<root>/素材整理结果/rename_journal.json` 中的 `state` 精确处理：
+  - 若 `state == "aborted_no_changes"`（零文件变动），可直接重新执行 `apply-rename`（同样遵守外部引用确认与 `--confirm-no-external-refs`）；
+  - 若 `state == "in_progress"`（已有部分文件完成改名，直接重跑 `apply-rename` 会被事务保护拒绝），按用户意图调用 `recover-rename --journal <rename_journal.json> --notes <notes.json> --mode complete|reconcile-index` 或 `rollback-rename`：
   - `--mode reconcile-index` 不移动任何媒体，仅按磁盘实况重建一致的 `rename_map.json` 与 `material_index.json`（若存在硬链中断双路径会显式报错不擅自删文件）；
   - `--mode complete` 与 `rollback-rename`（非 `--dry-run`）均会移动磁盘媒体，**必须重新执行外部项目引用扫描并要求用户再次确认（`--confirm-no-external-refs`）**；
   - `rollback-rename` 还原后会同步重新发布反映真实磁盘路径的 `material_index.json` 与 `rename_map.json`。
