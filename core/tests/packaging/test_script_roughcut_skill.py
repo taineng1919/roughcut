@@ -3859,6 +3859,37 @@ const flush = () => new Promise(r => setTimeout(r, 15));
     throw new Error('Re-dragging after #fbPlay failed to update auto-synced pendingQuote');
   }
 
+  // --- VERIFY R2 P1: Locking quote on card 1 via #fbQuote, then auditioning card 2 via #fbPlay MUST NOT leak card 1's quote onto card 2 ---
+  hPlay.elements.get('fbQuote').click();
+  if (!hPlay.elements.get('asideBody').innerHTML.includes('听完后重新划选的片段') || !hPlay.elements.get('asideBody').innerHTML.includes('第 1 段')) {
+    throw new Error('Locking quote on card 1 via #fbQuote failed');
+  }
+  const playCard2 = { nodeType: 1, dataset: { id: 'S01-002' }, closest: sel => (sel.includes('.entry-card') ? playCard2 : null) };
+  const playCard2Seg0 = {
+    nodeType: 1, dataset: { segIdx: '0' },
+    closest: sel => (sel.includes('data-seg-idx') ? playCard2Seg0 : (sel.includes('.turn-txt') || sel.includes('.p-text') ? playCard2Seg0 : playCard2.closest(sel))),
+  };
+  const playCard2Txt = { nodeType: 3, parentElement: playCard2Seg0 };
+  const playCard2Range = {
+    collapsed: false, startContainer: playCard2Txt, endContainer: playCard2Txt,
+    getBoundingClientRect: () => ({ left: 100, top: 240, width: 90, height: 20 }),
+  };
+  hPlay.setSelection({
+    rangeCount: 1,
+    toString: () => '第二段试听句子',
+    removeAllRanges: () => {
+      hPlay.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+      hPlay.doc.dispatch('selectionchange', {});
+    },
+    getRangeAt: () => playCard2Range,
+  });
+  hPlay.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  hPlay.elements.get('fbPlay').click();
+  const afterCrossPlayAside = hPlay.elements.get('asideBody').innerHTML;
+  if (!afterCrossPlayAside.includes('第 2 段') || afterCrossPlayAside.includes('听完后重新划选的片段')) {
+    throw new Error('VERIFY R2 P1 regression: #fbPlay on card 2 leaked locked quote from card 1: ' + afterCrossPlayAside);
+  }
+
   console.log('ROUND1_VM_ALL_OK');
 })().catch(err => {
   console.error(err && err.stack ? err.stack : err);

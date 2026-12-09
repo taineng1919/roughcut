@@ -964,6 +964,8 @@
   let noteComposing = false;
   let editingId = null;
   let pendingQuote = '';
+  let pendingQuoteSourceId = '';
+  let pendingQuoteSourceEndId = '';
   let pendingQuoteAuto = false;
   let selRangeAuto = false;
   let skipNextCollapseQuoteClear = false;
@@ -2205,6 +2207,8 @@
     selB = b || a;
     editingId = null;
     pendingQuote = '';
+    pendingQuoteSourceId = '';
+    pendingQuoteSourceEndId = '';
     pendingQuoteAuto = false;
     selRangeAuto = false;
     skipNextCollapseQuoteClear = false;
@@ -3526,6 +3530,8 @@
     );
     if (editingId || noteComposing || activeNew) return;
     pendingQuote = '';
+    pendingQuoteSourceId = '';
+    pendingQuoteSourceEndId = '';
     pendingQuoteAuto = false;
     renderAside(false);
   }
@@ -3579,8 +3585,15 @@
         ? syncSelectedCardsInPlace(resolved.entryId, targetEnd)
         : false;
       if (cardsChanged) selRangeAuto = true;
-      const quoteChanged = pendingQuote !== nextQuote || !pendingQuoteAuto;
+      const quoteChanged = (
+        pendingQuote !== nextQuote
+        || pendingQuoteSourceId !== resolved.entryId
+        || pendingQuoteSourceEndId !== targetEnd
+        || !pendingQuoteAuto
+      );
       pendingQuote = nextQuote;
+      pendingQuoteSourceId = resolved.entryId;
+      pendingQuoteSourceEndId = targetEnd;
       pendingQuoteAuto = true;
       if (cardsChanged) {
         renderConflictBanner();
@@ -3635,9 +3648,15 @@
       const info = activeFloatSelection;
       if (fb && fb.classList) fb.classList.remove('show');
       activeFloatSelection = null;
-      // Preserve any visible pendingQuote across removeAllRanges() / selectionchange so listening before commenting never drops the quote
-      const hadQuote = Boolean(pendingQuote);
-      if (hadQuote) skipNextCollapseQuoteClear = true;
+      // Preserve pendingQuote ONLY when it originates from the exact card being auditioned (never leak another card's quote)
+      const quoteMatchesPlayCard = Boolean(
+        pendingQuote
+        && info
+        && info.sameCard
+        && pendingQuoteSourceId === info.entryId
+        && pendingQuoteSourceEndId === info.entryId
+      );
+      if (quoteMatchesPlayCard) skipNextCollapseQuoteClear = true;
       const s = typeof getSelection === 'function' ? getSelection() : null;
       if (s && s.removeAllRanges) s.removeAllRanges();
       if (!info || !info.sameCard || !info.audioRange) {
@@ -3645,7 +3664,7 @@
         return;
       }
       if (!(isSingle() && selA === info.entryId)) {
-        if (hadQuote) {
+        if (quoteMatchesPlayCard) {
           const cardsChanged = syncSelectedCardsInPlace(info.entryId, info.entryId);
           selRangeAuto = false;
           flushPendingScriptRerender();
@@ -3684,6 +3703,8 @@
       suppressAutoQuoteKey = '';
       skipNextCollapseQuoteClear = false;
       pendingQuote = info.text.slice(0, 140);
+      pendingQuoteSourceId = info.entryId;
+      pendingQuoteSourceEndId = info.endEntryId || info.entryId;
       pendingQuoteAuto = false;
       selRangeAuto = false;
       editingId = null;
@@ -3734,6 +3755,8 @@
     comments.push(n);
     dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev: 0, editGen: ++editGenCounter });
     pendingQuote = '';
+    pendingQuoteSourceId = '';
+    pendingQuoteSourceEndId = '';
     pendingQuoteAuto = false;
     editingId = n.id;
 
@@ -3864,6 +3887,8 @@
         suppressAutoQuoteKey = selectionSignature(curInfo);
         skipNextCollapseQuoteClear = false;
         pendingQuote = '';
+        pendingQuoteSourceId = '';
+        pendingQuoteSourceEndId = '';
         pendingQuoteAuto = false;
         renderAside(true);
         return;
