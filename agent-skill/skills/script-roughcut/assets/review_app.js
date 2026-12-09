@@ -965,6 +965,8 @@
   let editingId = null;
   let pendingQuote = '';
   let pendingQuoteAuto = false;
+  let selRangeAuto = false;
+  let skipNextCollapseQuoteClear = false;
   let suppressAutoQuoteKey = '';
   let pendingScriptRerender = false;
   let lastPointerDownInAside = false;
@@ -1296,9 +1298,34 @@
       try { audioEl.pause(); } catch (_) {}
     }
     if (!player) return;
-    const el = playerEl(player.id);
-    if (el && el.classList) el.classList.remove('playing');
+    const prevId = player.id;
+    const el = playerEl(prevId);
     player = null;
+    if (el && el.classList) {
+      el.classList.remove('playing', 'has-sub');
+      const e = E(prevId);
+      const b = clipBounds(e);
+      if (b && typeof el.querySelector === 'function') {
+        const dur = Math.max(0.1, b.end - b.start);
+        const curEl = el.querySelector('.pl-cur');
+        const endEl = el.querySelector('.pl-end');
+        const fillEl = el.querySelector('.pl-fill');
+        const subEl = el.querySelector('.pl-sub');
+        const tagEl = el.querySelector('.pl-tag');
+        if (curEl) curEl.textContent = mmss1(b.start);
+        if (endEl) endEl.textContent = mmss1(b.end);
+        if (fillEl) fillEl.style.width = '0%';
+        if (subEl) {
+          subEl.style.left = ((b.coreStart - b.start) / dur * 100).toFixed(2) + '%';
+          subEl.style.width = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2) + '%';
+          subEl.style.display = '';
+        }
+        if (tagEl) {
+          tagEl.innerHTML = '含前后 2s';
+          if (tagEl.dataset) tagEl.dataset.last = '含前后 2s';
+        }
+      }
+    }
   }
 
   function ensurePlayer(id) {
@@ -2179,6 +2206,8 @@
     editingId = null;
     pendingQuote = '';
     pendingQuoteAuto = false;
+    selRangeAuto = false;
+    skipNextCollapseQuoteClear = false;
     suppressAutoQuoteKey = '';
     liveSelRange = null;
     const after = selRange() ? idsBetween(...selRange()) : [];
@@ -3519,13 +3548,16 @@
           && document.activeElement.closest('#aside')
         )
       );
-      if (!inAside) {
+      if (skipNextCollapseQuoteClear) {
+        skipNextCollapseQuoteClear = false;
+      } else if (!inAside) {
         clearAutoPendingQuoteIfIdle();
-        flushPendingScriptRerender();
       }
+      flushPendingScriptRerender();
       return;
     }
 
+    skipNextCollapseQuoteClear = false;
     const sig = selectionSignature(resolved);
     if (suppressAutoQuoteKey && suppressAutoQuoteKey !== sig) {
       suppressAutoQuoteKey = '';
@@ -3542,10 +3574,11 @@
     ) {
       const targetEnd = resolved.endEntryId || resolved.entryId;
       const nextQuote = resolved.text.slice(0, 140);
-      const shouldUpdateCards = !resolved.sameCard || !inSel(resolved.entryId) || pendingQuoteAuto;
+      const shouldUpdateCards = !resolved.sameCard || !inSel(resolved.entryId) || selRangeAuto;
       const cardsChanged = shouldUpdateCards
         ? syncSelectedCardsInPlace(resolved.entryId, targetEnd)
         : false;
+      if (cardsChanged) selRangeAuto = true;
       const quoteChanged = pendingQuote !== nextQuote || !pendingQuoteAuto;
       pendingQuote = nextQuote;
       pendingQuoteAuto = true;
@@ -3574,6 +3607,7 @@
       if (t && typeof fb.contains === 'function' && fb.contains(t)) return;
       if (!ev || ev.button === undefined || ev.button === 0) pointerSelecting = true;
       lastPointerDownInAside = Boolean(t && typeof t.closest === 'function' && t.closest('#aside'));
+      if (!lastPointerDownInAside) skipNextCollapseQuoteClear = false;
     });
     document.addEventListener('mouseup', ev => {
       pointerSelecting = false;
@@ -3601,14 +3635,31 @@
       const info = activeFloatSelection;
       if (fb && fb.classList) fb.classList.remove('show');
       activeFloatSelection = null;
+      // Preserve any visible pendingQuote across removeAllRanges() / selectionchange so listening before commenting never drops the quote
+      const hadQuote = Boolean(pendingQuote);
+      if (hadQuote) skipNextCollapseQuoteClear = true;
       const s = typeof getSelection === 'function' ? getSelection() : null;
       if (s && s.removeAllRanges) s.removeAllRanges();
       if (!info || !info.sameCard || !info.audioRange) {
         flushPendingScriptRerender();
         return;
       }
-      if (!(isSingle() && selA === info.entryId)) setSel(info.entryId, info.entryId);
-      else flushPendingScriptRerender();
+      if (!(isSingle() && selA === info.entryId)) {
+        if (hadQuote) {
+          const cardsChanged = syncSelectedCardsInPlace(info.entryId, info.entryId);
+          selRangeAuto = false;
+          flushPendingScriptRerender();
+          if (cardsChanged) {
+            renderConflictBanner();
+            renderLegacyDraftBanner();
+            renderAside(false);
+          }
+        } else {
+          setSel(info.entryId, info.entryId);
+        }
+      } else {
+        flushPendingScriptRerender();
+      }
       playSegment(info.entryId, info.audioRange[0], info.audioRange[1], '选区');
     });
   }
@@ -3631,8 +3682,10 @@
         flushPendingScriptRerender();
       }
       suppressAutoQuoteKey = '';
+      skipNextCollapseQuoteClear = false;
       pendingQuote = info.text.slice(0, 140);
       pendingQuoteAuto = false;
+      selRangeAuto = false;
       editingId = null;
       renderAside(true);
     });
@@ -3809,6 +3862,7 @@
         const curSel = typeof getSelection === 'function' ? getSelection() : null;
         const curInfo = activeFloatSelection || resolveSelectionAudioRange(curSel, entById);
         suppressAutoQuoteKey = selectionSignature(curInfo);
+        skipNextCollapseQuoteClear = false;
         pendingQuote = '';
         pendingQuoteAuto = false;
         renderAside(true);

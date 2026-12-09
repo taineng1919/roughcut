@@ -69,7 +69,7 @@ python3 "<skill-dir>/scripts/material_notes_bridge.py" inspect \
 
 - 若改名过程意外中断（例如 Windows 上有浏览器预览页或播放器正占用待改名视频导致文件锁报错），**无需备份原素材**；先请用户关闭占用文件的页面或播放器，再按 `<root>/素材整理结果/rename_journal.json` 中的 `state` 精确处理：
   - 若 `state == "aborted_no_changes"`（零文件变动），可直接重新执行 `apply-rename`（同样遵守外部引用确认与 `--confirm-no-external-refs`）；
-  - 若 `state == "in_progress"`（已有部分文件完成改名，直接重跑 `apply-rename` 会被事务保护拒绝），按用户意图调用 `recover-rename --journal <rename_journal.json> --notes <notes.json> --mode complete|reconcile-index` 或 `rollback-rename`：
+  - 若 `state == "in_progress"`（写前日志已开启，可能已有部分文件完成改名或尚未开始首个改名；直接重跑 `apply-rename` 会被事务保护拒绝），按用户意图调用 `recover-rename --journal <rename_journal.json> --notes <notes.json> --mode complete|reconcile-index` 或 `rollback-rename`：
   - `--mode reconcile-index` 不移动任何媒体，仅按磁盘实况重建一致的 `rename_map.json` 与 `material_index.json`（若存在硬链中断双路径会显式报错不擅自删文件）；
   - `--mode complete` 与 `rollback-rename`（非 `--dry-run`）均会移动磁盘媒体，**必须重新执行外部项目引用扫描并要求用户再次确认（`--confirm-no-external-refs`）**；
   - `rollback-rename` 还原后会同步重新发布反映真实磁盘路径的 `material_index.json` 与 `rename_map.json`。
