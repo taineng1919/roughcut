@@ -3713,6 +3713,183 @@ const flush = () => new Promise(r => setTimeout(r, 15));
     throw new Error('Finding #7 failed: stale loadedmetadata resumed playback after Escape!');
   }
 
+  // --- Auto-quote sync on selection, float-bar below positioning, #newText preservation, and #qx anti-resurrection ---
+  const hAuto = createHarness({ protocol: 'file:', data: baseData });
+  const autoNode = makeCardNode('S01-002');
+  const autoRangeObj = {
+    collapsed: false,
+    startContainer: autoNode,
+    endContainer: autoNode,
+    getBoundingClientRect: () => ({ left: 120, top: 180, width: 100, height: 22 }),
+  };
+  hAuto.setSelection({
+    rangeCount: 1,
+    toString: () => '第二段划词自动引用',
+    removeAllRanges: () => {},
+    getRangeAt: () => autoRangeObj,
+  });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  const autoAside = hAuto.elements.get('asideBody').innerHTML;
+  if (!autoAside.includes('第 2 段') || !autoAside.includes('第二段划词自动引用')) {
+    throw new Error('Auto-quote failed: selecting text must immediately sync quote into asideBody: ' + autoAside);
+  }
+  const fbTopNum = parseFloat(hAuto.elements.get('floatBar').style.top || '0');
+  if (!(fbTopNum >= 202)) {
+    throw new Error('FloatBar must prefer positioning below selection (avoiding Edge Mini Menu), got top=' + fbTopNum);
+  }
+  // Clicking inside #aside (collapsing selection) MUST keep pendingQuote intact for typing
+  const asideTarget = { closest: sel => (sel === '#aside' ? hAuto.doc.getElementById('aside') : null) };
+  hAuto.doc.dispatch('mousedown', { target: asideTarget });
+  hAuto.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+  hAuto.doc.dispatch('mouseup', { target: asideTarget, shiftKey: false });
+  if (!hAuto.elements.get('asideBody').innerHTML.includes('第二段划词自动引用')) {
+    throw new Error('Clicking inside #aside must preserve auto-synced pendingQuote');
+  }
+  // Clicking #qx dismisses the quote and prevents identical selection from resurrecting it
+  hAuto.doc.dispatch('mousedown', { target: {} });
+  hAuto.setSelection({
+    rangeCount: 1,
+    toString: () => '可撤销的引用片段',
+    removeAllRanges: () => {},
+    getRangeAt: () => autoRangeObj,
+  });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hAuto.elements.get('asideBody').innerHTML.includes('可撤销的引用片段')) {
+    throw new Error('Second auto-quote did not appear before #qx test');
+  }
+  hAuto.elements.get('asideBody').dispatch('click', { target: { id: 'qx', closest: () => null } });
+  if (hAuto.elements.get('asideBody').innerHTML.includes('可撤销的引用片段')) {
+    throw new Error('Clicking #qx did not clear pendingQuote');
+  }
+  // Re-dispatching mouseup/selectionchange for identical selection MUST NOT resurrect dismissed quote
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (hAuto.elements.get('asideBody').innerHTML.includes('可撤销的引用片段')) {
+    throw new Error('Dismissed quote was resurrected by identical selection event');
+  }
+  // Clicking outside #aside with collapsed selection clears idle auto-quote
+  hAuto.setSelection({
+    rangeCount: 1,
+    toString: () => '待取消自动引用',
+    removeAllRanges: () => {},
+    getRangeAt: () => autoRangeObj,
+  });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hAuto.elements.get('asideBody').innerHTML.includes('待取消自动引用')) {
+    throw new Error('Fresh auto-quote did not appear');
+  }
+  hAuto.doc.dispatch('mousedown', { target: {} });
+  hAuto.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+  hAuto.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (hAuto.elements.get('asideBody').innerHTML.includes('待取消自动引用')) {
+    throw new Error('Collapsing selection outside #aside must clear idle auto-quote');
+  }
+
+  // --- VERIFY R1 P1 #2: Shift multi-select (1..3) -> select phrase A -> re-select phrase B inside card 2 MUST preserve multi-card range ---
+  const hShift = createHarness({ protocol: 'file:', data: baseData });
+  hShift.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-001' } } : null) },
+    shiftKey: false,
+  });
+  hShift.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-003' } } : null) },
+    shiftKey: true,
+  });
+  if (!hShift.elements.get('asideBody').innerHTML.includes('第 1–3 段')) {
+    throw new Error('Shift multi-select 1..3 failed before quote adjustment test');
+  }
+  const shiftCard2Node = makeCardNode('S01-002');
+  const shiftRange = {
+    collapsed: false,
+    startContainer: shiftCard2Node,
+    endContainer: shiftCard2Node,
+    getBoundingClientRect: () => ({ left: 100, top: 180, width: 80, height: 20 }),
+  };
+  hShift.setSelection({ rangeCount: 1, toString: () => '初次划选片段', removeAllRanges: () => {}, getRangeAt: () => shiftRange });
+  hShift.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hShift.elements.get('asideBody').innerHTML.includes('第 1–3 段') || !hShift.elements.get('asideBody').innerHTML.includes('初次划选片段')) {
+    throw new Error('First quote inside Shift range 1..3 broke range or quote: ' + hShift.elements.get('asideBody').innerHTML);
+  }
+  // Adjust quote inside card 2 a second time -> MUST STILL preserve 第 1–3 段!
+  hShift.setSelection({ rangeCount: 1, toString: () => '调整后的引用片段', removeAllRanges: () => {}, getRangeAt: () => shiftRange });
+  hShift.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  const shiftAsideAfter = hShift.elements.get('asideBody').innerHTML;
+  if (!shiftAsideAfter.includes('第 1–3 段') || !shiftAsideAfter.includes('调整后的引用片段')) {
+    throw new Error('VERIFY R1 P1 #2 regression: re-selecting inside Shift range shrank multi-card range: ' + shiftAsideAfter);
+  }
+
+  // --- VERIFY R1 P1 #1: Clicking #fbPlay (听选区) preserves auto-synced pendingQuote across removeAllRanges + selectionchange ---
+  const hPlay = createHarness({ protocol: 'http:', data: baseData, snapshotSha: 'sha123456789', audioEnabled: true });
+  await flush();
+  const playCard1 = { nodeType: 1, dataset: { id: 'S01-001' }, closest: sel => (sel.includes('.entry-card') ? playCard1 : null) };
+  const playSeg0 = {
+    nodeType: 1, dataset: { segIdx: '0' },
+    closest: sel => (sel.includes('data-seg-idx') ? playSeg0 : (sel.includes('.turn-txt') || sel.includes('.p-text') ? playSeg0 : playCard1.closest(sel))),
+  };
+  const playTxt = { nodeType: 3, parentElement: playSeg0 };
+  const playRange = {
+    collapsed: false, startContainer: playTxt, endContainer: playTxt,
+    getBoundingClientRect: () => ({ left: 100, top: 160, width: 90, height: 20 }),
+  };
+  hPlay.setSelection({
+    rangeCount: 1,
+    toString: () => '试听后要批注的原句',
+    removeAllRanges: () => {
+      hPlay.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+      hPlay.doc.dispatch('selectionchange', {});
+    },
+    getRangeAt: () => playRange,
+  });
+  hPlay.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hPlay.elements.get('asideBody').innerHTML.includes('试听后要批注的原句')) {
+    throw new Error('Pre-fbPlay auto-quote missing');
+  }
+  hPlay.elements.get('fbPlay').click();
+  if (!hPlay.elements.get('asideBody').innerHTML.includes('试听后要批注的原句')) {
+    throw new Error('VERIFY R1 P1 #1 regression: clicking #fbPlay cleared auto-synced pendingQuote');
+  }
+  // Re-dragging another snippet after #fbPlay still auto-updates pendingQuote cleanly
+  hPlay.setSelection({
+    rangeCount: 1,
+    toString: () => '听完后重新划选的片段',
+    removeAllRanges: () => {},
+    getRangeAt: () => playRange,
+  });
+  hPlay.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!hPlay.elements.get('asideBody').innerHTML.includes('听完后重新划选的片段')) {
+    throw new Error('Re-dragging after #fbPlay failed to update auto-synced pendingQuote');
+  }
+
+  // --- VERIFY R2 P1: Locking quote on card 1 via #fbQuote, then auditioning card 2 via #fbPlay MUST NOT leak card 1's quote onto card 2 ---
+  hPlay.elements.get('fbQuote').click();
+  if (!hPlay.elements.get('asideBody').innerHTML.includes('听完后重新划选的片段') || !hPlay.elements.get('asideBody').innerHTML.includes('第 1 段')) {
+    throw new Error('Locking quote on card 1 via #fbQuote failed');
+  }
+  const playCard2 = { nodeType: 1, dataset: { id: 'S01-002' }, closest: sel => (sel.includes('.entry-card') ? playCard2 : null) };
+  const playCard2Seg0 = {
+    nodeType: 1, dataset: { segIdx: '0' },
+    closest: sel => (sel.includes('data-seg-idx') ? playCard2Seg0 : (sel.includes('.turn-txt') || sel.includes('.p-text') ? playCard2Seg0 : playCard2.closest(sel))),
+  };
+  const playCard2Txt = { nodeType: 3, parentElement: playCard2Seg0 };
+  const playCard2Range = {
+    collapsed: false, startContainer: playCard2Txt, endContainer: playCard2Txt,
+    getBoundingClientRect: () => ({ left: 100, top: 240, width: 90, height: 20 }),
+  };
+  hPlay.setSelection({
+    rangeCount: 1,
+    toString: () => '第二段试听句子',
+    removeAllRanges: () => {
+      hPlay.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+      hPlay.doc.dispatch('selectionchange', {});
+    },
+    getRangeAt: () => playCard2Range,
+  });
+  hPlay.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  hPlay.elements.get('fbPlay').click();
+  const afterCrossPlayAside = hPlay.elements.get('asideBody').innerHTML;
+  if (!afterCrossPlayAside.includes('第 2 段') || afterCrossPlayAside.includes('听完后重新划选的片段')) {
+    throw new Error('VERIFY R2 P1 regression: #fbPlay on card 2 leaked locked quote from card 1: ' + afterCrossPlayAside);
+  }
+
   console.log('ROUND1_VM_ALL_OK');
 })().catch(err => {
   console.error(err && err.stack ? err.stack : err);
