@@ -112,7 +112,7 @@ def test_cli_and_mcp_read_the_same_live_media_operation(
         mcp_payload = _mcp_status(root, operation_id)
 
     assert cli_payload == mcp_payload
-    assert cli_payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 33
+    assert cli_payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 34
     assert cli_payload["media_operation"] == record.to_dict()
     assert set(cli_payload) == {
         "schema_version",
@@ -197,7 +197,7 @@ def test_public_status_errors_and_mcp_schema_are_closed(
     assert listed is not None
     result = listed["result"]
     assert isinstance(result, dict)
-    assert result["toolSchemaVersion"] == TOOL_SCHEMA_VERSION == 33
+    assert result["toolSchemaVersion"] == TOOL_SCHEMA_VERSION == 34
     tool = next(
         item
         for item in result["tools"]

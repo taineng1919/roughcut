@@ -35,7 +35,7 @@ def test_fake_project_carries_the_same_source_commit_as_health() -> None:
     assert result["source_commit"] == health()["source_commit"]
     assert result["source_commit"] is None  # dev checkout tracks None
     assert SCHEMA_VERSION == 1
-    assert TOOL_SCHEMA_VERSION == 33
+    assert TOOL_SCHEMA_VERSION == 34
 
 
 def test_transports_do_not_drop_source_commit() -> None:

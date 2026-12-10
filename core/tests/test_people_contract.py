@@ -64,7 +64,7 @@ def _mcp_call(name: str, arguments: dict[str, object]) -> dict[str, object]:
 
 
 def test_people_tools_remain_listed_at_current_schema_version() -> None:
-    assert TOOL_SCHEMA_VERSION == 33
+    assert TOOL_SCHEMA_VERSION == 34
     assert {tool["name"] for tool in roughcut.mcp.TOOLS} >= {
         "person_create",
         "source_metadata_update",

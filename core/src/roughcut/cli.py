@@ -29,7 +29,7 @@ from roughcut.application.agent_context import (
     read_multi_source_agent_context,
     read_revision_context,
 )
-from roughcut.application.alignments import run_align_multicam
+from roughcut.application.alignments import read_alignment, run_align_multicam
 from roughcut.application.content_drafts import (
     confirm_content_draft,
     create_content_draft,
@@ -609,6 +609,32 @@ def main(argv: list[str] | None = None) -> None:
             _json_error(error.code, details=error.details)
         except (OSError, ProjectError, ValueError):
             _json_error("nle_export_integrity_error")
+    if args.command == "alignment-read":
+        supplied = {
+            argument.split("=", 1)[0]
+            for argument in argument_tokens[1:]
+            if argument.startswith("--")
+        }
+        if supplied - {"--project", "--alignment-id", "--edit-version-id", "--json"}:
+            _json_error("invalid_arguments")
+        if args.project_argument is not None or not args.project or not args.alignment_id:
+            _json_error("invalid_arguments")
+        try:
+            state = read_alignment(
+                Path(args.project),
+                args.alignment_id,
+                edit_version_id=args.edit_version_id,
+            )
+            payload = health()
+            payload.update(state.to_dict())
+            _write_json(payload)
+            return
+        except AlignmentError as error:
+            _json_error(error.code)
+        except ValueError:
+            _json_error("invalid_arguments")
+        except (OSError, ProjectError):
+            _json_error("alignment_integrity_error")
     if args.command == "media-operation-status":
         supplied = {
             argument.split("=", 1)[0]

@@ -12,6 +12,7 @@ from roughcut.adapters.nle_time import (
     fcp7_rate,
     fcpxml_time,
     frame_boundary_ticks,
+    project_fcp7_timing,
     project_fcpxml_timing,
     ticks_to_exact_frame,
     ticks_to_frame_boundary,
@@ -159,6 +160,74 @@ def test_fcp7_rate_mapping_is_closed(
 ) -> None:
     assert fcp7_rate(rate).timebase == timebase
     assert fcp7_rate(rate).ntsc is ntsc
+
+
+def test_fcp7_50p_same_rate_preserves_2400_tick_source_out_budget(tmp_path: Path) -> None:
+    case = FCPXML_FORENSIC_CASES[0]
+    timeline = build_fcpxml_forensic_timeline(tmp_path, case)
+    template = timeline.main_track.clips[0]
+    clip_1 = replace(
+        template,
+        logical_clip_id="clip_1",
+        source_nominal_frame_rate=RationalRate(50, 1),
+        source_in_ticks=0,
+        source_out_ticks=3_599,
+        timeline_in_ticks=0,
+        timeline_out_ticks=3_599,
+        source_duration_ticks=240_000,
+        source_video_duration_ticks=240_000,
+    )
+    # Timeline 3599..6000 rounds to 2400..7200 (duration 4800); source_in 15600 rounds to 16800,
+    # making source_out 21600 (3599 ticks past selected 18001 > 2400 budget).
+    clip_2 = replace(
+        template,
+        logical_clip_id="clip_2",
+        source_nominal_frame_rate=RationalRate(50, 1),
+        source_in_ticks=15_600,
+        source_out_ticks=18_001,
+        timeline_in_ticks=3_599,
+        timeline_out_ticks=6_000,
+        source_duration_ticks=240_000,
+        source_video_duration_ticks=240_000,
+    )
+    same_50p = replace(
+        timeline,
+        frame_rate=RationalRate(50, 1),
+        duration_ticks=6_000,
+        tracks=(replace(timeline.main_track, items=(clip_1, clip_2)),),
+    )
+    with pytest.raises(NleHandoffError, match="source_out_ticks"):
+        project_fcp7_timing(same_50p)
+
+
+def test_fcp7_25p_rejects_quantized_range_exceeding_video_duration_before_audio_tail(
+    tmp_path: Path,
+) -> None:
+    case = FCPXML_FORENSIC_CASES[0]
+    timeline = build_fcpxml_forensic_timeline(tmp_path, case)
+    template = timeline.main_track.clips[0]
+    # 25p clip 20ms..960ms (2,400..115,200) projects to 40ms..1000ms (4,800..120,000).
+    # Container has 1000ms audio tail (120,000), but verified video extent is only 960ms (115,200).
+    overrun = replace(
+        template,
+        logical_clip_id="clip_tail",
+        source_nominal_frame_rate=RationalRate(25, 1),
+        source_in_ticks=2_400,
+        source_out_ticks=115_200,
+        timeline_in_ticks=0,
+        timeline_out_ticks=112_800,
+        source_duration_ticks=120_000,
+        source_video_duration_ticks=115_200,
+    )
+    short_video = replace(
+        timeline,
+        frame_rate=RationalRate(25, 1),
+        duration_ticks=112_800,
+        tracks=(replace(timeline.main_track, items=(overrun,)),),
+    )
+    with pytest.raises(NleHandoffError, match="exceeds original Source duration") as caught:
+        project_fcp7_timing(short_video)
+    assert caught.value.code == "nle_export_integrity_error"
 
 
 def test_fcp7_rate_rejects_unknown_rate() -> None:

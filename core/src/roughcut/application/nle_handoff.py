@@ -78,7 +78,8 @@ from roughcut.domain.workflow import (
 )
 
 DecisionLike: TypeAlias = EditDecision | MultiSourceEditDecision
-NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v3"
+NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v4"
+LEGACY_NLE_EXPORT_TIMING_POLICY_V3 = "frame_projection_and_audio_v3"
 LEGACY_NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v2"
 
 
@@ -412,9 +413,19 @@ def prepare_nle_export(
     )
 
 
+def _safe_ticks_per_frame(rate: RationalRate | None) -> int | None:
+    if rate is None:
+        return None
+    try:
+        return rate.ticks_per_frame
+    except ValueError:
+        return None
+
+
 def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExport:
     """Resolve timecode and frame extent for new writes after fingerprint checks."""
     source_ids = {source.source_id for source in prepared.project.sources}
+    project_step = _safe_ticks_per_frame(prepared.timeline.frame_rate)
     evidence: dict[str, tuple[int, int | None, int | None]] = {}
     for track in prepared.timeline.tracks:
         for clip in track.clips:
@@ -425,11 +436,18 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
                 clip.source_locator, clip.source_nominal_frame_rate, clip.media_types,
                 **({"prefer_rtmd": True} if prefer_rtmd else {}),
             )
+            source_step = _safe_ticks_per_frame(clip.source_nominal_frame_rate)
             same_50p_video = (
-                prepared.timeline.frame_rate.ticks_per_frame == 2400
-                and clip.source_nominal_frame_rate is not None
-                and clip.source_nominal_frame_rate.ticks_per_frame == 2400
+                "video" in clip.media_types
+                and project_step == 2400
+                and source_step == 2400
             )
+            projected_fcp7_video = (
+                prepared.route == "fcp7_xml"
+                and "video" in clip.media_types
+                and (project_step, source_step) in {(2400, 2400), (4800, 4800), (4800, 2400)}
+            )
+            requires_video_extent = same_50p_video or projected_fcp7_video
             if resolution.origin_ticks is None and (
                 prepared.route == "fcpxml" or same_50p_video or prefer_rtmd
             ):
@@ -442,7 +460,7 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
                     },
                 )
             duration, channels = clip.source_video_duration_ticks, clip.source_audio_channels
-            if (same_50p_video and duration is None) or (
+            if (requires_video_extent and duration is None) or (
                 "audio" in clip.media_types and channels is None
             ):
                 try:
@@ -450,10 +468,10 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
                 except ProbeError:
                     probe = None
                 if probe is not None:
-                    if same_50p_video:
+                    if requires_video_extent:
                         duration = duration or probe.video_duration_ticks
                     channels = channels or probe.audio_channels
-            if same_50p_video and duration is None:
+            if requires_video_extent and duration is None:
                 raise NleHandoffError(
                     "nle_export_source_frame_extent_unknown",
                     f"Source {clip.source_id!r} has no verified video frame extent",
@@ -573,6 +591,8 @@ def _approve_nle_export_locked(
             target_nle=target_nle,
         )
         legacy_request = dict(prepared.request)
+        legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY_V3
+        timing_v3_hash = nle_export_request_hash(legacy_request)
         legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY
         timing_v2_hash = nle_export_request_hash(legacy_request)
         legacy_request.pop("export_timing_policy")
@@ -582,7 +602,11 @@ def _approve_nle_export_locked(
         legacy_request.pop("clip_organization_policy")
         pre_organization_hash = nle_export_request_hash(legacy_request)
         if existing.request_hash not in {
-            prepared.request_hash, timing_v2_hash, legacy_hash, pre_organization_hash,
+            prepared.request_hash,
+            timing_v3_hash,
+            timing_v2_hash,
+            legacy_hash,
+            pre_organization_hash,
         }:
             raise _error(
                 "nle_export_action_conflict",

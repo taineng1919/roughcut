@@ -327,6 +327,7 @@ def _prepare_single_export(
             audio_codec="aac",
             audio_sample_rate=48_000,
             rotation_degrees=0,
+            video_duration_ticks=600_000,
         ),
     )
     if audio_only:
@@ -335,6 +336,7 @@ def _prepare_single_export(
             probe=replace(
                 source.probe, video_codec=None, width=None, height=None,
                 nominal_frame_rate=None, audio_codec="pcm_s16le",
+                video_duration_ticks=None,
             ),
         )
     ProjectStore(root).save(
@@ -1392,7 +1394,7 @@ def test_approved_nle_export_is_atomic_and_idempotent(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("route", ["fcpxml", "fcp7_xml"])
 @pytest.mark.parametrize(
-    "historical_policy", ["pre_organization", "organization_v1", "timing_v2"],
+    "historical_policy", ["pre_organization", "organization_v1", "timing_v2", "timing_v3"],
 )
 def test_new_policy_validates_legacy_receipt_without_rewriting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, historical_policy: str,
@@ -1410,8 +1412,11 @@ def test_new_policy_validates_legacy_receipt_without_rewriting(
     }
     prepared = nle_handoff.prepare_nle_export(root, **kwargs)
     assert prepared.request["clip_organization_policy"] == NLE_CLIP_ORGANIZATION_POLICY
+    assert prepared.request["export_timing_policy"] == "frame_projection_and_audio_v4"
     legacy_request = dict(prepared.request)
-    if historical_policy == "timing_v2":
+    if historical_policy == "timing_v3":
+        legacy_request["export_timing_policy"] = "frame_projection_and_audio_v3"
+    elif historical_policy == "timing_v2":
         legacy_request["export_timing_policy"] = "frame_projection_and_audio_v2"
     else:
         legacy_request.pop("export_timing_policy")
@@ -2163,3 +2168,216 @@ def test_sony_rtmd_export_target_isolated_from_legacy_receipts(tmp_path, monkeyp
     else:
         assert legacy_xml.findtext(".//file/timecode/frame") is None
         assert davinci_xml.findtext(".//file/timecode/frame") == "186197"
+
+
+@pytest.mark.parametrize("source_fps", [25, 50])
+def test_fcp7_25p_requires_verified_video_frame_extent_and_never_uses_audio_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_fps: int
+) -> None:
+    from roughcut.adapters.ffprobe import ProbeError
+
+    probe = MediaProbe(
+        duration_ticks=600_000,
+        container_start_ticks=0,
+        first_content_ticks=0,
+        video_codec="h264",
+        width=1920,
+        height=1080,
+        nominal_frame_rate={"numerator": source_fps, "denominator": 1},
+        is_vfr=False,
+        audio_codec="aac",
+        audio_sample_rate=48_000,
+        rotation_degrees=0,
+        video_duration_ticks=None,
+    )
+    root, edit_version_id, revision = _prepare_single_export(
+        tmp_path, frame_rate=25, source_probe=probe
+    )
+
+    def fail_probe(_path: Path) -> MediaProbe:
+        raise ProbeError("fixture stub cannot be probed")
+
+    monkeypatch.setattr(nle_handoff, "probe_media", fail_probe)
+    with pytest.raises(NleHandoffError) as missing:
+        approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id=f"missing_extent_{source_fps}",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcp7_xml",
+            destination=tmp_path / f"missing_{source_fps}.xml",
+            alignment_artifact_id=None,
+        )
+    assert missing.value.code == "nle_export_source_frame_extent_unknown"
+
+    # Now supply a read-only backfill probe whose video duration (576,000) is shorter
+    # than the container duration (600,000). Export must use 576,000 for <file>/<duration>.
+    backfilled_probe = replace(probe, video_duration_ticks=576_000, audio_channels=2)
+    monkeypatch.setattr(nle_handoff, "probe_media", lambda _path: backfilled_probe)
+    destination = tmp_path / f"backfilled_{source_fps}.xml"
+    outcome = approve_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id=f"backfilled_{source_fps}",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcp7_xml",
+        destination=destination,
+        alignment_artifact_id=None,
+    )
+    assert outcome.receipt.route == "fcp7_xml"
+    xml = ET.fromstring(destination.read_bytes())
+    expected_frames = str(576_000 // (120_000 // source_fps))
+    assert xml.findtext(".//file/duration") == expected_frames
+
+
+def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_tracks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    from roughcut import cli, m2_7_public_capability
+    from roughcut.adapters.alignment_store import AlignmentStore
+    from roughcut.application.alignments import read_alignment
+    from roughcut.domain.alignment import AlignmentError
+    from roughcut.mcp import handle_request
+
+    root = _workflow_project(tmp_path)
+    base = ProjectStore(root).load()
+    src_a = base.sources[0]
+    src_n = replace(src_a, source_id="src_n", display_name="unpaired_scene.mp4")
+    src_b = replace(src_a, source_id="src_b", display_name="aux_cam.mp4")
+    decision_base, _ = _decision("project_fixture")
+    unpaired_decision = replace(
+        decision_base,
+        edit_version_id="edit_mixed_cov",
+        proposal_snapshot=replace(
+            decision_base.proposal_snapshot,
+            proposal_id="prop_mixed_cov",
+            clips=(
+                EditClip("clip_1", "src_a", "tr_a", "seg_1", 0, 7_200_000, "paired", "一"),
+                EditClip("clip_2", "src_n", "tr_n", "seg_2", 0, 7_200_000, "unpaired", "二"),
+            ),
+            total_duration_ticks=14_400_000,
+        ),
+    )
+    empty_aux_decision = replace(
+        decision_base,
+        edit_version_id="edit_empty_aux",
+        proposal_snapshot=replace(
+            decision_base.proposal_snapshot,
+            proposal_id="prop_empty_aux",
+            clips=(unpaired_decision.proposal_snapshot.clips[1],),
+            total_duration_ticks=7_200_000,
+        ),
+    )
+    (root / "edits").mkdir(exist_ok=True)
+    for dec in (unpaired_decision, empty_aux_decision):
+        (root / "edits" / f"{dec.edit_version_id}.json").write_text(
+            json.dumps(dec.to_dict()), encoding="utf-8"
+        )
+    ProjectStore(root).save(
+        replace(
+            base,
+            revision=1,
+            sources=(src_a, src_n, src_b),
+            active_edit_version_id=unpaired_decision.edit_version_id,
+        ),
+        expected_revision=base.revision,
+    )
+    artifact = _fixture_alignment_artifact(
+        root,
+        operation_id="op_alignment",
+        alignment_id="alignment_read_test",
+        request_hash="c" * 64,
+        input_hash="d" * 64,
+        partial=True,
+    )
+    AlignmentStore(root).publish(artifact.alignment_id, artifact)
+
+    # Pure read-only alignment_read works even on Windows (no M2.7 execution guard).
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    state = read_alignment(
+        root, artifact.alignment_id, edit_version_id=unpaired_decision.edit_version_id
+    )
+    assert state.alignment_ref["alignment_id"] == artifact.alignment_id
+    assert state.alignment_ref["content_hash"] == artifact.content_hash
+    assert state.decision_coverage is not None
+    assert state.decision_coverage["is_active_decision"] is True
+    assert state.decision_coverage["decision_duration_ticks"] == 14_400_000
+    cam = state.decision_coverage["auxiliary_cameras"][0]
+    assert cam["camera_id"] == "aux"
+    assert cam["mapped_ticks"] == 7_200_000
+    assert cam["gap_ticks"] == 7_200_000
+    assert cam["empty_track"] is False
+    assert cam["gaps"] == [
+        {
+            "timeline_in_ticks": 7_200_000,
+            "timeline_out_ticks": 14_400_000,
+            "reasons": ["unpaired_main_source"],
+        }
+    ]
+
+    # When Decision contains only unpaired clips, empty_track is True (unlike parallel render prepare).
+    empty_state = read_alignment(
+        root, artifact.alignment_id, edit_version_id=empty_aux_decision.edit_version_id
+    )
+    assert empty_state.decision_coverage is not None
+    assert empty_state.decision_coverage["is_active_decision"] is False
+    empty_cam = empty_state.decision_coverage["auxiliary_cameras"][0]
+    assert empty_cam["empty_track"] is True
+    assert empty_cam["mapped_ticks"] == 0
+    assert empty_cam["gap_ticks"] == 7_200_000
+
+    # MCP round-trip
+    mcp_resp = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "alignment_read",
+                "arguments": {
+                    "project_path": str(root),
+                    "alignment_id": artifact.alignment_id,
+                    "edit_version_id": unpaired_decision.edit_version_id,
+                },
+            },
+        }
+    )
+    assert mcp_resp is not None and mcp_resp["result"]["isError"] is False
+    mcp_payload = json.loads(mcp_resp["result"]["content"][0]["text"])
+    assert mcp_payload["alignment_ref"] == state.alignment_ref
+    assert mcp_payload["decision_coverage"] == state.decision_coverage
+
+    # CLI round-trip
+    cli.main(
+        [
+            "alignment-read",
+            "--project",
+            str(root),
+            "--alignment-id",
+            artifact.alignment_id,
+            "--edit-version-id",
+            unpaired_decision.edit_version_id,
+            "--json",
+        ]
+    )
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["ok"] is True
+    assert cli_payload["tool_schema_version"] == 34
+    assert cli_payload["alignment_ref"] == state.alignment_ref
+    assert cli_payload["decision_coverage"] == state.decision_coverage
+
+    # Missing alignment / missing decision / foreign project_id fail closed
+    with pytest.raises(AlignmentError) as missing_align:
+        read_alignment(root, "alignment_missing")
+    assert missing_align.value.code == "alignment_not_found"
+    with pytest.raises(AlignmentError) as missing_dec:
+        read_alignment(root, artifact.alignment_id, edit_version_id="edit_missing")
+    assert missing_dec.value.code == "alignment_decision_not_found"
+    foreign = replace(artifact, alignment_id="alignment_foreign", project_id="proj_other_999")
+    AlignmentStore(root).publish(foreign.alignment_id, foreign)
+    with pytest.raises(AlignmentError) as foreign_err:
+        read_alignment(root, foreign.alignment_id)
+    assert foreign_err.value.code == "alignment_integrity_error"

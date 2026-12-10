@@ -43,7 +43,7 @@ def test_phase3_vectors_have_the_frozen_37_22_15_owner_surface() -> None:
 
 
 def test_schema26_adds_only_the_three_multicam_tools_and_reuses_status() -> None:
-    assert TOOL_SCHEMA_VERSION == 33
+    assert TOOL_SCHEMA_VERSION == 34
     names = [tool["name"] for tool in TOOLS]
     added = [
         "align_multicam",
@@ -53,6 +53,18 @@ def test_schema26_adds_only_the_three_multicam_tools_and_reuses_status() -> None
     assert len(names) == len(set(names))
     assert all(names.count(name) == 1 for name in added)
     assert "media_operation_status" in names
+    assert "alignment_read" in names
+    alignment_read_schema = next(
+        tool["inputSchema"] for tool in TOOLS if tool["name"] == "alignment_read"
+    )
+    assert alignment_read_schema["type"] == "object"
+    assert alignment_read_schema["additionalProperties"] is False
+    assert set(alignment_read_schema["required"]) == {"project_path", "alignment_id"}
+    assert set(alignment_read_schema["properties"]) == {
+        "project_path",
+        "alignment_id",
+        "edit_version_id",
+    }
     assert len(WORKFLOW_ACTIONS) == 9
     for name in added:
         schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
@@ -76,6 +88,7 @@ def test_schema26_cli_routes_the_three_new_commands(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     commands = (
+        "alignment-read",
         "align-multicam",
         "multicam-parallel-render-prepare",
         "multicam-parallel-render-start",

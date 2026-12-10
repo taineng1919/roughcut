@@ -151,17 +151,26 @@ def test_multicam_skill_ownership_and_confirmation_order_are_canonical() -> None
     assert "multicam_parallel_render_start" not in create
     assert "`align_multicam`" in create
     assert "`align_multicam`" not in render
+    assert "不得再由 Host 另起新 ID 手动重复调用 `align_multicam`" in create
     assert create.index("收集并向用户逐项回读主机位、副机位分组和素材授权") < create.index(
         "`workflow_action(adopt_roughcut)`"
     )
     assert create.index("`workflow_action(adopt_roughcut)`") < create.index(
-        "Host 预持有新的"
+        "`workflow_status.multicam_alignment`"
     )
-    assert create.index("Host 预持有新的") < create.index("`align_multicam`")
-    assert create.index("`align_multicam`") < create.index(
+    assert create.index("`workflow_status.multicam_alignment`") < create.index(
         "`media_operation_status`"
     )
+    assert create.index("`media_operation_status`") < create.index(
+        "`alignment_read("
+    )
     assert "分组确认只保存\n授权，不调用对轨" in create
+    assert "Adobe Premiere Pro（PR）" in render
+    assert "省略 `target_nle`" in render
+    assert "`alignment_read(" in render
+    assert "frame_rate: 50" in basics
+    assert "auxiliary_cameras: []" in basics
+    assert "sources/<source_id>.<ext>" in basics
 
     branch = render.split("### 多机位平行输出独立分支", maxsplit=1)[1].split(
         "\n1. ", maxsplit=1
@@ -270,7 +279,7 @@ def test_all_canonical_skill_contracts_are_byte_identical() -> None:
     expected = CANONICAL_CONTRACT.read_bytes()
     contract = expected.decode("utf-8")
 
-    assert "Tool schema version: 33" in contract
+    assert "Tool schema version: 34" in contract
     assert "`minItems: 1` with no `maxItems`" in contract
     for path in CANONICAL_SKILLS.values():
         assert (path.parent / "references" / "tool-contract.md").read_bytes() == expected

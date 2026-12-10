@@ -14,7 +14,7 @@ CURRENT_VERSION = bootstrap_script.core_version()
 CURRENT_HEALTH = {
     "schema_version": 1,
     "core_version": CURRENT_VERSION,
-    "tool_schema_version": 33,
+    "tool_schema_version": 34,
     "ok": True,
 }
 

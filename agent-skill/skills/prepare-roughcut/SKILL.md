@@ -5,7 +5,7 @@ description: Optional pre-import media organization and offline Roughcut / 场�
 
 # Prepare Roughcut Media (`prepare-roughcut` · `Roughcut / 场记`)
 
-本 Skill 是 `roughcut` 总入口下的**可选前置素材整理模块**（主称 `Roughcut / 场记`，兼容“素材整理 / 素材备注台”），服务于「进入 Roughcut 粗剪项目之前」的看片场记、对轨分组、可选可逆重命名与全库素材索引产出。本 Skill 不新增对外斜杠命令，也不新增 Core 确认门。
+本 Skill 是 `roughcut` 总入口下的**可选前置素材整理模块**（主称 `Roughcut / 场记`，兼容“素材整理 / 素材备注台”），服务于「进入 Roughcut 粗剪项目之前」的看片场记、主副机位文件级配对分组、可选可逆重命名与全库素材索引产出。场记阶段仅记录**文件级配对关系**（`sync_groups` / `explicit_source_pairs`），不计算也不存储时间偏移量；真正的**声音帧级对轨**在后续 Roughcut 采用粗剪（`adopt_roughcut`）后由 Core 自动执行。本 Skill 不新增对外斜杠命令，也不新增 Core 确认门。
 
 开始涉及 Roughcut 协议字段或后续导入衔接时，始终以 `references/tool-contract.md` 为准；本阶段**不创建 Roughcut 项目、不调用 `source_add`、不启动转录、不上传任何素材**。
 
@@ -82,7 +82,7 @@ python3 "<skill-dir>/scripts/material_notes_bridge.py" inspect \
 
 ### 第 6 步：交付整理结果与防改名锁定提醒
 
-交付产出文件路径与关键统计后，**必须醒目提示用户**：
+交付产出文件路径与关键统计后，向用户明确说明：场记已保存的是**文件级主副机位配对关系**（非声音时间偏移），真正的声音帧级对轨会在进入 Roughcut 并采用粗剪后由 Core 自动执行；同时**必须醒目提示用户**：
 
 > **提醒：素材整理完成后，进入 Roughcut 粗剪起请勿再手动重命名或移动硬盘中的原素材文件，以免导致后续粗剪工程、对轨或 NLE 导出断链。**
 

@@ -548,5 +548,49 @@ def test_public_multi_source_create_and_confirm_require_workflow_but_domain_read
     assert unified["decision"]["type"] == "multi_source_edit_decision"  # type: ignore[index]
     assert unified["decision"]["schema_version"] == 2  # type: ignore[index]
     assert unified["decision"]["payload"] == decision  # type: ignore[index]
+
+    unified_cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "roughcut.cli",
+            "decision-read",
+            "--project",
+            str(state["project_path"]),
+            "--edit-version-id",
+            decision_state.decision.edit_version_id,
+            "--json",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert unified_cli.returncode == 0, unified_cli.stderr
+    unified_cli_payload = json.loads(unified_cli.stdout)
+    assert unified_cli_payload["ok"] is True
+    assert unified_cli_payload["decision"]["type"] == "multi_source_edit_decision"
+    assert unified_cli_payload["decision"]["schema_version"] == 2
+    assert unified_cli_payload["decision"]["payload"] == decision
+
+    mcp_response = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "decision_read",
+                "arguments": {
+                    "project_path": str(state["project_path"]),
+                    "edit_version_id": decision_state.decision.edit_version_id,
+                },
+            },
+        }
+    )
+    assert mcp_response is not None and mcp_response["result"]["isError"] is False
+    mcp_payload = json.loads(mcp_response["result"]["content"][0]["text"])
+    assert mcp_payload["decision"]["type"] == "multi_source_edit_decision"
+    assert mcp_payload["decision"]["schema_version"] == 2
+    assert mcp_payload["decision"]["payload"] == decision
+
     with pytest.raises(ProjectError, match="does not match legacy reader"):
         read_edit_decision(Path(state["project_path"]), decision_state.decision.edit_version_id)

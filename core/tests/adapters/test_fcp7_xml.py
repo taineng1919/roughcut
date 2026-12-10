@@ -203,7 +203,7 @@ def test_fcp7_rejects_vfr_video(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("project_rate", "source_rate", "expected_message"),
     [
-        (RationalRate(25, 1), RationalRate(50, 1), "not representable"),
+        (RationalRate(24, 1), RationalRate(48, 1), "not representable"),
         (RationalRate(25, 1), RationalRate(100, 1), "zero frames"),
     ],
 )
@@ -234,11 +234,12 @@ def test_fcp7_rejects_unrepresentable_mixed_rate_duration(
         write_fcp7_xml(timeline)
 
 
-def test_fcp7_rejects_non_source_frame_aligned_boundary(tmp_path: Path) -> None:
-    base = build_mixed_rate_timeline(
+def test_fcp7_rejects_non_source_frame_aligned_boundary_on_unprojected_rate(tmp_path: Path) -> None:
+    base = build_timeline(
         tmp_path,
-        project_rate=RationalRate(25, 1),
-        source_rate=RationalRate(50, 1),
+        multicam=False,
+        rate=RationalRate(24, 1),
+        source_rate=RationalRate(24, 1),
     )
     clip = base.main_track.clips[0]
     misaligned = replace(
@@ -248,11 +249,285 @@ def test_fcp7_rejects_non_source_frame_aligned_boundary(tmp_path: Path) -> None:
     )
     timeline = replace(
         base,
+        duration_ticks=misaligned.timeline_out_ticks,
         tracks=(replace(base.main_track, items=(misaligned,)),),
     )
 
     with pytest.raises(NleHandoffError, match="not aligned to an exact source frame"):
         write_fcp7_xml(timeline)
+
+
+def test_fcp7_25p_50p_quantizes_asr_non_integer_cuts_with_mixedratesoffset(tmp_path: Path) -> None:
+    base = build_mixed_rate_timeline(
+        tmp_path,
+        project_rate=RationalRate(25, 1),
+        source_rate=RationalRate(50, 1),
+    )
+    template = base.main_track.clips[0]
+    # Real ASR millisecond durations from the Dec 10 incident: 5.620s, 5.925s, 1.235s.
+    raw_clips = (
+        replace(
+            template,
+            logical_clip_id="clip_1",
+            source_in_ticks=12_360,
+            source_out_ticks=12_360 + 674_400,
+            timeline_in_ticks=0,
+            timeline_out_ticks=674_400,
+            source_duration_ticks=24_000_000,
+            source_video_duration_ticks=24_000_000,
+        ),
+        replace(
+            template,
+            logical_clip_id="clip_2",
+            source_in_ticks=1_201_500,
+            source_out_ticks=1_201_500 + 711_000,
+            timeline_in_ticks=674_400,
+            timeline_out_ticks=1_385_400,
+            source_duration_ticks=24_000_000,
+            source_video_duration_ticks=24_000_000,
+        ),
+        replace(
+            template,
+            logical_clip_id="clip_3",
+            source_in_ticks=2_400_900,
+            source_out_ticks=2_400_900 + 148_200,
+            timeline_in_ticks=1_385_400,
+            timeline_out_ticks=1_533_600,
+            source_duration_ticks=24_000_000,
+            source_video_duration_ticks=24_000_000,
+        ),
+    )
+    timeline = replace(
+        base,
+        duration_ticks=1_533_600,
+        tracks=(replace(base.main_track, items=raw_clips),),
+    )
+    root = ET.fromstring(write_fcp7_xml(timeline))
+    sequence = root.find("./sequence")
+    assert sequence is not None
+    clipitems = root.findall("./sequence/media/video/track/clipitem")
+    assert len(clipitems) == 3
+    prev_end = 0
+    for item in clipitems:
+        start = int(item.findtext("start", "-1"))
+        end = int(item.findtext("end", "-1"))
+        in_f = int(item.findtext("in", "-1"))
+        out_f = int(item.findtext("out", "-1"))
+        mro = int(item.findtext("mixedratesoffset", "-1"))
+        assert start == prev_end
+        assert end > start
+        assert out_f - in_f == end - start
+        assert mro in {0, 1}
+        prev_end = end
+    assert int(sequence.findtext("duration", "-1")) == prev_end
+    # clip_1 source_in=12_360 -> nearest 50p frame is 5 (12_000 ticks) -> in=2, mixedratesoffset=1
+    assert clipitems[0].findtext("in") == "2"
+    assert clipitems[0].findtext("mixedratesoffset") == "1"
+
+
+def test_fcp7_25p_25p_multicam_anchors_auxiliary_within_half_frame_budget(tmp_path: Path) -> None:
+    base = build_timeline(
+        tmp_path,
+        multicam=True,
+        rate=RationalRate(25, 1),
+        source_rate=RationalRate(25, 1),
+    )
+    main_template = base.main_track.clips[0]
+    aux_template = base.auxiliary_tracks[0].clips[0]
+    # Main 122,280 ticks & aux 122,520 ticks sit on opposite sides of the 122,400 midpoint.
+    # Unanchored quantization would diverge by 4,560 ticks (> 2,400 half-frame budget);
+    # parent-anchored FCP7 projection keeps sync error at -240 ticks.
+    main_clip = replace(
+        main_template,
+        logical_clip_id="clip_main_1",
+        source_in_ticks=122_280,
+        source_out_ticks=122_280 + 240_000,
+        timeline_in_ticks=0,
+        timeline_out_ticks=240_000,
+        source_duration_ticks=2_400_000,
+        source_video_duration_ticks=2_400_000,
+    )
+    aux_clip = replace(
+        aux_template,
+        logical_clip_id="clip_aux_1",
+        source_in_ticks=122_520,
+        source_out_ticks=122_520 + 240_000,
+        timeline_in_ticks=0,
+        timeline_out_ticks=240_000,
+        source_duration_ticks=2_400_000,
+        source_video_duration_ticks=2_400_000,
+    )
+    timeline = replace(
+        base,
+        duration_ticks=240_000,
+        tracks=(
+            replace(base.main_track, items=(main_clip,)),
+            replace(base.auxiliary_tracks[0], items=(aux_clip,)),
+        ),
+    )
+    root = ET.fromstring(write_fcp7_xml(timeline))
+    v_tracks = root.findall("./sequence/media/video/track")
+    assert len(v_tracks) == 2
+    main_item = v_tracks[0].find("clipitem")
+    aux_item = v_tracks[1].find("clipitem")
+    assert main_item is not None and aux_item is not None
+    assert main_item.findtext("in") == "25"
+    assert aux_item.findtext("in") == "25"
+    assert main_item.findtext("mixedratesoffset") is None
+    assert aux_item.findtext("mixedratesoffset") is None
+
+
+def test_fcp7_25p_50p_multicam_independent_aux_tracks_with_nonzero_timecode_and_partial_coverage(
+    tmp_path: Path,
+) -> None:
+    from roughcut.domain.nle_handoff import NleHandoffGap
+
+    base = build_timeline(
+        tmp_path,
+        multicam=True,
+        rate=RationalRate(25, 1),
+        source_rate=RationalRate(50, 1),
+    )
+    main_template = base.main_track.clips[0]
+    aux_template = base.auxiliary_tracks[0].clips[0]
+    # Odd 50p source origin + non-integer ASR cut + partial auxiliary coverage (first half mapped, second half gap).
+    main_clip = replace(
+        main_template,
+        logical_clip_id="clip_m1",
+        source_in_ticks=12_360,
+        source_out_ticks=12_360 + 242_400,
+        timeline_in_ticks=0,
+        timeline_out_ticks=242_400,
+        source_duration_ticks=4_800_000,
+        source_video_duration_ticks=4_800_000,
+        source_timecode_origin_ticks=432_002_400,  # odd 50p frame origin
+    )
+    aux_clip = replace(
+        aux_template,
+        logical_clip_id="clip_a1",
+        source_in_ticks=49_800,
+        source_out_ticks=49_800 + 122_400,
+        timeline_in_ticks=0,
+        timeline_out_ticks=122_400,
+        source_duration_ticks=4_800_000,
+        source_video_duration_ticks=4_800_000,
+        source_timecode_origin_ticks=432_000_000,
+    )
+    aux_gap = NleHandoffGap(
+        gap_id="gap_1",
+        timeline_in_ticks=122_400,
+        timeline_out_ticks=242_400,
+        camera_id=aux_clip.camera_id,
+        track_id=aux_clip.track_id,
+    )
+    timeline = replace(
+        base,
+        duration_ticks=242_400,
+        tracks=(
+            replace(base.main_track, items=(main_clip,)),
+            replace(base.auxiliary_tracks[0], items=(aux_clip, aux_gap)),
+        ),
+    )
+    root = ET.fromstring(write_fcp7_xml(timeline))
+    v_tracks = root.findall("./sequence/media/video/track")
+    assert len(v_tracks) == 2
+    main_item = v_tracks[0].find("clipitem")
+    aux_item = v_tracks[1].find("clipitem")
+    assert main_item is not None and aux_item is not None
+    # Verify actual FCP7 serialized sync error <= 1,200 ticks (half 50p source frame)
+    main_src_ticks = int(main_item.findtext("in", "0")) * 4800 + int(main_item.findtext("mixedratesoffset", "0")) * 2400
+    aux_src_ticks = int(aux_item.findtext("in", "0")) * 4800 + int(aux_item.findtext("mixedratesoffset", "0")) * 2400
+    canonical_delta = aux_clip.source_in_ticks - main_clip.source_in_ticks
+    serialized_delta = aux_src_ticks - main_src_ticks
+    assert abs(serialized_delta - canonical_delta) <= 1_200
+    assert main_item.findtext("./file/timecode/frame") == str(432_002_400 // 2400)
+    assert aux_item.findtext("start") == "0"
+    assert aux_item.findtext("end") == "26"
+    assert main_item.findtext("end") == "51"
+    # Auxiliary audio track stays disabled
+    a_tracks = root.findall("./sequence/media/audio/track")
+    aux_audio_items = [item for track in a_tracks for item in track.findall("clipitem") if "clip_a1" in item.attrib["id"]]
+    assert aux_audio_items and all(item.findtext("enabled") == "FALSE" for item in aux_audio_items)
+
+
+def test_fcp7_25p_audio_only_floors_duration_to_complete_frames(tmp_path: Path) -> None:
+    base = build_timeline(
+        tmp_path,
+        multicam=False,
+        rate=RationalRate(25, 1),
+        source_rate=RationalRate(25, 1),
+    )
+    clip = replace(
+        base.main_track.clips[0],
+        media_types=("audio",),
+        source_nominal_frame_rate=None,
+        source_width=None,
+        source_height=None,
+        source_audio_channels=2,
+        source_audio_sample_rate=48_000,
+        source_in_ticks=1_000,
+        source_out_ticks=121_000,
+        timeline_in_ticks=0,
+        timeline_out_ticks=120_000,
+        source_duration_ticks=602_000,  # 125 frames + 2000 residual ticks
+        source_video_duration_ticks=None,
+    )
+    timeline = replace(
+        base,
+        duration_ticks=120_000,
+        tracks=(replace(base.main_track, media_types=("audio",), items=(clip,)),),
+    )
+    root = ET.fromstring(write_fcp7_xml(timeline))
+    file_el = root.find(".//file")
+    assert file_el is not None
+    assert file_el.findtext("duration") == "125"
+
+
+def test_fcp7_25p_50p_coalesces_contiguous_asr_cuts_preserving_mixedratesoffset(
+    tmp_path: Path,
+) -> None:
+    base = build_mixed_rate_timeline(
+        tmp_path,
+        project_rate=RationalRate(25, 1),
+        source_rate=RationalRate(50, 1),
+    )
+    template = base.main_track.clips[0]
+    # Two contiguous non-integer ASR cuts from the same 50p source starting at odd 50p frame 5 (12,000 ticks).
+    clip_a = replace(
+        template,
+        logical_clip_id="clip_a",
+        source_in_ticks=12_300,
+        source_out_ticks=12_300 + 240_000,
+        timeline_in_ticks=0,
+        timeline_out_ticks=240_000,
+        source_duration_ticks=4_800_000,
+        source_video_duration_ticks=4_800_000,
+    )
+    clip_b = replace(
+        template,
+        logical_clip_id="clip_b",
+        source_in_ticks=12_300 + 240_000,
+        source_out_ticks=12_300 + 480_000,
+        timeline_in_ticks=240_000,
+        timeline_out_ticks=480_000,
+        source_duration_ticks=4_800_000,
+        source_video_duration_ticks=4_800_000,
+    )
+    timeline = replace(
+        base,
+        duration_ticks=480_000,
+        tracks=(replace(base.main_track, items=(clip_a, clip_b)),),
+    )
+    root = ET.fromstring(write_fcp7_xml(timeline))
+    clipitems = root.findall("./sequence/media/video/track/clipitem")
+    assert len(clipitems) == 1
+    item = clipitems[0]
+    assert item.findtext("start") == "0"
+    assert item.findtext("end") == "100"
+    assert item.findtext("in") == "2"
+    assert item.findtext("out") == "102"
+    assert item.findtext("mixedratesoffset") == "1"
+    assert item.findtext("./logginginfo/lognote", "").startswith("clip_a,clip_b |")
 
 
 def test_fcp7_rejects_unrepresentable_vendor_rate(tmp_path: Path) -> None:
