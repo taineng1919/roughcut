@@ -84,7 +84,7 @@ Outline/candidate/blocks 重复 readback 必须确定性一致。candidate stale
    未声明变化、stale 和空改动。只有用户明确要求“重新设计整篇”或“重新出一版”时，
    才允许以当前稿为 parent、完整 mutable block scope 调用
    `workflow_action(submit_draft)` 创建全稿变化。
-4. 写入后调用 `content_draft_read` 读回新的 current child，同时从本次 `workflow_action(submit_draft)` 返回的 `receipt.mutation` 提取新的精确三元组 `{artifact_id, schema_version, content_hash}`，按 `script-roughcut` 用新三元组重新渲染互动审阅页且热切换同一后台审阅会话（继承既有本机/局域网模式、端口与令牌），交付摘要顶部附如实三态独立评审回执；并向用户回读修改了哪些章节、
+4. 写入后调用 `content_draft_read` 读回新的 current child，同时从本次 `workflow_action(submit_draft)` 返回的 `receipt.mutation` 提取新的精确三元组 `{artifact_id, schema_version, content_hash}`，按 `script-roughcut` 用新三元组重新渲染互动审阅页（`render_review_page.py --require-roughcut-binding`）与同版本伴生「全部同期声」页（`render_transcripts_page.py --project <project_dir> --content-draft-id <draft_id> --review-data <review_data.json> --output <transcripts.html>`），并传入 `--transcripts-html <transcripts.html>` 热切换同一后台审阅会话（继承既有本机/局域网模式、端口与令牌），交付摘要顶部附如实三态独立评审回执；并向用户回读修改了哪些章节、
    哪些章节未改变，以及 `duration_acceptance` 的 `target_duration_ticks`、
    `actual_duration_ticks`、`delta_ticks`、`status`、`tolerance_ticks` 和
    `accepted_upper_bound_ticks` 摘要及本轮时长变化。

@@ -57,7 +57,7 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
 1. **回写与精确三元组提取**：
    - 调用 `workflow_action(submit_draft)` 后，**必须从本次返回的 `receipt.mutation` 精确提取 `approve_draft` 唯一接受的三元组**：`{"artifact_id": ..., "schema_version": ..., "content_hash": ...}`（严禁附加未定义字段如路径字段，也绝不拿 `workflow_status` 中保持不变的 V1 `draft_anchor_ref` 替代 V2/V3 修订子稿）；
    - 调用 `content_draft_read(candidate_id)` 读回权威 `blocks`、`duration_acceptance`、`status`、`confirmed_by_user`（校验候选自身与直系父稿），并调用 `workflow_status` 读回当前 `run_id` 与 `presented_subjects.draft_anchor_ref`。
-2. **渲染绑定 `Roughcut / 台本` 审阅页**：
+2. **渲染绑定 `Roughcut / 台本` 审阅页与伴生「全部同期声」页**：
    - 构造 `review_data.json`（含 `draft_id`、`draft_schema_version`、`draft_content_hash`、`run_id`、`version_label`、可选 `draft_anchor_id`，且所有同期声与映射 Core block 的解说条目携带非空 `draftBlockId`；需要原声试听时补充每段 `source_id` / `original_file` / `startSeconds` / `endSeconds` / `audioSegments`），调用：
      ```sh
      python3 "<skill-dir>/scripts/render_review_page.py" \
@@ -65,12 +65,21 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
        --output "<review.html>" \
        --require-roughcut-binding
      ```
-3. **启动或热切换独立后台审阅服务（脱离 Agent 前台，传入 `--project` 开启只读原声试听）**：
+   - 同步以只读官方 CLI 渲染绑定同版本的伴生「全部同期声」页（便于导演跨素材搜索、试听并复制带精确坐标的同期声回贴进台本批注框；只调用 `project-open` / `content-draft-read` / `readable-transcript-read` / `transcript-page`，绝不调用 `workflow-status`）：
+     ```sh
+     python3 "<skill-dir>/scripts/render_transcripts_page.py" \
+       --project "<project_dir>" \
+       --content-draft-id "<draft_id>" \
+       --review-data "<review_data.json>" \
+       --output "<transcripts.html>"
+     ```
+3. **启动或热切换独立后台审阅服务（脱离 Agent 前台，传入 `--project` 与 `--transcripts-html`）**：
    - **默认本机模式**：
      ```sh
      python3 "<skill-dir>/scripts/serve_review.py" start \
        --session "<session_key>" \
        --html "<review.html>" \
+       --transcripts-html "<transcripts.html>" \
        --project "<project_dir>" \
        --open
      ```
@@ -79,10 +88,11 @@ description: Editorial drafting, dynamic scene visual perception, zero-history i
      python3 "<skill-dir>/scripts/serve_review.py" start \
        --session "<session_key>" \
        --html "<review.html>" \
+       --transcripts-html "<transcripts.html>" \
        --project "<project_dir>" \
        --lan
      ```
-     启动成功后，必须从 `start` 返回的单次 JSON stdout 中取出 `authorized_mdns_url`（主用）与 `authorized_lan_url`（IP 备用），**直接交给控制机上的用户点击在系统默认浏览器打开**（后续同一会话热切新版时，服务自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`，用户刷新同一标签页即可；若用户要求重发链接，显式调用 `serve_review.py status --session <session_key> --show-authorized-urls`）。
+     启动成功后，必须从 `start` 返回的单次 JSON stdout 中取出 `authorized_mdns_url`（主用）与 `authorized_lan_url`（IP 备用），**直接交给控制机上的用户点击在系统默认浏览器打开**（后续同一会话热切新版时，服务自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`，新版台本须同步重渲并传入新版 `--transcripts-html`，否则服务自动禁用旧伴生页以防版本错位；若用户要求重发链接，显式调用 `serve_review.py status --session <session_key> --show-authorized-urls`）。
    - 查看或停止会话：`serve_review.py status --session <session_key>` / `serve_review.py stop --session <session_key>`（停止时自动清理会话音频试听缓存）。
 4. **交付摘要顶部固定三态评审回执（严禁伪造 `已通过`）**：
    - `独立评审：已通过（模型 / 第 N 轮，结论 PASS 或 PASS WITH POLISH，已处理 X 处硬伤/主编升级项）`

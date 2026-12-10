@@ -62,7 +62,8 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
    - 使用 `scripts/render_review_page.py --require-roughcut-binding` 渲染（页头醒目呈现 `version_label · 短 draft_id`），由 `scripts/serve_review.py start --project <project_dir>` 以独立后台守护进程托管（脱离 Agent 前台，不卡住对话）：
      - 传入 `--project <project_dir>`（或 `--media-map`）即可通过白名单只读 `/api/audio` 按需切片，支持段级与划词选区原声试听（离线单文件 `file://` 自动隐藏试听按钮，零报错）；
      - 零草稿态实时自动保存与跨段批注（每条批注可带可选 `endEntryId` / `entryIds` / `rangeLabel` 与可选状态，删除后支持撤销，并在导入/加载历史存档旧 `drafts` 时提供一键转存为正式批注）；
-     - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 一键下载脱敏离线 HTML（零令牌、零本机绝对路径、沿用友好文件名）供终稿精剪对照；
+     - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 与 `/download/transcripts` 一键下载脱敏离线 HTML（零令牌、零本机绝对路径、沿用友好文件名）供终稿精剪对照；
+     - **独立伴生「全部同期声」页（`/transcripts`）**：通过 `scripts/render_transcripts_page.py` 只读调用官方 CLI（`project-open`、`content-draft-read`、`readable-transcript-read`、`transcript-page`）渲染并随 `--transcripts-html` 托管（强校验 `package_id`、`draft_id` 与 `draft_content_hash` 一致性，热切新版不继承旧伴生页，旧标签页打开返回 HTTP 409 刷新提示）；支持跨素材搜索、采用状态筛选（已采用 / 部分采用 / 未采用）、段/选区级只读试听（`/api/audio?kind=transcript`，仅真实台词被截断时标记 `X-Audio-Truncated: 1`），以及按钮复制与原生 `Cmd/Ctrl+C` 自动附带精确 Core 定位坐标；台本页支持“先粘贴同期声再划选台本句”的纯本地预览附引用流（失焦不丢目标、未点击确认前不提前写盘/POST）。
      - 默认监听本机 `127.0.0.1`（`--open` 自动拉起本机默认浏览器，零防火墙弹窗）；
      - 用户用自然语言要求局域网/另一台电脑打开时启用 `--lan` 双栈 `[::]`，配随机 `access_token`（仅 `start --lan` 单次 JSON stdout 返回 `authorized_mdns_url` 与 `authorized_lan_url` 供 Agent 直接在对话中交给控制机用户首次点击，访问后换发按 session 隔离的 `HttpOnly; SameSite=Strict` Cookie 并清掉地址栏 `?token=`；常规 `status`、`/api/health` 与全部日志严格脱敏不泄令牌；同会话 V1→V2 热切换自动继承 `mode`、`port`、`access_token`、`project` / `media_map` / `ffmpeg`）；
      - 服务端基于单调递增 `state_revision` 与逐项 `baseRev` 执行无时钟依赖结构化合并，客户端以 `state_revision` 优先处理乱序响应并独立处理写入确认与冲突提示。
@@ -76,7 +77,12 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 
 当导演通知已写完批注（读盘实时存档 `*_state.json`）或导出批注 JSON 时：
 1. 先核对 `package_id` / `draft_id` 与当前 Roughcut 活动候选稿精确一致（若不一致立即停止并向导演确认，防止跨版本误改），并确认各端已显示 `已保存` 且无未处理冲突；
-2. 同时回读 `comments[]`（含单段与跨段 `endEntryId` / `entryIds` / `rangeLabel` 批注）与任何残留旧版 `drafts{}`（若有未转存的非空旧草稿，主动向导演确认是否一并纳入，不默默忽略也不擅自执行）；
+2. 同时回读 `comments[]`（含单段与跨段 `endEntryId` / `entryIds` / `rangeLabel` 批注及可选 `quoteRange`）与任何残留旧版 `drafts{}`（若有未转存的非空旧草稿，主动向导演确认是否一并纳入，不默默忽略也不擅自执行）；
+   - **「全部同期声」粘贴引用精确回查契约**：若批注正文包含伴生页复制的 `【引用同期声｜...】（定位：p=<pid>[start:end][#occ],...｜src=<sid>｜tv=<tvid>｜seg=<segA..segB>｜vh=<vh12>）「...」`：
+     1. 先调用只读 `readable_transcript_read` 核对目标素材当前绑定的 `transcript_version_id` 与 `view_hash` 前 12 位是否与 `tv`、`vh` 一致；若因转录校字或换版导致不一致，**立即停手并向导演报告版本漂移**，绝不盲猜替换；
+     2. 整段定位（`p=<pid>`）直接传 `transcript_selection_resolve` 解析；局部定位（`p=<pid>[start:end]` 或带重复次序 `p=<pid>[start:end]#occ`）须**按单段逐次调用 `transcript_selection_resolve`**（Core 拒绝单次跨段局部选区），带 `#occ` 时必须传入 0 基 `occurrence`；
+     3. 若 Core 返回 `expanded_to_segments`（缺少可信词级时间戳，自动扩至整句边界），保留对齐后的精确 `refs` 并在展示层与交付回执中明确标注 `[待实听定点]`；
+     4. 若台本批注附带 `quoteRange`（`{start, end, occurrence}`），在同卡存在重复短语时按该字符区间与 0 基 `occurrence` 精确定位被替换的台本原句。
 3. **继承上一版展示层元数据（防丢二级分层与画面卡）**：因 Roughcut Core 仅保存一级 `section_title` 与音频 `blocks`，局部改稿重新构建 `review_data.json` 时，必须同时读回上一版 `review_data.json`（或归档展示快照），对未受改动段落继承其二级小节（`subId / subTitle`）、画面卡、字幕卡及已确认的 `已校字 / 待核听` 标注，只对本轮改稿触及的段落重新生成并更新 `draftBlockId`；
 4. 将全部确认批注编号整理为「本轮改稿核销清单」，进入 Step 1（若批注涉及现场画面核验）→ Step 2（局部改稿 + 邻域与跨章防断层）→ Step 3（独立终审逐条核销）→ Step 4（回写不可变子稿、从新 `receipt.mutation` 提取三元组重新渲染并热切审阅会话）。
 
