@@ -470,6 +470,17 @@ def _sanitize_html_for_download(html_bytes: bytes, access_token: Optional[str] =
                     entry["original_file"] = sanitized_orig
                 else:
                     entry.pop("original_file", None)
+    if isinstance(scrubbed_obj, dict) and isinstance(scrubbed_obj.get("sources"), list):
+        for src in scrubbed_obj["sources"]:
+            if not isinstance(src, dict):
+                continue
+            for fk in ("original_file", "filename"):
+                if fk in src:
+                    sanitized_src = _sanitize_original_file(src.get(fk))
+                    if sanitized_src is not None:
+                        src[fk] = sanitized_src
+                    else:
+                        src.pop(fk, None)
     safe_json = _safe_inline_json(scrubbed_obj)
     return (prefix + f"const DATA = {safe_json};\n" + suffix).encode("utf-8")
 
@@ -515,6 +526,121 @@ def extract_metadata_from_bytes(html_bytes: bytes, source_label: str = "<html_by
 
 def extract_metadata_from_html(html_path: Path) -> Dict[str, Any]:
     return extract_metadata_from_bytes(html_path.read_bytes(), str(html_path))
+
+
+def _validate_transcripts_coupling(
+    review_meta: Dict[str, Any],
+    transcripts_bytes: bytes,
+    source_label: str = "<transcripts_html>",
+) -> Dict[str, Any]:
+    """Verify companion transcripts HTML matches the served review package and draft version."""
+    tdata = _extract_embedded_data_from_bytes(transcripts_bytes, source_label)
+    if tdata.get("page_kind") != "transcripts" or not isinstance(tdata.get("sources"), list) or not isinstance(tdata.get("paragraphs"), list):
+        raise ValueError(f"Companion HTML {source_label} is not a valid transcripts page (missing page_kind='transcripts'/sources/paragraphs).")
+    t_pkg = str(tdata["package_id"])
+    r_pkg = str(review_meta["package_id"])
+    if t_pkg != r_pkg:
+        raise ValueError(
+            f"Transcripts HTML package_id ({t_pkg!r}) does not match review HTML package_id ({r_pkg!r})."
+        )
+    r_hash = str(review_meta.get("draft_content_hash") or "").strip().lower()
+    t_hash = str(tdata.get("draft_content_hash") or "").strip().lower()
+    if r_hash and t_hash and r_hash != t_hash:
+        raise ValueError(
+            f"Transcripts HTML draft_content_hash ({t_hash[:12]}) does not match review HTML ({r_hash[:12]})."
+        )
+    r_did = str(review_meta.get("draft_id") or "").strip()
+    t_did = str(tdata.get("draft_id") or "").strip()
+    if r_did and t_did and r_did != t_did:
+        raise ValueError(
+            f"Transcripts HTML draft_id ({t_did!r}) does not match review HTML ({r_did!r})."
+        )
+    return {
+        "package_id": t_pkg,
+        "draft_id": t_did or None,
+        "draft_content_hash": t_hash or None,
+        "view_hash": str(tdata.get("view_hash") or "").strip() or None,
+        "title": str(tdata.get("title") or Path(source_label).stem),
+    }
+
+
+def _build_transcript_audio_index(
+    tdata: Dict[str, Any],
+    source_catalog: Dict[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    """Build server-side per-source segment allowlist strictly from frozen transcripts HTML DATA."""
+    by_sid = source_catalog.get("by_source_id") or {}
+    by_dname = source_catalog.get("by_display_name") or {}
+    by_bname = source_catalog.get("by_basename") or {}
+    sources_meta: Dict[str, Dict[str, Any]] = {}
+    for s in tdata.get("sources") or []:
+        if isinstance(s, dict) and s.get("source_id"):
+            sources_meta[str(s["source_id"]).strip()] = s
+
+    index: Dict[str, Dict[str, Any]] = {}
+    for sid, sm in sources_meta.items():
+        matched: Optional[Dict[str, Any]] = None
+        if sid in by_sid:
+            matched = by_sid[sid]
+        if matched is None:
+            dname = str(sm.get("display_name") or "").strip()
+            if dname:
+                cands = by_dname.get(dname) or []
+                if len(cands) == 1:
+                    matched = cands[0]
+        if matched is None:
+            orig_file = str(sm.get("original_file") or sm.get("filename") or "").strip()
+            if orig_file:
+                bname = Path(orig_file.replace("\\", "/")).name
+                cands = by_bname.get(bname) or []
+                if len(cands) == 1:
+                    matched = cands[0]
+        if matched is None:
+            continue
+        index[sid] = {
+            "media_path": matched["media_path"],
+            "is_copied": bool(matched.get("is_copied")),
+            "project_root": matched.get("project_root"),
+            "seg_by_id": {},
+            "seg_count": 0,
+        }
+
+    for p in tdata.get("paragraphs") or []:
+        if not isinstance(p, dict):
+            continue
+        sid = str(p.get("source_id") or "").strip()
+        bucket = index.get(sid)
+        if bucket is None:
+            continue
+        seg_by_id = bucket["seg_by_id"]
+        for seg in p.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            seg_id = str(seg.get("segment_id") or "").strip()
+            if not seg_id or seg_id in seg_by_id:
+                continue
+            try:
+                if seg.get("start_sec") is not None and seg.get("end_sec") is not None:
+                    s_sec = float(seg["start_sec"])
+                    e_sec = float(seg["end_sec"])
+                elif seg.get("start_ticks") is not None and seg.get("end_ticks") is not None:
+                    s_sec = float(seg["start_ticks"]) / 120_000.0
+                    e_sec = float(seg["end_ticks"]) / 120_000.0
+                else:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if s_sec < 0 or e_sec < s_sec:
+                continue
+            seg_by_id[seg_id] = {
+                "idx": bucket["seg_count"],
+                "start_sec": round(s_sec, 3),
+                "end_sec": round(e_sec, 3),
+            }
+            bucket["seg_count"] += 1
+
+    # Drop sources that ended up with zero valid segments
+    return {sid: rec for sid, rec in index.items() if rec["seg_by_id"]}
 
 
 def _discover_ffmpeg(explicit: Optional[str] = None) -> Optional[str]:
@@ -799,8 +925,12 @@ class AudioClipManager:
         session_cache_dir: Path,
         snapshot_sha12: str,
         package_id: str,
+        transcript_audio_index: Optional[Dict[str, Dict[str, Any]]] = None,
+        transcripts_sha12: str = "",
     ) -> None:
         self.allowlist = allowlist
+        self.transcript_audio_index = transcript_audio_index or {}
+        self.transcripts_sha12 = transcripts_sha12
         self.ffmpeg_path = ffmpeg_path
         self.cache_dir = cache_dir
         self.session_cache_dir = session_cache_dir
@@ -816,6 +946,10 @@ class AudioClipManager:
     @property
     def audio_enabled(self) -> bool:
         return bool(self.allowlist and self.ffmpeg_path)
+
+    @property
+    def transcript_audio_enabled(self) -> bool:
+        return bool(self.transcript_audio_index and self.ffmpeg_path)
 
     def _get_key_lock(self, cache_key: str) -> threading.Lock:
         with self._key_locks_guard:
@@ -924,6 +1058,56 @@ class AudioClipManager:
         info = self.allowlist.get(entry_id)
         if info is None:
             return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Audio entry not in allowlist")
+        return self._get_clip_for_info(
+            cache_id=entry_id,
+            sha_namespace=self.snapshot_sha12,
+            info=info,
+        )
+
+    def get_transcript_clip(
+        self, source_id: str, seg_from: str, seg_to: str
+    ) -> Tuple[Optional[Path], str, Dict[str, Any], Optional[Tuple[int, str]]]:
+        src_rec = self.transcript_audio_index.get(source_id)
+        if src_rec is None:
+            return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Transcript source not in audio allowlist")
+        seg_by_id = src_rec["seg_by_id"]
+        s_from = seg_by_id.get(seg_from)
+        s_to = seg_by_id.get(seg_to)
+        if s_from is None or s_to is None:
+            return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Transcript segment not in allowlist")
+        if int(s_from["idx"]) > int(s_to["idx"]):
+            return None, "", {}, (int(HTTPStatus.BAD_REQUEST), "seg_from must not come after seg_to")
+        core_start = float(s_from["start_sec"])
+        core_end = float(s_to["end_sec"])
+        if core_end <= core_start:
+            return None, "", {}, (int(HTTPStatus.BAD_REQUEST), "Transcript segment range has non-positive duration")
+        clip_start = max(0.0, core_start - AUDIO_PAD_SECONDS)
+        raw_end = core_end + AUDIO_PAD_SECONDS
+        clip_end = min(raw_end, clip_start + AUDIO_MAX_CLIP_SECONDS)
+        info: Dict[str, Any] = {
+            "media_path": src_rec["media_path"],
+            "is_copied": bool(src_rec.get("is_copied")),
+            "project_root": src_rec.get("project_root"),
+            "clip_start": round(clip_start, 3),
+            "clip_end": round(clip_end, 3),
+            "core_start": round(core_start, 3),
+            "core_end": round(core_end, 3),
+            # Only flag truncation when actual spoken content (core_end) is cut off, not trailing pad!
+            "truncated": round(clip_end, 3) < round(core_end, 3),
+        }
+        return self._get_clip_for_info(
+            cache_id=f"tr_{source_id}_{seg_from}_{seg_to}",
+            sha_namespace=f"tr:{self.transcripts_sha12}",
+            info=info,
+        )
+
+    def _get_clip_for_info(
+        self,
+        *,
+        cache_id: str,
+        sha_namespace: str,
+        info: Dict[str, Any],
+    ) -> Tuple[Optional[Path], str, Dict[str, Any], Optional[Tuple[int, str]]]:
         if not self.ffmpeg_path:
             return None, "", {}, (int(HTTPStatus.SERVICE_UNAVAILABLE), "FFmpeg is not available")
         if (
@@ -949,11 +1133,11 @@ class AudioClipManager:
         dur = max(0.1, round(clip_end - clip_start, 3))
 
         key_material = (
-            f"{self.snapshot_sha12}|{entry_id}|{resolved_media}|{st.st_size}|{st.st_mtime_ns}|"
+            f"{sha_namespace}|{cache_id}|{resolved_media}|{st.st_size}|{st.st_mtime_ns}|"
             f"{clip_start:.3f}|{clip_end:.3f}"
         )
         key_hash = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:12]
-        entry_slug = _stable_id_slug(entry_id, fallback="entry", max_prefix=20)
+        entry_slug = _stable_id_slug(cache_id, fallback="entry", max_prefix=20)
         m4a_path = self.cache_dir / f"rcclip_{entry_slug}_{key_hash}.m4a"
         wav_path = self.cache_dir / f"rcclip_{entry_slug}_{key_hash}.wav"
         if m4a_path.is_symlink() or wav_path.is_symlink():
@@ -1258,6 +1442,27 @@ class ReviewStateStore:
         range_label = str(op.get("rangeLabel") or "")
         return entry_id, end_entry_id, entry_ids, range_label
 
+    @staticmethod
+    def _normalize_quote_range(raw: Any) -> Optional[Dict[str, int]]:
+        if not isinstance(raw, dict):
+            return None
+        s = raw.get("start")
+        e = raw.get("end")
+        if (
+            isinstance(s, bool)
+            or not isinstance(s, int)
+            or isinstance(e, bool)
+            or not isinstance(e, int)
+            or s < 0
+            or e <= s
+        ):
+            return None
+        out: Dict[str, int] = {"start": s, "end": e}
+        occ = raw.get("occurrence")
+        if not isinstance(occ, bool) and isinstance(occ, int) and occ >= 0:
+            out["occurrence"] = occ
+        return out
+
     def _normalize_loaded_state(self, data: Dict[str, Any]) -> Dict[str, Any]:
         file_pkg = data.get("package_id")
         if file_pkg is not None and str(file_pkg) != self.meta["package_id"]:
@@ -1289,6 +1494,11 @@ class ReviewStateStore:
                 cc["entryIds"] = entry_ids
                 cc["rangeLabel"] = range_label
                 cc["status"] = str(cc.get("status") or "")
+                qr = self._normalize_quote_range(cc.get("quoteRange")) if str(cc.get("quote") or "") else None
+                if qr is not None:
+                    cc["quoteRange"] = qr
+                else:
+                    cc.pop("quoteRange", None)
                 if not isinstance(cc.get("rev"), int) or isinstance(cc.get("rev"), bool):
                     cc["rev"] = max(1, rev) if rev > 0 else 1
                 norm_comments.append(cc)
@@ -1424,6 +1634,9 @@ class ReviewStateStore:
                         "updatedTs": op.get("updatedTs"),
                         "rev": next_rev,
                     }
+                    new_qr = self._normalize_quote_range(op.get("quoteRange")) if new_comment["quote"] else None
+                    if new_qr is not None:
+                        new_comment["quoteRange"] = new_qr
                     comments_by_id[cid] = new_comment
                     changed = True
                 else:
@@ -1444,6 +1657,16 @@ class ReviewStateStore:
                         updated["status"] = str(op.get("status", existing.get("status", "")))
                         updated["text"] = str(op.get("text", existing.get("text", "")))
                         updated["quote"] = str(op.get("quote", existing.get("quote", "")))
+                        if not updated["quote"]:
+                            updated.pop("quoteRange", None)
+                        elif "quoteRange" in op:
+                            norm_qr = self._normalize_quote_range(op.get("quoteRange"))
+                            if norm_qr is not None:
+                                updated["quoteRange"] = norm_qr
+                            else:
+                                updated.pop("quoteRange", None)
+                        elif updated["quote"] != existing.get("quote"):
+                            updated.pop("quoteRange", None)
                         if any(k in op for k in ("entryId", "endEntryId", "entryIds", "rangeLabel")):
                             merged_range_src = {
                                 "entryId": op.get("entryId", existing.get("entryId", "")),
@@ -1466,6 +1689,7 @@ class ReviewStateStore:
                             updated["status"] != existing.get("status")
                             or updated["text"] != existing.get("text")
                             or updated["quote"] != existing.get("quote")
+                            or updated.get("quoteRange") != existing.get("quoteRange")
                             or updated.get("entryId") != existing.get("entryId")
                             or updated.get("endEntryId") != existing.get("endEntryId")
                             or updated.get("entryIds") != existing.get("entryIds")
@@ -1714,6 +1938,11 @@ def make_handler(
     served_html_bytes: Optional[bytes] = None,
     snapshot_sha12: Optional[str] = None,
     audio_manager: Optional[AudioClipManager] = None,
+    transcripts_snapshot_path: Optional[Path] = None,
+    raw_transcripts_bytes: Optional[bytes] = None,
+    served_transcripts_bytes: Optional[bytes] = None,
+    transcripts_sha12: Optional[str] = None,
+    transcripts_download_name: Optional[str] = None,
 ):
     expected_pkg = store.meta["package_id"]
     safe_ascii_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", download_name).strip("._-") or "roughcut_review.html"
@@ -1728,6 +1957,19 @@ def make_handler(
     frozen_served: Optional[bytes] = served_html_bytes
     if frozen_served is None and frozen_raw is not None:
         frozen_served = _inject_snapshot_meta(frozen_raw, resolved_sha12)
+
+    frozen_transcripts_raw: Optional[bytes] = raw_transcripts_bytes
+    if frozen_transcripts_raw is None and transcripts_snapshot_path is not None and transcripts_snapshot_path.is_file():
+        frozen_transcripts_raw = transcripts_snapshot_path.read_bytes()
+    resolved_transcripts_sha12 = transcripts_sha12 or (
+        hashlib.sha256(frozen_transcripts_raw).hexdigest()[:12] if frozen_transcripts_raw is not None else ""
+    )
+    frozen_transcripts_served: Optional[bytes] = served_transcripts_bytes
+    if frozen_transcripts_served is None and frozen_transcripts_raw is not None:
+        frozen_transcripts_served = _inject_snapshot_meta(frozen_transcripts_raw, resolved_transcripts_sha12)
+    eff_tr_dl_name = transcripts_download_name or f"{Path(download_name).stem}_全部同期声.html"
+    safe_ascii_tr_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", eff_tr_dl_name).strip("._-") or "roughcut_transcripts.html"
+    utf8_tr_dl = quote(eff_tr_dl_name, safe="")
 
     class ReviewHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1845,6 +2087,89 @@ def make_handler(
                 )
                 return
 
+            if req_path == "/transcripts":
+                extra = {}
+                if mode_flag == "lan" and access_token:
+                    if self._has_valid_query_token(parsed.query):
+                        extra["Set-Cookie"] = (
+                            f"{cookie_name}={access_token}; HttpOnly; SameSite=Strict; Path=/"
+                        )
+                    elif not (self._has_valid_cookie() or self._has_valid_header_token()):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "Valid access token or session cookie is required"},
+                        )
+                        return
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                req_pkg = (qs.get("package_id") or [""])[0]
+                req_ver = (qs.get("v") or [""])[0]
+                valid_vers = {v for v in (resolved_sha12, resolved_transcripts_sha12) if v}
+                if (req_pkg and req_pkg != expected_pkg) or (req_ver and req_ver not in valid_vers):
+                    latest_link = (
+                        '<a href="/transcripts" style="display:inline-block;padding:7px 14px;background:#1f1f1f;'
+                        'color:#fff;border-radius:8px;text-decoration:none;margin-right:8px">打开最新版全部同期声</a>'
+                        if frozen_transcripts_served is not None
+                        else ""
+                    )
+                    stale_html = (
+                        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                        "<title>台本已更新 · Roughcut</title></head>"
+                        "<body style=\"font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;"
+                        "background:#f7f7f7;color:#1f1f1f;padding:48px 20px;\">"
+                        "<div style=\"max-width:520px;margin:0 auto;background:#fff;border:1px solid #e6e6e6;"
+                        "border-radius:12px;padding:24px 26px;\">"
+                        "<h2 style=\"margin:0 0 10px;font-size:17px;\">当前台本已更新到新版本</h2>"
+                        "<p style=\"margin:0 0 18px;font-size:13.5px;line-height:1.7;color:#555;\">"
+                        "你刚才从旧版台本标签页打开了「全部同期声」。为避免引用到旧版时码或错位版本，"
+                        "请先刷新台本页，或直接打开当前最新版。</p>"
+                        f"{latest_link}"
+                        "<a href=\"/\" style=\"display:inline-block;padding:7px 14px;border:1px solid #d4d4d4;"
+                        "color:#1f1f1f;border-radius:8px;text-decoration:none;\">返回最新版台本</a>"
+                        "</div></body></html>"
+                    ).encode("utf-8")
+                    self._send_bytes(
+                        HTTPStatus.CONFLICT,
+                        stale_html,
+                        "text/html; charset=utf-8",
+                        extra_headers=extra or None,
+                    )
+                    return
+                if frozen_transcripts_served is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "Transcripts companion page is not configured for this review session"},
+                    )
+                    return
+                if resolved_transcripts_sha12:
+                    extra["X-Roughcut-Snapshot-Sha"] = resolved_transcripts_sha12
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    frozen_transcripts_served,
+                    "text/html; charset=utf-8",
+                    extra_headers=extra or None,
+                )
+                return
+
+            if req_path == "/download/transcripts":
+                if not self._is_authenticated_non_entry():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Authentication required"})
+                    return
+                if frozen_transcripts_raw is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Transcripts snapshot not found"})
+                    return
+                sanitized_tr = _sanitize_html_for_download(frozen_transcripts_raw, access_token=access_token)
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    sanitized_tr,
+                    "text/html; charset=utf-8",
+                    extra_headers={
+                        "Content-Disposition": (
+                            f'attachment; filename="{safe_ascii_tr_dl}"; filename*=UTF-8\'\'{utf8_tr_dl}'
+                        )
+                    },
+                )
+                return
+
             if req_path == "/download/html":
                 if not self._is_authenticated_non_entry():
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Authentication required"})
@@ -1870,19 +2195,35 @@ def make_handler(
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Authentication required"})
                     return
                 qs = parse_qs(parsed.query, keep_blank_values=True)
+                req_kind = (qs.get("kind") or ["entry"])[0]
                 req_pkg = (qs.get("package_id") or [""])[0]
                 req_ver = (qs.get("v") or [""])[0]
-                req_entry = (qs.get("entry") or [""])[0]
-                if req_pkg != expected_pkg or not resolved_sha12 or req_ver != resolved_sha12:
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {"error": "Snapshot version or package_id mismatch; please reload page"},
-                    )
-                    return
-                if not req_entry or audio_manager is None:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Audio entry not available"})
-                    return
-                clip_path, ctype, info, err = audio_manager.get_clip(req_entry)
+                if req_kind == "transcript":
+                    if req_pkg != expected_pkg or not resolved_transcripts_sha12 or req_ver != resolved_transcripts_sha12:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "Transcripts snapshot version or package_id mismatch; please reload page"},
+                        )
+                        return
+                    req_src = (qs.get("src") or [""])[0]
+                    req_seg_from = (qs.get("seg_from") or [""])[0]
+                    req_seg_to = (qs.get("seg_to") or [""])[0]
+                    if not req_src or not req_seg_from or not req_seg_to or audio_manager is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Transcript audio range not available"})
+                        return
+                    clip_path, ctype, info, err = audio_manager.get_transcript_clip(req_src, req_seg_from, req_seg_to)
+                else:
+                    req_entry = (qs.get("entry") or [""])[0]
+                    if req_pkg != expected_pkg or not resolved_sha12 or req_ver != resolved_sha12:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "Snapshot version or package_id mismatch; please reload page"},
+                        )
+                        return
+                    if not req_entry or audio_manager is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Audio entry not available"})
+                        return
+                    clip_path, ctype, info, err = audio_manager.get_clip(req_entry)
                 if err is not None or clip_path is None:
                     status_code, msg = err if err is not None else (int(HTTPStatus.NOT_FOUND), "Audio clip unavailable")
                     self._send_json(status_code, {"error": msg})
@@ -1900,6 +2241,10 @@ def make_handler(
                     "X-Clip-Start": f"{float(info['clip_start']):.3f}",
                     "X-Clip-End": f"{float(info['clip_end']):.3f}",
                 }
+                if info.get("core_start") is not None:
+                    common_headers["X-Core-Start"] = f"{float(info['core_start']):.3f}"
+                if info.get("core_end") is not None:
+                    common_headers["X-Core-End"] = f"{float(info['core_end']):.3f}"
                 if info.get("truncated"):
                     common_headers["X-Audio-Truncated"] = "1"
 
@@ -1969,6 +2314,9 @@ def make_handler(
                     "package_id": expected_pkg,
                     "snapshot_sha12": resolved_sha12,
                     "audio_enabled": bool(audio_manager and audio_manager.audio_enabled),
+                    "transcripts_enabled": frozen_transcripts_served is not None,
+                    "transcripts_sha12": resolved_transcripts_sha12 or None,
+                    "transcripts_audio_enabled": bool(audio_manager and audio_manager.transcript_audio_enabled),
                     "draft_id": store.meta.get("draft_id"),
                     "draft_schema_version": store.meta.get("draft_schema_version"),
                     "draft_content_hash": store.meta.get("draft_content_hash"),
@@ -2436,6 +2784,8 @@ def _run_server_loop(
     project_dir: Optional[Path] = None,
     media_map_path: Optional[Path] = None,
     ffmpeg_path: Optional[str] = None,
+    transcripts_snapshot_path: Optional[Path] = None,
+    transcripts_download_name: Optional[str] = None,
 ) -> int:
     resolved_registry = registry_dir.expanduser().resolve() if registry_dir is not None else _default_registry_dir()
     source_catalog: Dict[str, Any] = {"by_source_id": {}, "by_display_name": {}, "by_basename": {}}
@@ -2456,6 +2806,24 @@ def _run_server_loop(
     raw_snapshot_bytes = snapshot_path.read_bytes()
     snapshot_sha12 = hashlib.sha256(raw_snapshot_bytes).hexdigest()[:12]
     served_html_bytes = _inject_snapshot_meta(raw_snapshot_bytes, snapshot_sha12)
+
+    raw_transcripts_bytes: Optional[bytes] = None
+    transcripts_sha12 = ""
+    served_transcripts_bytes: Optional[bytes] = None
+    transcript_audio_index: Dict[str, Dict[str, Any]] = {}
+    if transcripts_snapshot_path is not None:
+        if not transcripts_snapshot_path.is_file():
+            raise ValueError(f"Transcripts HTML file not found: {transcripts_snapshot_path}")
+        raw_transcripts_bytes = transcripts_snapshot_path.read_bytes()
+        _validate_transcripts_coupling(meta, raw_transcripts_bytes, str(transcripts_snapshot_path))
+        transcripts_sha12 = hashlib.sha256(raw_transcripts_bytes).hexdigest()[:12]
+        served_transcripts_bytes = _inject_snapshot_meta(raw_transcripts_bytes, transcripts_sha12)
+        if project_dir is not None or media_map_path is not None:
+            try:
+                t_embedded = _extract_embedded_data_from_bytes(raw_transcripts_bytes, str(transcripts_snapshot_path))
+                transcript_audio_index = _build_transcript_audio_index(t_embedded, source_catalog)
+            except Exception:
+                transcript_audio_index = {}
 
     allowlist: Dict[str, Dict[str, Any]] = {}
     if project_dir is not None or media_map_path is not None:
@@ -2483,6 +2851,8 @@ def _run_server_loop(
         session_cache_dir=session_cache_dir,
         snapshot_sha12=snapshot_sha12,
         package_id=meta["package_id"],
+        transcript_audio_index=transcript_audio_index,
+        transcripts_sha12=transcripts_sha12,
     )
 
     bind_info: Dict[str, Any] = {"bind_address": "", "dual_stack": False, "warning": None}
@@ -2499,6 +2869,11 @@ def _run_server_loop(
         served_html_bytes=served_html_bytes,
         snapshot_sha12=snapshot_sha12,
         audio_manager=audio_manager,
+        transcripts_snapshot_path=transcripts_snapshot_path,
+        raw_transcripts_bytes=raw_transcripts_bytes,
+        served_transcripts_bytes=served_transcripts_bytes,
+        transcripts_sha12=transcripts_sha12 or None,
+        transcripts_download_name=transcripts_download_name,
     )
     server, actual_bind = create_server(
         mode_flag == "lan",
@@ -2527,6 +2902,9 @@ def _run_server_loop(
         "snapshot_path": str(snapshot_path),
         "snapshot_sha12": snapshot_sha12,
         "audio_enabled": audio_manager.audio_enabled,
+        "transcripts_enabled": served_transcripts_bytes is not None,
+        "transcripts_sha12": transcripts_sha12 or None,
+        "transcripts_audio_enabled": audio_manager.transcript_audio_enabled,
         "state_path": str(state_path),
         "package_id": meta["package_id"],
         "cookie_name": cookie_name,
@@ -2592,6 +2970,10 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         project_dir=Path(cfg["project_dir"]) if cfg.get("project_dir") else None,
         media_map_path=Path(cfg["media_map_path"]) if cfg.get("media_map_path") else None,
         ffmpeg_path=cfg.get("ffmpeg_path"),
+        transcripts_snapshot_path=(
+            Path(cfg["transcripts_snapshot_path"]) if cfg.get("transcripts_snapshot_path") else None
+        ),
+        transcripts_download_name=cfg.get("transcripts_download_name"),
     )
 
 
@@ -2638,13 +3020,22 @@ def cmd_start(args: argparse.Namespace) -> int:
     explicit_project_dir = Path(args.project).expanduser().resolve() if getattr(args, "project", None) else None
     explicit_media_map = Path(args.media_map).expanduser().resolve() if getattr(args, "media_map", None) else None
     explicit_ffmpeg = getattr(args, "ffmpeg", None)
+    explicit_transcripts_html = (
+        Path(args.transcripts_html).expanduser().resolve() if getattr(args, "transcripts_html", None) else None
+    )
+    explicit_transcripts_bytes: Optional[bytes] = None
 
-    # 1. Pre-validate new HTML + state + explicit media/write isolation BEFORE touching session lock or stopping any existing daemon.
+    # 1. Pre-validate new HTML + optional transcripts HTML + state + explicit media/write isolation BEFORE touching session lock or stopping any existing daemon.
     try:
         html_bytes = html_path.read_bytes()
         meta = extract_metadata_from_bytes(html_bytes, str(html_path))
         if args.package_id:
             meta["package_id"] = args.package_id
+        if explicit_transcripts_html is not None:
+            if not explicit_transcripts_html.is_file():
+                raise ValueError(f"Transcripts HTML file not found: {explicit_transcripts_html}")
+            explicit_transcripts_bytes = explicit_transcripts_html.read_bytes()
+            _validate_transcripts_coupling(meta, explicit_transcripts_bytes, str(explicit_transcripts_html))
         default_state, default_backup = _default_state_and_backup(html_path, meta["package_id"])
         state_path = Path(args.state).expanduser().resolve() if args.state else default_state
         backup_dir = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else default_backup
@@ -2782,6 +3173,44 @@ def cmd_start(args: argparse.Namespace) -> int:
 
             snapshot_path = _write_immutable_snapshot(registry_dir, session_key, meta["package_id"], html_bytes)
 
+            transcripts_snapshot_path: Optional[Path] = None
+            transcripts_download_name: Optional[str] = None
+            if explicit_transcripts_html is not None and explicit_transcripts_bytes is not None:
+                transcripts_snapshot_path = _write_immutable_snapshot(
+                    registry_dir,
+                    session_key,
+                    f"{meta['package_id']}_transcripts",
+                    explicit_transcripts_bytes,
+                )
+                transcripts_download_name = explicit_transcripts_html.name
+            elif old_spec is not None and old_spec.get("transcripts_snapshot_path"):
+                # Version-safe inheritance: ONLY inherit companion transcripts if package_id, draft_id,
+                # and draft_content_hash all match the same draft version (never bind stale transcripts to a new draft).
+                old_meta = old_spec.get("meta") or {}
+                if meta.get("draft_content_hash") or old_meta.get("draft_content_hash"):
+                    same_version = (
+                        old_meta.get("package_id") == meta.get("package_id")
+                        and old_meta.get("draft_id") == meta.get("draft_id")
+                        and old_meta.get("draft_content_hash") == meta.get("draft_content_hash")
+                    )
+                else:
+                    old_snap = Path(str(old_spec.get("snapshot_path") or ""))
+                    same_version = (
+                        old_meta.get("package_id") == meta.get("package_id")
+                        and old_meta.get("version") == meta.get("version")
+                        and old_snap.is_file()
+                        and old_snap.read_bytes() == html_bytes
+                    )
+                old_tr_path = Path(str(old_spec["transcripts_snapshot_path"]))
+                if same_version and old_tr_path.is_file():
+                    try:
+                        _validate_transcripts_coupling(meta, old_tr_path.read_bytes(), str(old_tr_path))
+                        transcripts_snapshot_path = old_tr_path
+                        transcripts_download_name = old_spec.get("transcripts_download_name") or old_tr_path.name
+                    except Exception:
+                        transcripts_snapshot_path = None
+                        transcripts_download_name = None
+
             if args.lan:
                 mode_flag = "lan"
             elif args.local:
@@ -2820,6 +3249,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "snapshot_path": str(snapshot_path),
                 "source_html_path": str(html_path),
                 "download_name": html_path.name,
+                "transcripts_snapshot_path": str(transcripts_snapshot_path) if transcripts_snapshot_path is not None else None,
+                "transcripts_download_name": transcripts_download_name,
                 "state_path": str(state_path),
                 "backup_dir": str(backup_dir),
                 "registry_dir": str(registry_dir),
@@ -2872,6 +3303,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                         "snapshot_path": old_spec["snapshot_path"],
                         "source_html_path": old_spec.get("source_html_path"),
                         "download_name": old_spec.get("download_name") or "roughcut_review.html",
+                        "transcripts_snapshot_path": old_spec.get("transcripts_snapshot_path"),
+                        "transcripts_download_name": old_spec.get("transcripts_download_name"),
                         "state_path": old_spec["state_path"],
                         "backup_dir": old_spec["backup_dir"],
                         "registry_dir": old_spec.get("registry_dir") or str(registry_dir),
@@ -2941,6 +3374,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         "snapshot_path": str(snapshot_path),
         "snapshot_sha12": ready_data.get("snapshot_sha12"),
         "audio_enabled": bool(ready_data.get("audio_enabled", False)),
+        "transcripts_enabled": bool(ready_data.get("transcripts_enabled", False)),
+        "transcripts_sha12": ready_data.get("transcripts_sha12"),
+        "transcripts_audio_enabled": bool(ready_data.get("transcripts_audio_enabled", False)),
         "state_path": str(state_path),
         "log_path": record["log_path"],
         "cookie_name": cookie_name,
@@ -3002,6 +3438,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "version_label": (rec.get("meta") or {}).get("version_label"),
         "state_path": rec.get("state_path"),
         "snapshot_path": rec.get("snapshot_path"),
+        "transcripts_enabled": bool(health.get("transcripts_enabled")) if running and health else bool(rec.get("transcripts_snapshot_path")),
+        "transcripts_sha12": health.get("transcripts_sha12") if running and health else None,
         "token_configured": bool(rec.get("access_token")),
     }
     if running:
@@ -3160,6 +3598,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
     project_dir = Path(args.project).expanduser().resolve() if getattr(args, "project", None) else None
     media_map_path = Path(args.media_map).expanduser().resolve() if getattr(args, "media_map", None) else None
     ffmpeg_path = getattr(args, "ffmpeg", None)
+    transcripts_html_path = (
+        Path(args.transcripts_html).expanduser().resolve() if getattr(args, "transcripts_html", None) else None
+    )
+    if transcripts_html_path is not None:
+        if not transcripts_html_path.is_file():
+            print(
+                json.dumps({"ok": False, "error": f"Transcripts HTML file not found: {transcripts_html_path}"}, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            _validate_transcripts_coupling(meta, transcripts_html_path.read_bytes(), str(transcripts_html_path))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
 
     try:
         media_dirs: List[Path] = []
@@ -3210,6 +3663,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             project_dir=project_dir,
             media_map_path=media_map_path,
             ffmpeg_path=ffmpeg_path,
+            transcripts_snapshot_path=transcripts_html_path,
+            transcripts_download_name=transcripts_html_path.name if transcripts_html_path is not None else None,
         )
     except (StatePackageMismatchError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
@@ -3237,6 +3692,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--project", default=None, help="Optional Roughcut project directory (read-only) for /api/audio")
     p_start.add_argument("--media-map", default=None, help="Optional read-only JSON mapping source_id/source -> media path")
     p_start.add_argument("--ffmpeg", default=None, help="Optional explicit ffmpeg binary path")
+    p_start.add_argument("--transcripts-html", default=None, help="Optional companion「全部同期声」HTML path")
     p_start.set_defaults(func=cmd_start)
 
     p_status = sub.add_parser("status", help="Inspect live review session status (tokens redacted by default)")
@@ -3272,6 +3728,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--project", default=None, help="Optional Roughcut project directory (read-only) for /api/audio")
     p_serve.add_argument("--media-map", default=None, help="Optional read-only JSON mapping source_id/source -> media path")
     p_serve.add_argument("--ffmpeg", default=None, help="Optional explicit ffmpeg binary path")
+    p_serve.add_argument("--transcripts-html", default=None, help="Optional companion「全部同期声」HTML path")
     p_serve.set_defaults(func=cmd_serve)
 
     p_daemon = sub.add_parser("_daemon", help=argparse.SUPPRESS)

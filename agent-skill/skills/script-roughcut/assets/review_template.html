@@ -24,10 +24,12 @@ __STYLE_CSS__
       </div>
     </div>
     <div class="spacer"></div>
+    <a class="btn" id="openTranscripts" href="/transcripts" target="_blank" rel="noopener" style="display:none">全部同期声 ↗</a>
     <div class="menu" id="menu">
       <button type="button" class="btn" id="menuBtn">导出 <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m3 4.5 3 3 3-3"/></svg></button>
       <div class="menu-pop">
         <a class="menu-item" id="downloadHtmlLink" href="/download/html" style="display:none">下载离线 HTML</a>
+        <a class="menu-item" id="downloadTranscriptsLink" href="/download/transcripts" style="display:none">下载离线全部同期声 HTML</a>
         <button type="button" id="downloadDraft" data-act="script">导出完整文字稿</button>
         <button type="button" id="exportMd" data-act="md">导出批注 Markdown</button>
         <button type="button" id="exportJson" data-act="json">导出批注 JSON</button>

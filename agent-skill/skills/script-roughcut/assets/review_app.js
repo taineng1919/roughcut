@@ -614,6 +614,7 @@
 
       const hitCardIds = [];
       const hitCardSet = new Set();
+      let firstHitCardEl = null;
       const segIndicesByCard = new Map();
       const blockChunks = [];
       let currentBlock = null;
@@ -670,6 +671,7 @@
                   if (!hitCardSet.has(cardId)) {
                     hitCardSet.add(cardId);
                     hitCardIds.push(cardId);
+                    if (!firstHitCardEl) firstHitCardEl = cardEl;
                   }
                   const segEl = parentEl.closest('[data-seg-idx]');
                   if (segEl && segEl.dataset && segEl.dataset.segIdx != null && segEl.dataset.segIdx !== '') {
@@ -697,15 +699,89 @@
         };
       }
       const entryId = hitCardIds[0];
+      let quoteRange = null;
+      if (firstHitCardEl && typeof firstHitCardEl.querySelectorAll === 'function') {
+        try {
+          const bodyEls = Array.from(firstHitCardEl.querySelectorAll('.turn-txt, .p-text'));
+          if (bodyEls.length) {
+            const fullParts = [];
+            let cpCursor = 0;
+            let minHitCp = null;
+            let maxHitCp = null;
+            const qrClip = document.createRange();
+            for (let bi = 0; bi < bodyEls.length; bi += 1) {
+              if (bi > 0) {
+                fullParts.push('\n');
+                cpCursor += 1;
+              }
+              const bEl = bodyEls[bi];
+              const bWalker = document.createTreeWalker(bEl, NodeFilter.SHOW_TEXT);
+              let btn = bWalker.nextNode();
+              while (btn) {
+                const bVal = btn.nodeValue || '';
+                const bCpLen = Array.from(bVal).length;
+                fullParts.push(bVal);
+                if (bVal.length > 0) {
+                  try {
+                    qrClip.selectNodeContents(btn);
+                    const cSE = range.compareBoundaryPoints(Range.START_TO_END, qrClip);
+                    const cES = range.compareBoundaryPoints(Range.END_TO_START, qrClip);
+                    if (cSE > 0 && cES < 0) {
+                      const cSS = range.compareBoundaryPoints(Range.START_TO_START, qrClip);
+                      const cEE = range.compareBoundaryPoints(Range.END_TO_END, qrClip);
+                      const ls = cSS > 0 && range.startContainer === btn ? range.startOffset : 0;
+                      const le = cEE < 0 && range.endContainer === btn ? range.endOffset : bVal.length;
+                      const hs = cpCursor + Array.from(bVal.slice(0, ls)).length;
+                      const he = cpCursor + Array.from(bVal.slice(0, le)).length;
+                      if (he > hs) {
+                        if (minHitCp === null || hs < minHitCp) minHitCp = hs;
+                        if (maxHitCp === null || he > maxHitCp) maxHitCp = he;
+                      }
+                    }
+                  } catch (_) {}
+                }
+                cpCursor += bCpLen;
+                btn = bWalker.nextNode();
+              }
+            }
+            if (minHitCp !== null && maxHitCp !== null && maxHitCp > minHitCp) {
+              const fullBody = fullParts.join('');
+              const fullCps = Array.from(fullBody);
+              const rawSelStr = fullCps.slice(minHitCp, maxHitCp).join('');
+              const lm = rawSelStr.match(/^\s+/);
+              const tm = rawSelStr.match(/\s+$/);
+              const stCp = minHitCp + (lm ? Array.from(lm[0]).length : 0);
+              const enCp = maxHitCp - (tm ? Array.from(tm[0]).length : 0);
+              if (enCp > stCp) {
+                const qCps = fullCps.slice(stCp, enCp);
+                const qStr = qCps.join('');
+                if (qStr === cleanText) {
+                  let occ = 0;
+                  const qLen = qCps.length;
+                  for (let i = 0; i <= fullCps.length - qLen; i += 1) {
+                    if (i === stCp) break;
+                    let eq = true;
+                    for (let j = 0; j < qLen; j += 1) {
+                      if (fullCps[i + j] !== qCps[j]) { eq = false; break; }
+                    }
+                    if (eq) occ += 1;
+                  }
+                  quoteRange = { start: stCp, end: enCp, occurrence: occ };
+                }
+              }
+            }
+          }
+        } catch (_) {}
+      }
       const entry = entriesById ? entriesById[entryId] : null;
       const segs = entry && Array.isArray(entry.audioSegments) ? entry.audioSegments : [];
       if (!segs.length || (entry && entry.nonContiguousAudio)) {
-        return { sameCard: true, entryId, text: cleanText, audioRange: null };
+        return { sameCard: true, entryId, text: cleanText, quoteRange, audioRange: null };
       }
       const rawIndices = segIndicesByCard.get(entryId) || [];
       const validIdx = rawIndices.filter(i => Number.isInteger(i) && i >= 0 && i < segs.length);
       if (!validIdx.length) {
-        return { sameCard: true, entryId, text: cleanText, audioRange: null };
+        return { sameCard: true, entryId, text: cleanText, quoteRange, audioRange: null };
       }
       const minIdx = Math.min(...validIdx);
       const maxIdx = Math.max(...validIdx);
@@ -713,6 +789,7 @@
         sameCard: true,
         entryId,
         text: cleanText,
+        quoteRange,
         minIdx,
         maxIdx,
         audioRange: [segs[minIdx].startSeconds, segs[maxIdx].endSeconds],
@@ -890,6 +967,16 @@
     return entries.slice(lo, mx + 1).map(e => e.id);
   }
 
+  function normalizeQuoteRange(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const s = raw.start;
+    const e = raw.end;
+    if (!Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e <= s) return null;
+    const out = { start: s, end: e };
+    if (Number.isInteger(raw.occurrence) && raw.occurrence >= 0) out.occurrence = raw.occurrence;
+    return out;
+  }
+
   function normalizeComment(raw) {
     if (!raw || typeof raw !== 'object' || !raw.id) return null;
     const entryId = String(raw.entryId || '').trim();
@@ -903,19 +990,24 @@
         : (endEntryId !== entryId ? [entryId, endEntryId] : [entryId]);
     }
     const rLabel = String(raw.rangeLabel || '').trim() || (entryId ? rangeLabelFor(entryId, endEntryId) : '');
-    return {
+    const quoteStr = String(raw.quote || '');
+    const norm = {
       ...raw,
       id: String(raw.id),
       entryId,
       endEntryId,
       entryIds,
       rangeLabel: rLabel,
-      quote: String(raw.quote || ''),
+      quote: quoteStr,
       status: String(raw.status || ''),
       text: String(raw.text || ''),
       created: String(raw.created || nowHm()),
       createdTs: Number(raw.createdTs) || Date.now(),
     };
+    const qr = quoteStr ? normalizeQuoteRange(raw.quoteRange) : null;
+    if (qr) norm.quoteRange = qr;
+    else delete norm.quoteRange;
+    return norm;
   }
 
   // Speaker colors (6 muted tones + neutral gray for interviewer/host)
@@ -953,6 +1045,7 @@
   let serverOnline = false;
   let serverMode = 'offline';
   let audioEnabled = false;
+  let transcriptsEnabled = false;
   let snapshotStale = false;
   let syncTimer = null;
 
@@ -964,9 +1057,15 @@
   let noteComposing = false;
   let editingId = null;
   let pendingQuote = '';
+  let pendingQuoteRange = null;
   let pendingQuoteSourceId = '';
   let pendingQuoteSourceEndId = '';
   let pendingQuoteAuto = false;
+  let recentQuoteTargetId = '';
+  let recentQuoteTargetEntryId = '';
+  let pendingEditQuoteForId = '';
+  let pendingEditQuoteText = '';
+  let pendingEditQuoteRange = null;
   let selRangeAuto = false;
   let skipNextCollapseQuoteClear = false;
   let suppressAutoQuoteKey = '';
@@ -1638,6 +1737,47 @@
     return true;
   }
 
+  function transcriptsUrlForEntry(e) {
+    const qs = [];
+    if (DATA.package_id) qs.push(`package_id=${encodeURIComponent(DATA.package_id)}`);
+    if (PAGE_SNAPSHOT_SHA) qs.push(`v=${encodeURIComponent(PAGE_SNAPSHOT_SHA)}`);
+    const base = `/transcripts${qs.length ? '?' + qs.join('&') : ''}`;
+    if (!e) return base;
+    const h = [];
+    if (e.source_id) h.push(`src=${encodeURIComponent(e.source_id)}`);
+    const b = clipBounds(e);
+    const tSec = b && Number.isFinite(b.coreStart)
+      ? b.coreStart
+      : (typeof e.startSeconds === 'number' && Number.isFinite(e.startSeconds) ? e.startSeconds : null);
+    if (tSec !== null) h.push(`t=${encodeURIComponent(tSec.toFixed(2))}`);
+    if (e.id) h.push(`entry=${encodeURIComponent(e.id)}`);
+    return h.length ? `${base}#${h.join('&')}` : base;
+  }
+
+  function syncTranscriptsLinksInPlace() {
+    const topLink = $('openTranscripts');
+    if (topLink) {
+      topLink.style.display = transcriptsEnabled ? '' : 'none';
+      if (transcriptsEnabled) topLink.href = transcriptsUrlForEntry(null);
+    }
+    const dlTr = $('downloadTranscriptsLink');
+    if (dlTr) {
+      dlTr.style.display = transcriptsEnabled ? '' : 'none';
+      if (transcriptsEnabled) dlTr.download = `${safeFileStem(DATA.title)}_全部同期声.html`;
+    }
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      for (const foot of document.querySelectorAll('.orig-foot')) {
+        if (foot && foot.style) foot.style.display = transcriptsEnabled ? '' : 'none';
+      }
+      if (transcriptsEnabled) {
+        for (const a of document.querySelectorAll('.orig-all-link[data-entry]')) {
+          const ent = E(a.dataset.entry);
+          if (ent) a.href = transcriptsUrlForEntry(ent);
+        }
+      }
+    }
+  }
+
   function cardHTML(e) {
     const s = srcInfo(e);
     const n = notesOn(e.id).length;
@@ -1668,9 +1808,10 @@
     if (e.evidence) noteRows.push(`<div class="d-row"><b>依据</b><span>${esc(e.evidence)}</span></div>`);
     if (noteRows.length) detailParts += `<div class="d-notes">${noteRows.join('')}</div>`;
     if (e.fullSourceText) {
+      const trFoot = `<div class="orig-foot" style="display:${transcriptsEnabled ? '' : 'none'}"><a class="orig-all-link" data-entry="${esc(e.id)}" href="${esc(transcriptsUrlForEntry(e))}" target="_blank" rel="noopener">没找到？在全部同期声中查看 ↗</a></div>`;
       detailParts += `<div class="orig" id="o-${esc(e.id)}">${String(e.fullSourceText).split('\n').map((l, i) => (
         `<span class="ln ${l.startsWith('▶') ? 'hit' : ''} ${playable ? 'playable' : ''}" data-line="${esc(e.id)}|${i}">${esc(l)}</span>`
-      )).join('')}</div>`;
+      )).join('')}${trFoot}</div>`;
     }
 
     const cls = [
@@ -2066,13 +2207,109 @@
     toast('已丢弃旧版草稿');
   }
 
-  /* ---------- Right Pane (Zero-Draft Inline Editing) ---------- */
+  /* ---------- Right Pane (Zero-Draft Inline Editing + Order B Local Preview Quote) ---------- */
+  function clampQuoteRange(qr, clippedText, fullSelectedText) {
+    if (!qr || !clippedText) return null;
+    const norm = normalizeQuoteRange(qr);
+    if (!norm) return null;
+    if (!fullSelectedText || clippedText === fullSelectedText) return norm;
+    const cpLen = Array.from(clippedText).length;
+    if (cpLen <= 0) return null;
+    return {
+      start: norm.start,
+      end: norm.start + cpLen,
+      occurrence: Number.isInteger(norm.occurrence) ? norm.occurrence : 0,
+    };
+  }
+
+  function clearOrderBPreview(removeDom = true) {
+    pendingEditQuoteForId = '';
+    pendingEditQuoteText = '';
+    pendingEditQuoteRange = null;
+    if (removeDom && $('asideBody') && typeof $('asideBody').querySelectorAll === 'function') {
+      for (const el of $('asideBody').querySelectorAll('[data-preview-quote]')) {
+        if (el && typeof el.remove === 'function') el.remove();
+      }
+    }
+  }
+
+  function clearOrderBTarget() {
+    recentQuoteTargetId = '';
+    recentQuoteTargetEntryId = '';
+    clearOrderBPreview(true);
+  }
+
+  function isOrderBEligibleNote(cid, entryId) {
+    if (!cid || !entryId) return false;
+    if (cid !== recentQuoteTargetId || entryId !== recentQuoteTargetEntryId) return false;
+    if (!isSingle() || selA !== entryId) return false;
+    const n = NOTE(cid);
+    if (!n) return false;
+    const isMulti = (n.endEntryId && n.endEntryId !== n.entryId) || (Array.isArray(n.entryIds) && n.entryIds.length > 1);
+    if (isMulti || n.entryId !== entryId) return false;
+    if (String(n.quote || '').trim()) return false;
+    return true;
+  }
+
+  function renderOrderBPreviewInPlace(cid, quoteText) {
+    const box = $('asideBody');
+    if (!box || typeof box.querySelectorAll !== 'function' || typeof box.querySelector !== 'function') return false;
+    for (const el of box.querySelectorAll('[data-preview-quote]')) {
+      if (el && typeof el.remove === 'function') el.remove();
+    }
+    if (!cid || !quoteText) return false;
+    const cards = [...box.querySelectorAll('.note[data-note]')];
+    const targetEl = cards.find(el => el.dataset && el.dataset.note === cid);
+    if (!targetEl || typeof targetEl.insertAdjacentHTML !== 'function') return false;
+    const html = `<div class="n-quote preview" data-preview-quote="${esc(cid)}"><span>${esc(quoteText)}</span><button type="button" data-preview-qx="${esc(cid)}" title="移除待附引用">×</button></div>`;
+    const rangeChip = targetEl.querySelector('.n-range');
+    if (rangeChip && typeof rangeChip.insertAdjacentHTML === 'function') {
+      rangeChip.insertAdjacentHTML('afterend', html);
+    } else {
+      targetEl.insertAdjacentHTML('afterbegin', html);
+    }
+    return true;
+  }
+
+  function commitOrderBPreview(cid, explicitText, explicitRange, immediateServer = false) {
+    const n = NOTE(cid);
+    if (!n) {
+      clearOrderBTarget();
+      return false;
+    }
+    const qText = explicitText !== undefined
+      ? String(explicitText || '')
+      : (pendingEditQuoteForId === cid ? pendingEditQuoteText : '');
+    const qRange = explicitRange !== undefined
+      ? explicitRange
+      : (pendingEditQuoteForId === cid ? pendingEditQuoteRange : null);
+    if (!qText) return false;
+    const baseRev = dirtyCommentUpserts.has(n.id) ? dirtyCommentUpserts.get(n.id).baseRev : currentCommentServerRev(n.id);
+    n.quote = qText;
+    const normQr = normalizeQuoteRange(qRange);
+    if (normQr) n.quoteRange = normQr;
+    else delete n.quoteRange;
+    n.updated = nowHm();
+    n.updatedTs = Date.now();
+    dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev, editGen: ++editGenCounter });
+    clearOrderBTarget();
+    persist(immediateServer);
+    return true;
+  }
+
   function noteHTML(n, showRange) {
     const isMulti = (n.endEntryId && n.endEntryId !== n.entryId) || (Array.isArray(n.entryIds) && n.entryIds.length > 1);
     const chip = showRange && isMulti
       ? `<span class="n-range">${esc(n.rangeLabel || rangeLabelFor(n.entryId, n.endEntryId))}</span>`
       : '';
-    const q = n.quote ? `<div class="n-quote"><span>${esc(n.quote)}</span></div>` : '';
+    let q = '';
+    if (n.quote) {
+      q = editingId === n.id
+        ? `<div class="n-quote"><span>${esc(n.quote)}</span><button type="button" data-clear-quote="${esc(n.id)}" title="移除引用">×</button></div>`
+        : `<div class="n-quote"><span>${esc(n.quote)}</span></div>`;
+    } else if (pendingEditQuoteForId === n.id && pendingEditQuoteText) {
+      q = `<div class="n-quote preview" data-preview-quote="${esc(n.id)}"><span>${esc(pendingEditQuoteText)}</span><button type="button" data-preview-qx="${esc(n.id)}" title="移除待附引用">×</button></div>`;
+    }
     if (editingId === n.id) {
       return `<div class="note editing" data-note="${esc(n.id)}">${chip}${q}<textarea class="n-edit" data-edit="${esc(n.id)}" rows="1">${esc(n.text)}</textarea><div class="n-foot"><span>${esc(n.created)} · 边写边保存</span><button type="button" class="n-del" data-del="${esc(n.id)}">删除</button></div></div>`;
     }
@@ -2207,9 +2444,11 @@
     selB = b || a;
     editingId = null;
     pendingQuote = '';
+    pendingQuoteRange = null;
     pendingQuoteSourceId = '';
     pendingQuoteSourceEndId = '';
     pendingQuoteAuto = false;
+    clearOrderBTarget();
     selRangeAuto = false;
     skipNextCollapseQuoteClear = false;
     suppressAutoQuoteKey = '';
@@ -2489,6 +2728,13 @@
     }
     if (confirmedImportedKeys.length) {
       commitImportedLegacyDraftsStorage({ removeKeys: confirmedImportedKeys });
+    }
+
+    if (recentQuoteTargetId) {
+      const targetNote = NOTE(recentQuoteTargetId);
+      if (!targetNote || String(targetNote.quote || '').trim()) {
+        clearOrderBTarget();
+      }
     }
 
     persistLocalOnly();
@@ -2772,6 +3018,8 @@
       apiUrl = '';
       serverMode = 'offline';
       audioEnabled = false;
+      transcriptsEnabled = false;
+      syncTranscriptsLinksInPlace();
       updateHeaderSaveState();
       maybeShowIframeBanner();
       return;
@@ -2792,6 +3040,8 @@
       apiUrl = '/api/state';
       serverMode = health.mode === 'lan' ? 'lan' : 'local';
       audioEnabled = Boolean(health.audio_enabled && PAGE_SNAPSHOT_SHA);
+      transcriptsEnabled = Boolean(health.transcripts_enabled);
+      syncTranscriptsLinksInPlace();
       const dl = $('downloadHtmlLink');
       if (dl) {
         dl.style.display = '';
@@ -2810,6 +3060,8 @@
       apiUrl = '';
       serverMode = 'offline';
       audioEnabled = false;
+      transcriptsEnabled = false;
+      syncTranscriptsLinksInPlace();
       updateHeaderSaveState();
       maybeShowIframeBanner();
       return;
@@ -2948,7 +3200,23 @@
         out += `> ${NO(id)}｜${KIND[e.type] || e.type}${e.source ? `｜${e.source} ${e.stamp || ''}` : ''}｜${String(e.text || '').replace(/\n/g, ' ')}\n`;
       }
       const statusPrefix = n.status ? `[${n.status}] ` : '';
-      out += `\n- ${statusPrefix}${n.quote ? `【引用：${n.quote}】` : ''}${n.text}\n\n`;
+      let quotePrefix = '';
+      if (n.quote) {
+        let locHint = '';
+        const qr = normalizeQuoteRange(n.quoteRange);
+        if (qr && ids.length === 1) {
+          const ent0 = E(ids[0]);
+          const bodyStr = ent0
+            ? ((Array.isArray(ent0.turns) && ent0.turns.length) ? ent0.turns.map(t => t.text).join('\n') : String(ent0.text || ''))
+            : '';
+          if (bodyStr && bodyStr.indexOf(n.quote) !== bodyStr.lastIndexOf(n.quote)) {
+            const occLabel = Number.isInteger(qr.occurrence) ? `第${qr.occurrence + 1}处，` : '';
+            locHint = `（${occLabel}字位${qr.start}-${qr.end}）`;
+          }
+        }
+        quotePrefix = `【引用${locHint}：${n.quote}】`;
+      }
+      out += `\n- ${statusPrefix}${quotePrefix}${n.text}\n\n`;
     }
     return out;
   }
@@ -3022,6 +3290,7 @@
         rangeLabel: n.rangeLabel || '',
         status: n.status || '',
         quote: n.quote || '',
+        quoteRange: n.quoteRange,
         text: n.text,
         created: n.created || nowHm(),
         createdTs: n.createdTs || Date.now(),
@@ -3493,7 +3762,8 @@
 
   function selectionSignature(info) {
     if (!info || !info.entryId) return '';
-    return `${info.entryId}|${info.endEntryId || info.entryId}|${info.text || ''}`;
+    const qr = info.quoteRange ? `|${info.quoteRange.start}:${info.quoteRange.end}` : '';
+    return `${info.entryId}|${info.endEntryId || info.entryId}|${info.text || ''}${qr}`;
   }
 
   function positionFloatBar(range) {
@@ -3519,6 +3789,9 @@
   }
 
   function clearAutoPendingQuoteIfIdle() {
+    if (pendingEditQuoteForId) {
+      clearOrderBPreview(true);
+    }
     if (!pendingQuoteAuto) return;
     const nt = $('newText');
     const activeNew = Boolean(
@@ -3530,6 +3803,7 @@
     );
     if (editingId || noteComposing || activeNew) return;
     pendingQuote = '';
+    pendingQuoteRange = null;
     pendingQuoteSourceId = '';
     pendingQuoteSourceEndId = '';
     pendingQuoteAuto = false;
@@ -3571,15 +3845,40 @@
 
     const nt = $('newText');
     const hasTypedNew = Boolean(nt && String(nt.value || '').trim().length > 0);
-    if (
+    const nextQuote = resolved.text.slice(0, 140);
+    const nextRange = resolved.sameCard ? clampQuoteRange(resolved.quoteRange, nextQuote, resolved.text) : null;
+
+    // Order B (paste-first -> drag script): pure local transient preview inside the recently created/opened note (ZERO premature POST)
+    const orderBActive = Boolean(
+      resolved.sameCard
+      && !noteComposing
+      && !hasTypedNew
+      && sig !== suppressAutoQuoteKey
+      && (!editingId || editingId === recentQuoteTargetId)
+      && isOrderBEligibleNote(recentQuoteTargetId, resolved.entryId)
+    );
+    if (orderBActive) {
+      const changedPreview = (
+        pendingEditQuoteForId !== recentQuoteTargetId
+        || pendingEditQuoteText !== nextQuote
+      );
+      pendingEditQuoteForId = recentQuoteTargetId;
+      pendingEditQuoteText = nextQuote;
+      pendingEditQuoteRange = nextRange;
+      if (changedPreview) {
+        renderOrderBPreviewInPlace(recentQuoteTargetId, nextQuote);
+      }
+    } else if (
       !editingId
       && !noteComposing
       && !hasTypedNew
       && (!pendingQuote || pendingQuoteAuto)
       && sig !== suppressAutoQuoteKey
     ) {
+      if (recentQuoteTargetId && (!resolved.sameCard || resolved.entryId !== recentQuoteTargetEntryId)) {
+        clearOrderBTarget();
+      }
       const targetEnd = resolved.endEntryId || resolved.entryId;
-      const nextQuote = resolved.text.slice(0, 140);
       const shouldUpdateCards = !resolved.sameCard || !inSel(resolved.entryId) || selRangeAuto;
       const cardsChanged = shouldUpdateCards
         ? syncSelectedCardsInPlace(resolved.entryId, targetEnd)
@@ -3592,6 +3891,7 @@
         || !pendingQuoteAuto
       );
       pendingQuote = nextQuote;
+      pendingQuoteRange = nextRange;
       pendingQuoteSourceId = resolved.entryId;
       pendingQuoteSourceEndId = targetEnd;
       pendingQuoteAuto = true;
@@ -3648,13 +3948,14 @@
       const info = activeFloatSelection;
       if (fb && fb.classList) fb.classList.remove('show');
       activeFloatSelection = null;
-      // Preserve pendingQuote ONLY when it originates from the exact card being auditioned (never leak another card's quote)
+      // Preserve pendingQuote or Order B preview ONLY when it originates from the exact card being auditioned
       const quoteMatchesPlayCard = Boolean(
-        pendingQuote
-        && info
+        info
         && info.sameCard
-        && pendingQuoteSourceId === info.entryId
-        && pendingQuoteSourceEndId === info.entryId
+        && (
+          (pendingQuote && pendingQuoteSourceId === info.entryId && pendingQuoteSourceEndId === info.entryId)
+          || (pendingEditQuoteForId && recentQuoteTargetEntryId === info.entryId)
+        )
       );
       if (quoteMatchesPlayCard) skipNextCollapseQuoteClear = true;
       const s = typeof getSelection === 'function' ? getSelection() : null;
@@ -3693,16 +3994,31 @@
         flushPendingScriptRerender();
         return;
       }
+      const nextQuote = info.text.slice(0, 140);
+      const nextRange = info.sameCard ? clampQuoteRange(info.quoteRange, nextQuote, info.text) : null;
+      if (info.sameCard && isOrderBEligibleNote(recentQuoteTargetId, info.entryId)) {
+        const targetId = recentQuoteTargetId;
+        flushPendingScriptRerender();
+        suppressAutoQuoteKey = '';
+        skipNextCollapseQuoteClear = false;
+        if (commitOrderBPreview(targetId, nextQuote, nextRange, true)) {
+          editingId = targetId;
+          renderAside(false);
+          return;
+        }
+      }
       if (!info.sameCard && info.endEntryId) {
         setSel(info.entryId, info.endEntryId);
       } else if (!inSel(info.entryId)) {
         setSel(info.entryId, info.entryId);
       } else {
+        clearOrderBTarget();
         flushPendingScriptRerender();
       }
       suppressAutoQuoteKey = '';
       skipNextCollapseQuoteClear = false;
-      pendingQuote = info.text.slice(0, 140);
+      pendingQuote = nextQuote;
+      pendingQuoteRange = nextRange;
       pendingQuoteSourceId = info.entryId;
       pendingQuoteSourceEndId = info.endEntryId || info.entryId;
       pendingQuoteAuto = false;
@@ -3747,6 +4063,7 @@
       rangeLabel: rangeLabelFor(r[0], r[1]),
       text: t.value,
       quote: pendingQuote,
+      quoteRange: pendingQuote ? pendingQuoteRange : null,
       status: '',
       created: nowHm(),
       createdTs: ts,
@@ -3755,10 +4072,18 @@
     comments.push(n);
     dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev: 0, editGen: ++editGenCounter });
     pendingQuote = '';
+    pendingQuoteRange = null;
     pendingQuoteSourceId = '';
     pendingQuoteSourceEndId = '';
     pendingQuoteAuto = false;
     editingId = n.id;
+    if (r[0] === r[1] && !n.quote) {
+      recentQuoteTargetId = n.id;
+      recentQuoteTargetEntryId = r[0];
+      clearOrderBPreview(true);
+    } else {
+      clearOrderBTarget();
+    }
 
     const box = $('newNote');
     if (box && box.classList && typeof box.insertAdjacentHTML === 'function') {
@@ -3792,6 +4117,9 @@
     dirtyCommentDeletes.add(cid);
     removeConflictsMatching(x => x && x.kind === 'comment' && x.commentId === cid);
     editingId = null;
+    if (cid === recentQuoteTargetId || cid === pendingEditQuoteForId) {
+      clearOrderBTarget();
+    }
     lastDeleted = { ...removed };
     persist(true);
     refreshCards(affectedIds);
@@ -3851,6 +4179,18 @@
         if (next) setTimeout(() => { if ($('newText') && $('newText').focus) $('newText').focus(); }, 0);
       }
     });
+    $('asideBody').addEventListener('mousedown', ev => {
+      const t = ev && ev.target;
+      if (t && t.dataset && (t.dataset.clearQuote || t.dataset.previewQx)) {
+        if (ev.preventDefault) ev.preventDefault();
+      }
+    });
+    $('asideBody').addEventListener('focusin', ev => {
+      const t = ev && ev.target;
+      if (t && t.id === 'newText') {
+        clearOrderBTarget();
+      }
+    });
     $('asideBody').addEventListener('focusout', ev => {
       const t = ev && ev.target;
       if (!t || !t.dataset || !t.dataset.edit) return;
@@ -3865,15 +4205,63 @@
         }
         if (apiUrl && dirtyCommentUpserts.has(id)) persist(true);
         const focusNew = typeof document !== 'undefined' && document.activeElement && document.activeElement.id === 'newText';
+        if (focusNew) clearOrderBTarget();
         renderAside(focusNew);
       }, 0);
     });
     $('asideBody').addEventListener('click', ev => {
       const t = ev && ev.target;
       if (!t) return;
+      if (t.dataset && t.dataset.previewQx) {
+        const curSel = typeof getSelection === 'function' ? getSelection() : null;
+        const curInfo = activeFloatSelection || resolveSelectionAudioRange(curSel, entById);
+        suppressAutoQuoteKey = selectionSignature(curInfo);
+        skipNextCollapseQuoteClear = false;
+        clearOrderBPreview(true);
+        return;
+      }
+      if (t.dataset && t.dataset.clearQuote) {
+        const cid = t.dataset.clearQuote;
+        const n = NOTE(cid);
+        if (n) {
+          const baseRev = dirtyCommentUpserts.has(n.id) ? dirtyCommentUpserts.get(n.id).baseRev : currentCommentServerRev(n.id);
+          n.quote = '';
+          delete n.quoteRange;
+          n.updated = nowHm();
+          n.updatedTs = Date.now();
+          dirtyCommentUpserts.set(n.id, { op: { ...n }, baseRev, editGen: ++editGenCounter });
+          const isSingleNote = (!n.endEntryId || n.endEntryId === n.entryId) && (!Array.isArray(n.entryIds) || n.entryIds.length <= 1);
+          if (isSingleNote && isSingle() && selA === n.entryId) {
+            recentQuoteTargetId = n.id;
+            recentQuoteTargetEntryId = n.entryId;
+          }
+          persist(false);
+          renderAside(false);
+        }
+        return;
+      }
+      const previewEl = typeof t.closest === 'function' ? t.closest('[data-preview-quote]') : null;
       const open = typeof t.closest === 'function' ? t.closest('[data-open]') : null;
-      if (open) {
-        editingId = open.dataset.open;
+      const targetNoteId = (open && open.dataset.open) || (previewEl && previewEl.dataset.previewQuote) || '';
+      if (targetNoteId) {
+        if (pendingEditQuoteForId === targetNoteId) {
+          commitOrderBPreview(targetNoteId, undefined, undefined, false);
+        } else {
+          const n = NOTE(targetNoteId);
+          const isSingleNote = Boolean(
+            n
+            && (!n.endEntryId || n.endEntryId === n.entryId)
+            && (!Array.isArray(n.entryIds) || n.entryIds.length <= 1)
+          );
+          if (isSingleNote && isSingle() && selA === n.entryId && !String(n.quote || '').trim()) {
+            recentQuoteTargetId = n.id;
+            recentQuoteTargetEntryId = n.entryId;
+            clearOrderBPreview(true);
+          } else {
+            clearOrderBTarget();
+          }
+        }
+        editingId = targetNoteId;
         renderAside(false);
         return;
       }
@@ -3887,6 +4275,7 @@
         suppressAutoQuoteKey = selectionSignature(curInfo);
         skipNextCollapseQuoteClear = false;
         pendingQuote = '';
+        pendingQuoteRange = null;
         pendingQuoteSourceId = '';
         pendingQuoteSourceEndId = '';
         pendingQuoteAuto = false;
@@ -3916,6 +4305,7 @@
         entryIds: Array.isArray(old.entryIds) && old.entryIds.length ? [...old.entryIds] : idsBetween(old.entryId, old.endEntryId || old.entryId),
         rangeLabel: old.rangeLabel || rangeLabelFor(old.entryId, old.endEntryId || old.entryId),
         quote: old.quote || '',
+        quoteRange: old.quote ? old.quoteRange : null,
         status: old.status || '',
         text: old.text,
         created: old.created || nowHm(),

@@ -42,8 +42,10 @@ ROOT = Path(__file__).resolve().parents[3]
 SKILL_DIR = ROOT / "agent-skill" / "skills" / "script-roughcut"
 PREP_SCRIPT = SKILL_DIR / "scripts" / "prep_scene_media.py"
 RENDER_SCRIPT = SKILL_DIR / "scripts" / "render_review_page.py"
+RENDER_TRANSCRIPTS_SCRIPT = SKILL_DIR / "scripts" / "render_transcripts_page.py"
 SERVE_SCRIPT = SKILL_DIR / "scripts" / "serve_review.py"
 APP_JS = SKILL_DIR / "assets" / "review_app.js"
+TRANSCRIPTS_APP_JS = SKILL_DIR / "assets" / "transcripts_app.js"
 CANONICAL_CONTRACT = ROOT / "docs" / "agent-tool-contract.md"
 
 PRIVATE_OR_MODEL_RE = re.compile(
@@ -3918,5 +3920,978 @@ def test_review_theme_css_excludes_card_chrome_from_cross_card_selection() -> No
     orig_match = re.search(r"(?m)^\.orig\s*\{([^}]*)\}", css)
     assert orig_match is not None
     assert "user-select: none" not in orig_match.group(1)
+
+
+def test_render_transcripts_page_project_cli_and_exact_adoption(tmp_path: Path) -> None:
+    """Verify read-only CLI flags (--content-draft-id, --offset/--limit, transcript-page),
+    exact Core _adoption_by_segment coverage (adopted vs partial vs unadopted),
+    and zero leakage of local absolute paths."""
+    cli_log = tmp_path / "cli_calls.jsonl"
+    fake_cli = tmp_path / "fake_roughcut_cli.py"
+    view_hash = "b" * 64
+    draft_hash = "c" * 64
+
+    fake_cli.write_text(
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+sub = args[0]
+with open({str(cli_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args, ensure_ascii=False) + "\\n")
+
+def flag(name):
+    idx = args.index(name)
+    return args[idx + 1]
+
+if sub == "workflow-status":
+    raise SystemExit("FORBIDDEN: render_transcripts_page must never call workflow-status")
+
+if sub == "project-open":
+    print(json.dumps({{
+        "ok": True,
+        "project": {{
+            "project_id": "proj_demo",
+            "name": "示例人物片",
+            "revision": 7,
+            "active_transcript_versions": {{"src_01": "tv_01"}},
+            "sources": [{{
+                "source_id": "src_01",
+                "display_name": "01_深度采访",
+                "duration_ticks": 120_000 * 300,
+                "locator": {{"absolute_path": "/Users/secretuser/Movies/A机/C0011.MP4"}}
+            }}]
+        }}
+    }}, ensure_ascii=False))
+elif sub == "content-draft-read":
+    did = flag("--content-draft-id")
+    assert did == "draft_v2", f"Unexpected draft id: {{did}}"
+    print(json.dumps({{
+        "ok": True,
+        "content_draft": {{
+            "content_draft_id": "draft_v2",
+            "source_bindings": [{{"source_id": "src_01", "transcript_version_id": "tv_01"}}],
+            "blocks": [
+                {{
+                    "kind": "source_excerpt",
+                    "block_id": "blk_001",
+                    "refs": [
+                        {{"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_01", "start_ticks": 120000, "end_ticks": 360000}},
+                        {{"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_02", "start_ticks": 360000, "end_ticks": 600000}},
+                    ]
+                }},
+                {{
+                    "kind": "source_excerpt",
+                    "block_id": "blk_002",
+                    "refs": [
+                        # Only half of seg_03 covered (600000..840000 vs full 600000..1080000) -> MUST be partial!
+                        {{"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_03", "start_ticks": 600000, "end_ticks": 840000}},
+                    ]
+                }},
+            ]
+        }}
+    }}, ensure_ascii=False))
+elif sub == "readable-transcript-read":
+    offset = int(flag("--offset"))
+    limit = int(flag("--limit"))
+    assert limit == 200
+    all_paras = [
+        {{
+            "paragraph_id": "para_001",
+            "display_number": "P001",
+            "source_id": "src_01",
+            "transcript_version_id": "tv_01",
+            "source_display_name": "01_深度采访",
+            "person_name": "张三",
+            "local_speaker_id": "spk_0",
+            "text": "第一句已校对文本。\\n第二句完整入选。",
+            "start_ticks": 120000,
+            "end_ticks": 600000,
+            "refs": [
+                {{"segment_id": "seg_01", "start_ticks": 120000, "end_ticks": 360000}},
+                {{"segment_id": "seg_02", "start_ticks": 360000, "end_ticks": 600000}},
+            ]
+        }},
+        {{
+            "paragraph_id": "para_002",
+            "display_number": "P002",
+            "source_id": "src_01",
+            "transcript_version_id": "tv_01",
+            "source_display_name": "01_深度采访",
+            "person_name": "张三",
+            "local_speaker_id": "spk_0",
+            "text": "第三句只用了一半。\\n第四句完全没用。",
+            "start_ticks": 600000,
+            "end_ticks": 1320000,
+            "refs": [
+                {{"segment_id": "seg_03", "start_ticks": 600000, "end_ticks": 1080000}},
+                {{"segment_id": "seg_04", "start_ticks": 1080000, "end_ticks": 1320000}},
+            ]
+        }},
+        {{
+            "paragraph_id": "para_003",
+            "display_number": "P003",
+            "source_id": "src_01",
+            "transcript_version_id": "tv_01",
+            "source_display_name": "01_深度采访",
+            "person_name": "李四",
+            "local_speaker_id": "spk_1",
+            "text": "哈哈，我真的哈哈，最后哈哈。",
+            "start_ticks": 1440000,
+            "end_ticks": 1920000,
+            "refs": [
+                {{"segment_id": "seg_05", "start_ticks": 1440000, "end_ticks": 1920000}},
+            ]
+        }},
+    ]
+    if offset == 0:
+        page_items, next_cursor = all_paras[:2], 2
+    else:
+        page_items, next_cursor = all_paras[2:], None
+    print(json.dumps({{
+        "ok": True,
+        "readable_transcript": {{
+            "view_hash": {view_hash!r},
+            "project_id": "proj_demo",
+            "project_revision": 7,
+            "source_bindings": [{{"source_id": "src_01", "transcript_version_id": "tv_01"}}],
+            "paragraphs": page_items,
+            "next_cursor": next_cursor,
+        }}
+    }}, ensure_ascii=False))
+elif sub == "transcript-page":
+    offset = int(flag("--offset"))
+    limit = int(flag("--limit"))
+    assert flag("--source-id") == "src_01"
+    assert flag("--transcript-id") == "tv_01"
+    segs = [
+        {{"segment_id": "seg_01", "start_ticks": 120000, "end_ticks": 360000, "original_text": "第一句原错字。", "corrected_text": "第一句已校对文本。"}},
+        {{"segment_id": "seg_02", "start_ticks": 360000, "end_ticks": 600000, "original_text": "第二句完整入选。", "corrected_text": None}},
+        {{"segment_id": "seg_03", "start_ticks": 600000, "end_ticks": 1080000, "original_text": "第三句只用了一半。", "corrected_text": None}},
+        {{"segment_id": "seg_04", "start_ticks": 1080000, "end_ticks": 1320000, "original_text": "第四句完全没用。", "corrected_text": None}},
+        {{"segment_id": "seg_05", "start_ticks": 1440000, "end_ticks": 1920000, "original_text": "哈哈，我真的哈哈，最后哈哈。", "corrected_text": None}},
+    ]
+    if offset == 0:
+        out_segs, next_off = segs[:3], 3
+    else:
+        out_segs, next_off = segs[3:], None
+    print(json.dumps({{
+        "ok": True,
+        "transcript_page": {{"segments": out_segs, "next_offset": next_off}}
+    }}, ensure_ascii=False))
+else:
+    raise SystemExit(f"Unexpected subcommand: {{sub}}")
+""",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+
+    review_data_path = tmp_path / "review_data.json"
+    review_data = {
+        "package_id": "pkg-demo-v2",
+        "title": "示例人物片",
+        "version": "V2｜初稿",
+        "draft_id": "draft_v2",
+        "draft_schema_version": 1,
+        "draft_content_hash": draft_hash,
+        "version_label": "V2",
+        "sections": [{"id": "01", "title": "第一章 开场"}],
+        "entries": [
+            {"id": "S01-001", "chapter": "01", "type": "同期声", "draftBlockId": "blk_001", "text": "第一句"},
+            {"id": "S01-002", "chapter": "01", "type": "同期声", "draftBlockId": "blk_002", "text": "第三句"},
+        ],
+    }
+    review_data_path.write_text(json.dumps(review_data, ensure_ascii=False), encoding="utf-8")
+
+    out_html = tmp_path / "transcripts_v2.html"
+    proj_dir = tmp_path / "fake_project"
+    proj_dir.mkdir()
+    res = _run_py(
+        RENDER_TRANSCRIPTS_SCRIPT,
+        "--project",
+        str(proj_dir),
+        "--content-draft-id",
+        "draft_v2",
+        "--review-data",
+        str(review_data_path),
+        "--cli",
+        str(fake_cli),
+        "--output",
+        str(out_html),
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    summary = json.loads(res.stdout)
+    assert summary["ok"] is True
+    assert summary["adopted_count"] == 1
+    assert summary["partial_count"] == 1
+    assert summary["unadopted_count"] == 1
+
+    calls = [json.loads(line) for line in cli_log.read_text(encoding="utf-8").splitlines()]
+    assert all(c[0] != "workflow-status" for c in calls)
+    assert any(c[0] == "content-draft-read" and "--content-draft-id" in c for c in calls)
+    assert sum(1 for c in calls if c[0] == "readable-transcript-read") == 2
+    assert sum(1 for c in calls if c[0] == "transcript-page") == 2
+
+    raw_html = out_html.read_text(encoding="utf-8")
+    assert "/Users/secretuser" not in raw_html
+    serve_mod = _load_module("serve_review_tr_render_test", SERVE_SCRIPT)
+    embedded = serve_mod._extract_embedded_data_from_bytes(out_html.read_bytes(), str(out_html))
+    assert embedded["page_kind"] == "transcripts"
+    assert embedded["package_id"] == "pkg-demo-v2"
+    assert embedded["draft_content_hash"] == draft_hash
+    assert embedded["sources"][0]["original_file"] == "A机/C0011.MP4"
+
+    p1, p2, p3 = embedded["paragraphs"]
+    assert p1["adoption_status"] == "adopted"
+    assert p1["segments"][0]["char_start"] == 0
+    assert p1["segments"][0]["char_end"] == len("第一句已校对文本。")
+    assert p1["segments"][1]["char_start"] == len("第一句已校对文本。") + 1
+    assert p1["segments"][1]["text"] == "第二句完整入选。"
+    assert p2["adoption_status"] == "partial"
+    assert p2["segments"][0]["adoption_status"] == "partial"
+    assert p2["segments"][1]["adoption_status"] == "unadopted"
+    assert p3["adoption_status"] == "unadopted"
+
+
+def test_transcripts_app_js_vm_citations_occurrences_and_adjacency_guards() -> None:
+    """Verify transcripts_app.js citation formatting, repeated occurrence numbering (matching Core
+    overlapping scan), emoji codepoints, filtered non-adjacent blocking, and copy event exclusions."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+const DATA = {
+  page_kind: 'transcripts',
+  package_id: 'pkg-tr-vm',
+  title: 'VM测试',
+  view_hash: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+  sources: [
+    { source_id: 'src_01', transcript_version_id: 'tv_01', display_name: '01_主采', duration_sec: 120, adopted_pct: 50, adopted_count: 1, partial_count: 0, unadopted_count: 2 },
+    { source_id: 'src_02', transcript_version_id: 'tv_02', display_name: '02_补采', duration_sec: 60, adopted_pct: 0, adopted_count: 0, partial_count: 0, unadopted_count: 1 },
+  ],
+  paragraphs: [
+    {
+      index: 0, paragraph_id: 'para_01', display_number: 'P001',
+      source_id: 'src_01', transcript_version_id: 'tv_01', source_display_name: '01_主采',
+      speaker: '张三', text: '哈哈哈，我真的哈哈。', start_sec: 1.0, end_sec: 5.0, adoption_status: 'unadopted', used_by: [],
+      segments: [{ segment_id: 'seg_01', start_sec: 1.0, end_sec: 5.0, char_start: 0, char_end: 10, text: '哈哈哈，我真的哈哈。' }],
+    },
+    {
+      index: 1, paragraph_id: 'para_02', display_number: 'P002',
+      source_id: 'src_01', transcript_version_id: 'tv_01', source_display_name: '01_主采',
+      speaker: '张三', text: '😀笑完继续说。', start_sec: 5.5, end_sec: 9.0, adoption_status: 'adopted', used_by: [],
+      segments: [{ segment_id: 'seg_02', start_sec: 5.5, end_sec: 9.0, char_start: 0, char_end: 7, text: '😀笑完继续说。' }],
+    },
+    {
+      index: 2, paragraph_id: 'para_03', display_number: 'P003',
+      source_id: 'src_01', transcript_version_id: 'tv_01', source_display_name: '01_主采',
+      speaker: '张三', text: '第三段未采用。', start_sec: 10.0, end_sec: 14.0, adoption_status: 'unadopted', used_by: [],
+      segments: [{ segment_id: 'seg_03', start_sec: 10.0, end_sec: 14.0, char_start: 0, char_end: 7, text: '第三段未采用。' }],
+    },
+    {
+      index: 3, paragraph_id: 'para_04', display_number: 'P004',
+      source_id: 'src_02', transcript_version_id: 'tv_02', source_display_name: '02_补采',
+      speaker: '李四', text: '另一个素材。', start_sec: 2.0, end_sec: 6.0, adoption_status: 'unadopted', used_by: [],
+      segments: [{ segment_id: 'seg_04', start_sec: 2.0, end_sec: 6.0, char_start: 0, char_end: 6, text: '另一个素材。' }],
+    },
+  ],
+};
+
+const docListeners = {};
+const stubEl = () => ({
+  innerHTML: '', textContent: '', value: '', style: {}, hidden: false,
+  classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+  addEventListener(){}, querySelectorAll(){ return []; }, querySelector(){ return null; },
+  contains(){ return false; }, getAttribute(){ return ''; },
+});
+const els = new Map();
+const getEl = id => { if (!els.has(id)) els.set(id, stubEl()); return els.get(id); };
+const doc = {
+  readyState: 'complete',
+  activeElement: null,
+  getElementById: getEl,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+};
+const win = {
+  location: { protocol: 'file:', hash: '', href: 'file:///tmp/t.html' },
+  addEventListener() {},
+  getSelection: () => ({ rangeCount: 0, isCollapsed: true }),
+  isSecureContext: false,
+};
+const ctx = vm.createContext({
+  window: win, document: doc, location: win.location, navigator: {}, DATA,
+  URLSearchParams, setTimeout, clearTimeout, console,
+});
+vm.runInContext(appSrc, ctx);
+const T = win.__ROUGHCUT_TRANSCRIPTS_TEST__;
+
+// 1. Overlapping occurrences matching Core _occurrences (cursor = pos + 1): '哈哈' in '哈哈哈，我真的哈哈。' -> [0, 1, 7]
+const occs = T.findCodePointOccurrences('哈哈哈，我真的哈哈。', '哈哈');
+if (JSON.stringify(occs) !== '[0,1,7]') throw new Error('Occurrence mismatch: ' + JSON.stringify(occs));
+
+// 2. Partial repeated citation emits exact #occurrence
+const rRep = T.formatTranscriptCitation([{ paragraph: DATA.paragraphs[0], startCp: 7, endCp: 9, text: '哈哈' }], DATA);
+if (!rRep.ok || !rRep.citation.includes('p=para_01[7:9]#2') || !rRep.citation.includes('vh=abcdef123456') || !rRep.citation.includes('tv=tv_01')) {
+  throw new Error('Repeated partial citation wrong: ' + JSON.stringify(rRep));
+}
+
+// 3. Full paragraph copy omits [0:N]
+const rFull = T.buildFullParagraphSelection(DATA.paragraphs[0]);
+if (!rFull.ok || !rFull.citation.includes('（定位：p=para_01｜src=src_01｜tv=tv_01｜seg=seg_01｜vh=abcdef123456）')) {
+  throw new Error('Full paragraph citation wrong: ' + JSON.stringify(rFull));
+}
+
+// 4. Astral Unicode codepoint offset matches Python len()
+const cpOff = T.utf16ToCodePoints('😀笑完继续说。', 2); // UTF-16 offset 2 is after 😀 (1 codepoint)
+if (cpOff !== 1 || T.codePointSlice('😀笑完继续说。', 1, 3) !== '笑完') {
+  throw new Error('Codepoint offset mismatch: ' + cpOff);
+}
+
+// 5. Cross-paragraph adjacent succeeds
+const rAdj = T.formatTranscriptCitation([
+  { paragraph: DATA.paragraphs[0], startCp: 4, endCp: 10, text: '我真的哈哈。' },
+  { paragraph: DATA.paragraphs[1], startCp: 0, endCp: 7, text: '😀笑完继续说。' },
+], DATA);
+if (!rAdj.ok || !rAdj.citation.includes('跨2段') || !rAdj.citation.includes('p=para_01[4:10],p=para_02')) {
+  throw new Error('Adjacent cross-para wrong: ' + JSON.stringify(rAdj));
+}
+
+// 6. Filtered non-adjacent (index 0 -> index 2 skipping hidden index 1) MUST fail
+const rSkip = T.formatTranscriptCitation([
+  { paragraph: DATA.paragraphs[0], startCp: 0, endCp: 10, text: DATA.paragraphs[0].text },
+  { paragraph: DATA.paragraphs[2], startCp: 0, endCp: 7, text: DATA.paragraphs[2].text },
+], DATA);
+if (rSkip.ok || !rSkip.error.includes('中间段落')) {
+  throw new Error('Non-adjacent filtered selection should have been blocked: ' + JSON.stringify(rSkip));
+}
+
+// 7. Cross-source MUST fail
+const rCrossSrc = T.formatTranscriptCitation([
+  { paragraph: DATA.paragraphs[2], startCp: 0, endCp: 7, text: DATA.paragraphs[2].text },
+  { paragraph: DATA.paragraphs[3], startCp: 0, endCp: 6, text: DATA.paragraphs[3].text },
+], DATA);
+if (rCrossSrc.ok || !rCrossSrc.error.includes('不同素材')) {
+  throw new Error('Cross-source selection should have been blocked: ' + JSON.stringify(rCrossSrc));
+}
+
+// 8. Deep link hash parser
+const dl = T.parseDeepLinkHash('#src=src_01&t=42.5&entry=S01-002');
+if (!dl || dl.src !== 'src_01' || dl.t !== 42.5 || dl.entry !== 'S01-002') {
+  throw new Error('Deep link parse failed: ' + JSON.stringify(dl));
+}
+
+// 9. Document copy listener ignores selected text inside search <input>
+doc.activeElement = { tagName: 'INPUT', selectionStart: 0, selectionEnd: 2 };
+let prevented = false;
+for (const fn of (docListeners.copy || [])) {
+  fn({ preventDefault: () => { prevented = true; }, clipboardData: { setData() {} } });
+}
+if (prevented) throw new Error('Copy listener must not hijack copy inside search <input>');
+
+console.log('TRANSCRIPTS_VM_OK');
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", probe, str(TRANSCRIPTS_APP_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "TRANSCRIPTS_VM_OK"
+
+
+def test_serve_review_transcripts_routes_lan_auth_hotswap_and_audio_truncation(tmp_path: Path) -> None:
+    """Verify /transcripts LAN cookie auth, stale-version HTTP 409, /download/transcripts sanitization,
+    /api/audio?kind=transcript accurate truncation (clip_end < core_end), version-safe hot-swap
+    non-inheritance, and ReviewStateStore quoteRange passthrough."""
+    serve_mod = _load_module("serve_review_tr_http_test", SERVE_SCRIPT)
+
+    draft_hash_v1 = "1" * 64
+    draft_hash_v2 = "2" * 64
+    review_v1 = _sample_review_data(package_id="pkg-tr-srv")
+    review_v1["title"] = "联调片"
+    review_v1["draft_id"] = "draft_v1"
+    review_v1["draft_content_hash"] = draft_hash_v1
+    review_v1["version_label"] = "V1"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    review_v1_json = work_dir / "review_v1.json"
+    review_v1_html = work_dir / "review_v1.html"
+    review_v1_json.write_text(json.dumps(review_v1, ensure_ascii=False), encoding="utf-8")
+    r_rev = _run_py(RENDER_SCRIPT, "--input", str(review_v1_json), "--output", str(review_v1_html))
+    assert r_rev.returncode == 0, r_rev.stderr
+
+    # Build matching transcripts V1 HTML (include a long 210s segment & a 177.5s segment to test truncation rule)
+    tr_v1_data = {
+        "package_id": "pkg-tr-srv",
+        "draft_id": "draft_v1",
+        "draft_content_hash": draft_hash_v1,
+        "version_label": "V1",
+        "title": "联调片",
+        "view_hash": "d" * 64,
+        "sources": [
+            {
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "display_name": "01_主采",
+                "original_file": "/Users/alice/Movies/A机/C0011.MP4",
+                "duration_sec": 260.0,
+            }
+        ],
+        "paragraphs": [
+            {
+                "paragraph_id": "para_a",
+                "display_number": "P001",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_主采",
+                "speaker": "张三",
+                "text": "短句试听。\n接近上限但不截断正文。\n超长需要截断。",
+                "segments": [
+                    {"segment_id": "seg_short", "start_sec": 1.0, "end_sec": 3.0, "text": "短句试听。"},
+                    {"segment_id": "seg_pad_only", "start_sec": 10.0, "end_sec": 187.5, "text": "接近上限但不截断正文。"},
+                    {"segment_id": "seg_long", "start_sec": 10.0, "end_sec": 210.0, "text": "超长需要截断。"},
+                ],
+            }
+        ],
+    }
+    tr_v1_json = work_dir / "tr_v1.json"
+    tr_v1_html = work_dir / "tr_v1.html"
+    tr_v1_json.write_text(json.dumps(tr_v1_data, ensure_ascii=False), encoding="utf-8")
+    r_tr = _run_py(RENDER_TRANSCRIPTS_SCRIPT, "--input", str(tr_v1_json), "--output", str(tr_v1_html))
+    assert r_tr.returncode == 0, r_tr.stderr
+
+    # Mismatched transcripts coupling must fail fast
+    bad_tr = copy.deepcopy(tr_v1_data)
+    bad_tr["draft_content_hash"] = draft_hash_v2
+    bad_tr_json = work_dir / "tr_bad.json"
+    bad_tr_html = work_dir / "tr_bad.html"
+    bad_tr_json.write_text(json.dumps(bad_tr, ensure_ascii=False), encoding="utf-8")
+    assert _run_py(RENDER_TRANSCRIPTS_SCRIPT, "--input", str(bad_tr_json), "--output", str(bad_tr_html)).returncode == 0
+    with pytest.raises(ValueError, match="draft_content_hash"):
+        serve_mod._validate_transcripts_coupling(
+            serve_mod.extract_metadata_from_html(review_v1_html),
+            bad_tr_html.read_bytes(),
+            str(bad_tr_html),
+        )
+
+    # Create a tiny synthetic WAV file in an isolated source_media folder if ffmpeg is available
+    ffmpeg_bin = serve_mod._discover_ffmpeg()
+    media_dir = tmp_path / "source_media"
+    media_dir.mkdir()
+    media_map_path = work_dir / "media_map.json"
+    media_wav = media_dir / "sample_src.wav"
+    if ffmpeg_bin:
+        ff = subprocess.run(
+            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-ar", "16000", "-ac", "1", str(media_wav)],
+            capture_output=True,
+            check=False,
+        )
+        assert ff.returncode == 0
+        media_map_path.write_text(json.dumps({"src_01": str(media_wav)}), encoding="utf-8")
+
+    # Unit-verify accurate truncation rule on AudioClipManager directly (clip_end < core_end)
+    if media_wav.is_file():
+        src_cat, _ = serve_mod._load_media_sources(None, media_map_path)
+        tr_idx = serve_mod._build_transcript_audio_index(
+            serve_mod._extract_embedded_data_from_bytes(tr_v1_html.read_bytes()),
+            src_cat,
+        )
+        # Verify seg_pad_only (10.0..187.5 -> clip_start=8.0, clip_end=188.0 >= 187.5): truncated MUST be False!
+        mgr = serve_mod.AudioClipManager(
+            allowlist={},
+            ffmpeg_path=ffmpeg_bin,
+            cache_dir=tmp_path / "acache" / "pkg",
+            session_cache_dir=tmp_path / "acache",
+            snapshot_sha12="rev123456789",
+            package_id="pkg-tr-srv",
+            transcript_audio_index=tr_idx,
+            transcripts_sha12="trs123456789",
+        )
+        # Monkeypatch _get_clip_for_info to inspect exact computed info without transcoding 210s audio
+        captured: list[dict[str, Any]] = []
+        def _fake_extract(*, cache_id, sha_namespace, info):
+            captured.append(dict(info))
+            return media_wav, "audio/wav", info, None
+        mgr._get_clip_for_info = _fake_extract  # type: ignore[method-assign]
+        _, _, info_pad, err_pad = mgr.get_transcript_clip("src_01", "seg_pad_only", "seg_pad_only")
+        assert err_pad is None and info_pad["truncated"] is False
+        assert info_pad["core_end"] == 187.5 and info_pad["clip_end"] == 188.0
+        _, _, info_long, err_long = mgr.get_transcript_clip("src_01", "seg_long", "seg_long")
+        assert err_long is None and info_long["truncated"] is True
+        assert info_long["core_end"] == 210.0 and info_long["clip_end"] == 188.0
+
+    # Launch detached LAN session via CLI start/stop with isolated registry_dir
+    reg_dir = tmp_path / "registry"
+    sess_name = "test-tr-lan"
+    start_args = [
+        "start",
+        "--session",
+        sess_name,
+        "--html",
+        str(review_v1_html),
+        "--transcripts-html",
+        str(tr_v1_html),
+        "--port",
+        "0",
+        "--lan",
+        "--registry-dir",
+        str(reg_dir),
+    ]
+    if media_wav.is_file():
+        start_args.extend(["--media-map", str(media_map_path)])
+
+    try:
+        st = _run_py(SERVE_SCRIPT, *start_args)
+        assert st.returncode == 0, st.stderr + st.stdout
+        info = json.loads(st.stdout)
+        assert info["ok"] is True
+        assert info["transcripts_enabled"] is True
+        tr_sha = info["transcripts_sha12"]
+        rev_sha = info["snapshot_sha12"]
+        assert tr_sha and rev_sha
+        port = int(info["port"])
+        auth_local = info["authorized_local_url"]
+        token = auth_local.split("token=")[1]
+        base = f"http://127.0.0.1:{port}"
+
+        # 1. Unauthenticated /transcripts in LAN mode -> 403
+        with pytest.raises(urllib.error.HTTPError) as exc_unauth:
+            urllib.request.urlopen(f"{base}/transcripts")
+        assert exc_unauth.value.code == 403
+
+        # 2. Authenticate via /transcripts?token=... -> 200 + SameSite=Strict cookie
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        with opener.open(f"{base}/transcripts?token={token}") as resp:
+            assert resp.status == 200
+            set_cookie = resp.headers.get("Set-Cookie") or ""
+            assert "SameSite=Strict" in set_cookie and "Path=/" in set_cookie
+            assert resp.headers.get("X-Roughcut-Snapshot-Sha") == tr_sha
+
+        # 3. Subsequent /transcripts with valid package_id & v=review_sha works via cookie
+        with opener.open(f"{base}/transcripts?package_id=pkg-tr-srv&v={rev_sha}") as resp:
+            assert resp.status == 200
+
+        # 4. Stale version query -> HTTP 409 HTML warning
+        with pytest.raises(urllib.error.HTTPError) as exc_stale:
+            opener.open(f"{base}/transcripts?package_id=pkg-tr-srv&v=deadbeef0000")
+        assert exc_stale.value.code == 409
+        stale_body = exc_stale.value.read().decode("utf-8")
+        assert "当前台本已更新到新版本" in stale_body
+
+        # 5. /download/transcripts strips token & absolute path
+        with opener.open(f"{base}/download/transcripts") as resp:
+            assert resp.status == 200
+            dl_text = resp.read().decode("utf-8")
+            assert token not in dl_text
+            assert "/Users/alice" not in dl_text
+            assert "A机/C0011.MP4" in dl_text
+
+        # 6. /api/health reports transcripts_enabled & transcripts_sha12
+        with opener.open(f"{base}/api/health") as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["transcripts_enabled"] is True
+            assert health["transcripts_sha12"] == tr_sha
+            if media_wav.is_file():
+                assert health["transcripts_audio_enabled"] is True
+
+        # 7. Real /api/audio?kind=transcript serves clip + headers
+        if media_wav.is_file():
+            audio_url = f"{base}/api/audio?kind=transcript&package_id=pkg-tr-srv&v={tr_sha}&src=src_01&seg_from=seg_short&seg_to=seg_short"
+            with opener.open(audio_url) as resp:
+                assert resp.status == 200
+                assert float(resp.headers["X-Core-Start"]) == 1.0
+                assert float(resp.headers["X-Core-End"]) == 3.0
+                assert resp.headers.get("X-Audio-Truncated") is None
+                assert len(resp.read()) > 100
+
+        # 8. ReviewStateStore quoteRange passthrough via /api/state
+        req_post = urllib.request.Request(
+            f"{base}/api/state",
+            data=json.dumps({
+                "package_id": "pkg-tr-srv",
+                "client_ops": {
+                    "upsertComments": [{
+                        "id": "c_qr_1",
+                        "entryId": "S01-001",
+                        "quote": "重复词",
+                        "quoteRange": {"start": 5, "end": 8, "occurrence": 1},
+                        "text": "把第二处换掉",
+                        "baseRev": 0,
+                    }]
+                }
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base},
+            method="POST",
+        )
+        with opener.open(req_post) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            saved_c = body["state"]["comments"][0]
+            assert saved_c["quoteRange"] == {"start": 5, "end": 8, "occurrence": 1}
+
+        # 9. Version-safe hot-swap: new draft_content_hash WITHOUT --transcripts-html MUST disable /transcripts
+        review_v2 = copy.deepcopy(review_v1)
+        review_v2["draft_id"] = "draft_v2"
+        review_v2["draft_content_hash"] = draft_hash_v2
+        review_v2["version_label"] = "V2"
+        review_v2_json = work_dir / "review_v2.json"
+        review_v2_html = work_dir / "review_v2.html"
+        review_v2_json.write_text(json.dumps(review_v2, ensure_ascii=False), encoding="utf-8")
+        assert _run_py(RENDER_SCRIPT, "--input", str(review_v2_json), "--output", str(review_v2_html)).returncode == 0
+
+        hs = _run_py(
+            SERVE_SCRIPT,
+            "start",
+            "--session",
+            sess_name,
+            "--html",
+            str(review_v2_html),
+            "--registry-dir",
+            str(reg_dir),
+        )
+        assert hs.returncode == 0, hs.stderr + hs.stdout
+        hs_info = json.loads(hs.stdout)
+        assert hs_info["transcripts_enabled"] is False
+        hs_base = f"http://127.0.0.1:{hs_info['port']}"
+        with pytest.raises(urllib.error.HTTPError) as exc_404:
+            opener.open(f"{hs_base}/transcripts")
+        assert exc_404.value.code == 404
+        # Old Taiben tab link with old v= still returns clear 409 warning!
+        with pytest.raises(urllib.error.HTTPError) as exc_409_hs:
+            opener.open(f"{hs_base}/transcripts?package_id=pkg-tr-srv&v={rev_sha}")
+        assert exc_409_hs.value.code == 409
+    finally:
+        _run_py(SERVE_SCRIPT, "stop", "--session", sess_name, "--registry-dir", str(reg_dir))
+
+
+def test_review_app_js_order_b_local_preview_and_quote_range() -> None:
+    """Verify Order B (paste first -> drag script -> pure local preview with ZERO premature POST
+    -> collapse rollback -> x dismiss anti-resurrection -> commit via #fbQuote / click note)
+    and repeated-phrase quoteRange disambiguation in Markdown export."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function createHarness() {
+  const docListeners = {};
+  const winListeners = {};
+  const elements = new Map();
+  let activeElement = null;
+  let selection = { rangeCount: 0, toString: () => '', removeAllRanges: () => {} };
+  let postCount = 0;
+  let lastPostedBody = null;
+  let lastMdCopied = '';
+
+  function makeEl(id, extra = {}) {
+    const listeners = {};
+    const cls = new Set();
+    const el = {
+      id,
+      value: '',
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      dataset: {},
+      offsetWidth: 160,
+      offsetHeight: 30,
+      classList: {
+        add: (...a) => a.forEach(x => cls.add(x)),
+        remove: (...a) => a.forEach(x => cls.delete(x)),
+        toggle: (x, f) => { if (f === undefined ? !cls.has(x) : f) cls.add(x); else cls.delete(x); },
+        contains: x => cls.has(x),
+      },
+      addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+      dispatch: (ev, eObj = {}) => { for (const fn of (listeners[ev] || [])) fn(eObj); },
+      click: () => el.dispatch('click', { target: el, preventDefault() {}, stopPropagation() {} }),
+      focus: () => { activeElement = el; },
+      blur: () => { if (activeElement === el) activeElement = null; },
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      ...extra,
+    };
+    return el;
+  }
+
+  for (const id of [
+    'headerMode', 'headerTitle', 'headerVersion', 'hmetaSummary', 'hmeta', 'saveText',
+    'filterNoteLabel', 'copyMd', 'exportMd', 'exportJson', 'importBtn', 'fbQuote', 'fbPlay', 'fbSep',
+    'briefSummaryText', 'briefBody', 'pageFooter', 'chapters', 'cntNote', 'cntCheck', 'navFoot',
+    'script', 'asideBody', 'floatBar', 'toast', 'toastText', 'toastUndo', 'q', 'qClear', 'qStat',
+    'qStatText', 'qReset', 'seg', 'menu', 'menuBtn', 'conflictBanner', 'conflictText',
+    'legacyDraftBanner', 'legacyDraftList', 'main', 'openTranscripts', 'downloadHtmlLink', 'downloadTranscriptsLink',
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  // Track dynamic preview element injected into asideBody for Order B verification
+  let previewHtml = '';
+  const asideBody = elements.get('asideBody');
+  asideBody.querySelectorAll = sel => {
+    if (sel === '[data-preview-quote]') {
+      return previewHtml ? [{ remove: () => { previewHtml = ''; } }] : [];
+    }
+    if (sel === '.note[data-note]') {
+      const m = asideBody.innerHTML.match(/data-note="([^"]+)"/);
+      if (!m) return [];
+      const cid = m[1];
+      return [{
+        dataset: { note: cid },
+        querySelector: () => null,
+        insertAdjacentHTML: (_pos, h) => { previewHtml = h; },
+      }];
+    }
+    return [];
+  };
+  asideBody.querySelector = () => null;
+
+  const doc = {
+    get activeElement() { return activeElement; },
+    getElementById: id => elements.get(id) || null,
+    querySelector: sel => (sel === 'meta[name="roughcut-snapshot-sha"]' ? { getAttribute: () => 'sha123456789' } : null),
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+    dispatch: (ev, eObj = {}) => { for (const fn of (docListeners[ev] || [])) fn(eObj); },
+    body: { appendChild() {} },
+  };
+  const storage = new Map();
+  const localStorage = {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  };
+
+  const DATA = {
+    package_id: 'pkg-orderb',
+    title: 'OrderB测试',
+    version: 'V1',
+    sections: [{ id: '01', title: '第一章', exactSeconds: 10 }],
+    entries: [
+      {
+        id: 'S01-001', chapter: '01', type: '同期声', source: '01_主采', source_id: 'src_01',
+        stamp: '00:01–00:08', startSeconds: 1, endSeconds: 8, exactSeconds: 7,
+        text: '对，我觉得对，确实如此。',
+        turns: [{ speaker: '张三', text: '对，我觉得对，确实如此。' }],
+        audioSegments: [{ text: '对，我觉得对，确实如此。', startSeconds: 1, endSeconds: 8 }],
+      },
+    ],
+  };
+
+  const fetchMock = async (url, opts = {}) => {
+    if (url === '/api/health') {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ok: true, mode: 'local', package_id: 'pkg-orderb',
+          snapshot_sha123: 'sha123456789', snapshot_sha12: 'sha123456789',
+          audio_enabled: true, transcripts_enabled: true,
+        }),
+      };
+    }
+    if (url === '/api/state' && (!opts.method || opts.method === 'GET')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ package_id: 'pkg-orderb', state_revision: 1, comments: [], drafts: {}, deletedIds: [], draftClearedRev: {} }),
+      };
+    }
+    if (url === '/api/state' && opts.method === 'POST') {
+      postCount += 1;
+      lastPostedBody = JSON.parse(opts.body);
+      const up = (lastPostedBody.client_ops && lastPostedBody.client_ops.upsertComments) || [];
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ok: true,
+          state_revision: 1 + postCount,
+          conflicts: [],
+          state: {
+            package_id: 'pkg-orderb',
+            state_revision: 1 + postCount,
+            comments: up.map(c => ({ ...c, rev: 1 + postCount })),
+            drafts: {},
+            deletedIds: [],
+            draftClearedRev: {},
+          },
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const navigator = {
+    clipboard: { writeText: async txt => { lastMdCopied = txt; } },
+  };
+  const win = {
+    self: null, top: null, innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', href: 'http://127.0.0.1:8765/' },
+    addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+  };
+  win.self = win; win.top = win;
+  const ctx = vm.createContext({
+    window: win, document: doc, location: win.location, localStorage, navigator,
+    fetch: fetchMock, DATA, URLSearchParams,
+    getSelection: () => selection,
+    innerWidth: 1280, innerHeight: 800,
+    setTimeout: fn => { fn(); return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: fn => { fn(); return 1; },
+    Audio: function() { this.addEventListener = () => {}; this.pause = () => {}; this.play = () => Promise.resolve(); this.load = () => {}; this.dataset = {}; },
+    console,
+  });
+  vm.runInContext(appSrc, ctx);
+  return {
+    elements, doc,
+    setSelection: s => { selection = s; },
+    getPreviewHtml: () => previewHtml,
+    getPostCount: () => postCount,
+    getLastPostedBody: () => lastPostedBody,
+    getLastMdCopied: () => lastMdCopied,
+  };
+}
+
+function makeCardRange(id) {
+  const card = { nodeType: 1, dataset: { id }, closest: sel => (sel.includes('.entry-card') ? card : null) };
+  const seg = { nodeType: 1, dataset: { segIdx: '0' }, closest: sel => (sel.includes('data-seg-idx') ? seg : (sel.includes('.turn-txt') || sel.includes('.p-text') ? seg : card.closest(sel))) };
+  const txt = { nodeType: 3, parentElement: seg };
+  return {
+    collapsed: false, startContainer: txt, endContainer: txt,
+    getBoundingClientRect: () => ({ left: 100, top: 180, width: 90, height: 20 }),
+  };
+}
+
+(async () => {
+  const h = createHarness();
+  const flush = () => new Promise(r => setImmediate(r));
+  await flush();
+
+  // Verify transcripts top link became visible when health.transcripts_enabled === true
+  if (h.elements.get('openTranscripts').style.display !== '') {
+    throw new Error('openTranscripts should be visible when transcripts_enabled=true');
+  }
+
+  // Select card 1
+  h.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '.entry-card' ? { dataset: { id: 'S01-001' } } : null) },
+    shiftKey: false,
+  });
+
+  // Step 4 (Order B): Paste transcript citation into #newText -> creates note n1
+  const fakeNewTa = {
+    id: 'newText',
+    value: '【引用同期声｜01_主采｜00:10.0–00:14.0｜张三】（定位：p=para_03｜src=src_01｜tv=tv_01｜seg=seg_03）「第三段未采用。」把划的这段换成我粘贴的这段',
+    dataset: {},
+    style: {},
+    removeAttribute() {},
+  };
+  h.elements.get('asideBody').dispatch('input', { target: fakeNewTa });
+  await flush();
+  // Simulate focusout when moving pointer to #script
+  const firstNoteId = h.getLastPostedBody().client_ops.upsertComments[0].id;
+  h.elements.get('asideBody').dispatch('focusout', { target: { dataset: { edit: firstNoteId } } });
+  await flush();
+  const postsBeforeDrag = h.getPostCount();
+
+  // Drag script phrase on S01-001 -> MUST show pure local preview, ZERO extra POST!
+  const rng = makeCardRange('S01-001');
+  h.setSelection({ rangeCount: 1, toString: () => '我觉得对', removeAllRanges: () => {}, getRangeAt: () => rng });
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  await flush();
+  if (!h.getPreviewHtml().includes('我觉得对')) {
+    throw new Error('Order B local preview did not render inside pasted note');
+  }
+  if (h.getPostCount() !== postsBeforeDrag) {
+    throw new Error('Order B drag triggered premature POST! Expected ' + postsBeforeDrag + ', got ' + h.getPostCount());
+  }
+
+  // Collapse selection outside #aside -> preview disappears with ZERO POST!
+  h.doc.dispatch('mousedown', { target: {} });
+  h.setSelection({ rangeCount: 0, toString: () => '', removeAllRanges: () => {} });
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  await flush();
+  if (h.getPreviewHtml() !== '') {
+    throw new Error('Collapsing selection outside #aside must clear Order B preview');
+  }
+  if (h.getPostCount() !== postsBeforeDrag) {
+    throw new Error('Collapsing Order B preview must not POST');
+  }
+
+  // Re-drag and click preview × -> dismisses AND blocks resurrection of same selection
+  h.setSelection({ rangeCount: 1, toString: () => '我觉得对', removeAllRanges: () => {}, getRangeAt: () => rng });
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!h.getPreviewHtml().includes('我觉得对')) throw new Error('Re-drag preview failed');
+  h.elements.get('asideBody').dispatch('click', { target: { dataset: { previewQx: firstNoteId } } });
+  if (h.getPreviewHtml() !== '') throw new Error('Preview × did not clear preview');
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (h.getPreviewHtml() !== '') throw new Error('Same selection resurrected after clicking preview ×');
+
+  // Drag different phrase -> click #fbQuote -> COMMITS into SAME note firstNoteId (1 note total, NOT 2!)
+  h.setSelection({ rangeCount: 1, toString: () => '确实如此', removeAllRanges: () => {}, getRangeAt: () => rng });
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  if (!h.getPreviewHtml().includes('确实如此')) throw new Error('Second phrase preview failed');
+  h.elements.get('fbQuote').click();
+  await flush();
+  if (h.getPostCount() <= postsBeforeDrag) throw new Error('#fbQuote commit did not persist Order B quote');
+  const committed = h.getLastPostedBody().client_ops.upsertComments;
+  if (committed.length !== 1 || committed[0].id !== firstNoteId || committed[0].quote !== '确实如此') {
+    throw new Error('Order B commit did not attach quote to same note: ' + JSON.stringify(committed));
+  }
+  if (!committed[0].text.includes('【引用同期声')) {
+    throw new Error('Order B commit lost pasted transcript text');
+  }
+
+  // Also test clicking back into pasted note ([data-open]) commits Order B preview
+  h.elements.get('asideBody').dispatch('click', { target: { dataset: { clearQuote: firstNoteId } } });
+  await flush();
+  h.elements.get('asideBody').dispatch('focusout', { target: { dataset: { edit: firstNoteId } } });
+  await flush();
+  const postsAfterFocusout = h.getPostCount();
+  h.setSelection({ rangeCount: 1, toString: () => '我觉得对', removeAllRanges: () => {}, getRangeAt: () => rng });
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  await flush();
+  if (!h.getPreviewHtml().includes('我觉得对')) throw new Error('Order B preview after clear-quote failed');
+  if (h.getPostCount() !== postsAfterFocusout) throw new Error('Order B preview after clear-quote must not POST prematurely');
+  h.elements.get('asideBody').dispatch('click', {
+    target: { closest: sel => (sel.includes('data-open') ? { dataset: { open: firstNoteId } } : null) },
+  });
+  await flush();
+  if (h.getPostCount() <= postsAfterFocusout) throw new Error('Clicking [data-open] did not commit Order B preview');
+  const committedByOpen = h.getLastPostedBody().client_ops.upsertComments;
+  if (committedByOpen[0].id !== firstNoteId || committedByOpen[0].quote !== '我觉得对') {
+    throw new Error('Clicking [data-open] committed wrong quote: ' + JSON.stringify(committedByOpen));
+  }
+
+  console.log('ORDER_B_VM_OK');
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", probe, str(APP_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "ORDER_B_VM_OK"
+
 
 
