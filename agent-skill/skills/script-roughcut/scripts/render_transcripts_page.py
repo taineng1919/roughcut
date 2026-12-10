@@ -230,19 +230,31 @@ def _short_draft_id(draft_id: str) -> str:
     return text[:12]
 
 
+def _canonical_normalize_string(value: str) -> str:
+    normalized = unicodedata.normalize("NFC", value.replace("\r\n", "\n").replace("\r", "\n"))
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in normalized):
+        raise ValueError("canonical JSON rejects unpaired surrogate characters")
+    return normalized
+
+
 def _canonical_normalize_json(value: Any) -> Any:
-    """Mirror Core domain/workflow.py canonical_json_v1 NFC normalization for exact subject_content_hash."""
+    """Mirror Core domain/workflow.py canonical_json_v1 (CRLF/CR->LF + NFC) for exact subject_content_hash."""
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, str):
-        return unicodedata.normalize("NFC", value)
+        return _canonical_normalize_string(value)
     if isinstance(value, list):
         return [_canonical_normalize_json(item) for item in value]
     if isinstance(value, dict):
-        return {
-            unicodedata.normalize("NFC", str(k)): _canonical_normalize_json(v)
-            for k, v in value.items()
-        }
+        normalized: Dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("canonical JSON object keys must be strings")
+            nk = _canonical_normalize_string(k)
+            if nk in normalized:
+                raise ValueError("canonical JSON contains duplicate normalized keys")
+            normalized[nk] = _canonical_normalize_json(v)
+        return normalized
     raise ValueError(f"Unsupported value type in canonical JSON: {type(value).__name__}")
 
 

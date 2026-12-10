@@ -3962,11 +3962,14 @@ def test_render_transcripts_page_project_cli_and_exact_adoption(tmp_path: Path) 
                 "kind": "narration",
                 "block_id": "blk_004",
                 "status": "unrecorded",
-                "text": "未录解说占位",
+                "text": "未录解说占位\r\n第二行Windows换行\r第三行CR",
             },
         ],
     }
+    from roughcut.domain.workflow import subject_content_hash
+
     draft_hash = tr_mod._content_draft_subject_hash(draft_payload)
+    assert draft_hash == subject_content_hash("content_draft", 2, draft_payload)
     assert draft_hash and len(draft_hash) == 64
 
     fake_cli.write_text(
