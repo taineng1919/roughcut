@@ -39,7 +39,7 @@ def test_health_json_reports_version_and_platform() -> None:
     assert result.stderr == ""
     payload = json.loads(result.stdout)
     assert payload["schema_version"] == SCHEMA_VERSION
-    assert payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 33
+    assert payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 34
     assert payload["core_version"] == roughcut.__version__
     assert payload["platform"]
     assert payload["ok"] is True
@@ -67,6 +67,6 @@ def assert_json_error(arguments: tuple[str, ...], error_code: str) -> None:
     assert payload["ok"] is False
     assert payload["error"] == {"code": error_code}
     assert payload["schema_version"] == SCHEMA_VERSION
-    assert payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 33
+    assert payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 34
     assert payload["core_version"] == roughcut.__version__
     assert payload["platform"]

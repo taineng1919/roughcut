@@ -55,7 +55,7 @@ def test_nle_tool_schema_is_closed_and_fixed() -> None:
     ]
     assert schema["additionalProperties"] is False
     assert schema["properties"]["target_nle"]["enum"] == ["final_cut", "davinci_resolve"]
-    assert roughcut.mcp.TOOL_SCHEMA_VERSION == 33
+    assert roughcut.mcp.TOOL_SCHEMA_VERSION == 34
 
 
 @pytest.mark.parametrize("target", [None, "davinci_resolve"])

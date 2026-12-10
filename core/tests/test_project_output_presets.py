@@ -142,7 +142,7 @@ def test_cli_and_mcp_project_create_share_portrait_preset_and_current_schema(
     )
     assert response is not None
     mcp_project = _project_payload(response)
-    assert cli_payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 33
+    assert cli_payload["tool_schema_version"] == TOOL_SCHEMA_VERSION == 34
     assert mcp_project["settings"] == cli_payload["project"]["settings"]
     assert cli_payload["project"]["settings"]["frame_rate"] == {
         "numerator": frame_rate or 25, "denominator": 1,

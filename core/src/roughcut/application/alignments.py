@@ -151,6 +151,7 @@ from roughcut.domain.alignment import (
     fallback_windows_consistent,
     hash_alignment_request,
     parse_alignment_request_groups,
+    project_alignment_intervals,
     seconds_to_ticks,
 )
 from roughcut.domain.media_operation import (
@@ -4766,6 +4767,231 @@ def _source_identity_evidence(source_path: Path) -> dict[str, object]:
         "resolved_inode": resolved_details.st_ino,
         "resolved_regular": stat.S_ISREG(resolved_details.st_mode),
     }
+
+
+@dataclass(frozen=True)
+class AlignmentReadState:
+    """Read-only exact alignment artifact state with optional Decision coverage."""
+
+    project_revision: int
+    alignment_ref: dict[str, object]
+    artifact: MulticamAlignmentArtifact
+    decision_coverage: dict[str, object] | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "project_revision": self.project_revision,
+            "alignment_ref": dict(self.alignment_ref),
+            "alignment": self.artifact.to_dict(),
+        }
+        if self.decision_coverage is not None:
+            payload["decision_coverage"] = self.decision_coverage
+        return payload
+
+
+def _decision_alignment_coverage(
+    project: Project,
+    artifact: MulticamAlignmentArtifact,
+    edit_version_id: str,
+    project_root: Path,
+) -> dict[str, object]:
+    from roughcut.application.proposals import _read_decision_artifact
+    from roughcut.domain.edit import NarrationPlaceholderClip
+    from roughcut.domain.errors import ProjectError
+    from roughcut.domain.workflow import validate_safe_id
+
+    try:
+        validate_safe_id(edit_version_id, field="edit_version_id")
+    except Exception as error:
+        raise AlignmentError("invalid_arguments", "edit_version_id is invalid") from error
+
+    edits_dir = project_root / "edits"
+    decision_path = edits_dir / f"{edit_version_id}.json"
+    if edits_dir.is_symlink() or decision_path.is_symlink():
+        raise AlignmentError(
+            "alignment_integrity_error",
+            "edit decision path must not be a symlink",
+        )
+    if not os.path.lexists(decision_path):
+        raise AlignmentError(
+            "alignment_decision_not_found",
+            f"Roughcut edit decision {edit_version_id!r} was not found",
+        )
+    try:
+        resolved_edits = edits_dir.resolve(strict=True)
+        resolved_decision = decision_path.resolve(strict=True)
+        resolved_decision.relative_to(resolved_edits)
+    except (OSError, ValueError) as error:
+        raise AlignmentError(
+            "alignment_integrity_error",
+            f"Roughcut edit decision {edit_version_id!r} escapes project edits directory",
+        ) from error
+    try:
+        decision = _read_decision_artifact(
+            project_root,
+            edit_version_id,
+            description="edit decision",
+        )
+    except (OSError, ProjectError, ValueError) as error:
+        raise AlignmentError(
+            "alignment_integrity_error",
+            f"Roughcut edit decision {edit_version_id!r} could not be read",
+        ) from error
+
+    clips = tuple(decision.proposal_snapshot.clips)
+    source_id_set = {source.source_id for source in project.sources}
+    alignment_main_source_ids = set(artifact.main_camera.ordered_source_ids)
+    timeline_duration = sum(clip.duration_ticks for clip in clips)
+    camera_summaries: list[dict[str, object]] = []
+
+    for camera in artifact.auxiliary_cameras:
+        timeline_cursor = 0
+        mapped_ticks = 0
+        placeholder_ticks = 0
+        mapped_clip_count = 0
+        placeholder_clip_count = 0
+        raw_gaps: list[tuple[int, int, str]] = []
+
+        for clip in clips:
+            if isinstance(clip, NarrationPlaceholderClip):
+                placeholder_ticks += clip.duration_ticks
+                placeholder_clip_count += 1
+                timeline_cursor += clip.duration_ticks
+                continue
+            if clip.source_id not in source_id_set:
+                raise AlignmentError(
+                    "alignment_integrity_error",
+                    f"edit decision references unknown source {clip.source_id!r}",
+                )
+            if clip.source_id not in alignment_main_source_ids:
+                raw_gaps.append(
+                    (timeline_cursor, timeline_cursor + clip.duration_ticks, "unpaired_main_source")
+                )
+                timeline_cursor += clip.duration_ticks
+                continue
+            try:
+                projected = project_alignment_intervals(
+                    camera_id=camera.camera_id,
+                    intervals=artifact.intervals,
+                    main_source_id=clip.source_id,
+                    main_start_ticks=clip.source_in_ticks,
+                    main_end_ticks=clip.source_out_ticks,
+                    timeline_start_ticks=timeline_cursor,
+                )
+            except Exception as error:
+                raise AlignmentError(
+                    "alignment_integrity_error",
+                    "Alignment partition cannot be projected onto Decision",
+                ) from error
+            for segment in projected:
+                if segment.classification == "mapped":
+                    if (
+                        segment.auxiliary_source_id is None
+                        or segment.auxiliary_source_id not in source_id_set
+                    ):
+                        raise AlignmentError(
+                            "alignment_integrity_error",
+                            "mapped interval references an unknown auxiliary source",
+                        )
+                    mapped_ticks += segment.timeline_end_ticks - segment.timeline_start_ticks
+                    mapped_clip_count += 1
+                else:
+                    raw_gaps.append(
+                        (segment.timeline_start_ticks, segment.timeline_end_ticks, segment.classification)
+                    )
+            timeline_cursor += clip.duration_ticks
+
+        if timeline_cursor != timeline_duration:
+            raise AlignmentError(
+                "alignment_integrity_error",
+                "projected Decision coverage duration differs from Decision duration",
+            )
+
+        raw_gaps.sort(key=lambda entry: (entry[0], entry[1]))
+        merged_gaps: list[tuple[int, int, list[str]]] = []
+        for start, end, reason in raw_gaps:
+            if merged_gaps and merged_gaps[-1][1] == start:
+                prev_start, _prev_end, reasons = merged_gaps[-1]
+                if reason not in reasons:
+                    reasons.append(reason)
+                merged_gaps[-1] = (prev_start, end, reasons)
+            else:
+                merged_gaps.append((start, end, [reason]))
+        gap_ticks = sum(end - start for start, end, _ in merged_gaps)
+        if mapped_ticks + placeholder_ticks + gap_ticks != timeline_duration:
+            raise AlignmentError(
+                "alignment_integrity_error",
+                "projected Decision coverage partition does not sum to Decision duration",
+            )
+        camera_summaries.append(
+            {
+                "camera_id": camera.camera_id,
+                "alignment_status": camera.status,
+                "mapped_ticks": mapped_ticks,
+                "placeholder_ticks": placeholder_ticks,
+                "gap_ticks": gap_ticks,
+                "mapped_clip_count": mapped_clip_count,
+                "placeholder_clip_count": placeholder_clip_count,
+                "gap_count": len(merged_gaps),
+                "empty_track": (mapped_ticks + placeholder_ticks) == 0,
+                "has_mapped_auxiliary_media": mapped_ticks > 0,
+                "gaps": [
+                    {
+                        "timeline_in_ticks": g_start,
+                        "timeline_out_ticks": g_end,
+                        "reasons": reasons,
+                    }
+                    for g_start, g_end, reasons in merged_gaps
+                ],
+            }
+        )
+
+    return {
+        "edit_version_id": decision.edit_version_id,
+        "decision_schema_version": decision.schema_version,
+        "is_active_decision": decision.edit_version_id == project.active_edit_version_id,
+        "decision_duration_ticks": timeline_duration,
+        "auxiliary_cameras": camera_summaries,
+    }
+
+
+def read_alignment(
+    project_path: Path,
+    alignment_id: str,
+    *,
+    edit_version_id: str | None = None,
+) -> AlignmentReadState:
+    """Read one exact persisted Multicam Alignment artifact without executing alignment."""
+    store = ProjectStore(project_path)
+    project = store.load()
+    artifact = AlignmentStore(store.project_path).read(alignment_id)
+    if artifact is None:
+        raise AlignmentError(
+            "alignment_not_found",
+            f"Roughcut alignment {alignment_id!r} was not found",
+        )
+    if artifact.project_id != project.project_id:
+        raise AlignmentError(
+            "alignment_integrity_error",
+            "alignment artifact belongs to a different project",
+        )
+    alignment_ref: dict[str, object] = {
+        "kind": "multicam_alignment",
+        "alignment_id": artifact.alignment_id,
+        "schema_version": artifact.schema_version,
+        "content_hash": artifact.content_hash,
+    }
+    decision_coverage = (
+        None
+        if edit_version_id is None
+        else _decision_alignment_coverage(project, artifact, edit_version_id, store.project_path)
+    )
+    return AlignmentReadState(
+        project_revision=project.revision,
+        alignment_ref=alignment_ref,
+        artifact=artifact,
+        decision_coverage=decision_coverage,
+    )
 
 
 def _now() -> str:

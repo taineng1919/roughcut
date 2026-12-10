@@ -967,7 +967,7 @@ def test_bootstrap_cli_installs_and_reuses_core_from_local_wheel(
     )
     assert health_payload["schema_version"] == 1
     assert health_payload["core_version"] == CURRENT_CORE_VERSION
-    assert health_payload["tool_schema_version"] == 33
+    assert health_payload["tool_schema_version"] == 34
     assert health_payload["ok"] is True
 
     install_snapshot = _snapshot_files(install_dir)

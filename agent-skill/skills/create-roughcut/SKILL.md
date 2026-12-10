@@ -314,7 +314,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    WorkflowRun 驱动的启动必须使用 `roughcut review <project> --run-id <run_id>`；该入口只读取
    指定的持久 run 并使用其 current exact bindings/candidate，禁止按 latest 或聊天记忆猜测。
 9. 向用户展示完整初稿后，只有获得该 exact candidate 的明确确认才重新读取
-   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致且未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态、确认各审阅端已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 直接调用 `workflow_action(approve_draft)`（由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
+   `workflow_status` 并完成 `script-roughcut` 规定的四项绑定核验（`run_id`/stage/outline、候选 `content_draft_read` 未确认且与最新审阅页三元组一致且未处于含 `continuous_ranges` 的 `over_target` Core 硬拒状态、确认各审阅端已显示 `已保存` 且实时存档无未处理批注或残留旧草稿、以及用户对可见 `version_label` / 短 `draft_id` 的明确确认），随即传入顶层含整数 `schema_version: 1` 且携带该精确三元组 `{"artifact_id": ..., "schema_version": ..., "content_hash": ...}` 的闭合 `input` 直接调用 `workflow_action(approve_draft)`（每个 `workflow_action` 的 `input` 顶层都必须包含整数 `schema_version: 1`；由 Core 内 `_draft_ancestry` 校验完整祖先链，无需先打开原生 `roughcut review`）。该固定 action 同时生成
    confirmed child 和待审阅粗剪候选；动作后只读取 receipt/status，不再调用
    `content_draft_confirm` 或 `content_draft_propose`。初稿页按钮必须走同一 façade。
 10. 未录解说不阻塞：draft narration 经用户确认后由 Core 在粗剪候选中自动生成
@@ -325,18 +325,17 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    Timeline，不能使用当前 Source 的原生时长。用户发现问题时返回初稿；返回动作本身不
    改内容或 revision，首次实际编辑才创建不可变 child，之后必须重新确认并生成新预览。
    用户明确“采用这个粗剪版本”后，重新读取 `workflow_status` 的 exact Proposal ref，
-   只调用 `workflow_action(adopt_roughcut)`，然后读取 receipt/status。不得再调用
+   只调用 `workflow_action(adopt_roughcut)`（`input` 顶层必带整数 `schema_version: 1`），然后读取 receipt/status（单源与多源已采用 Decision 均统一用 `decision_read` 读取）。不得再调用
    Proposal confirm 低层入口，也不得把采用解释为正式导出批准。
-12. 多机位任务只有在第 11 步 exact adopt 成功且分组授权仍有效后，才由 Host 预持有新的
-   alignment operation ID 与 artifact ID，调用 `align_multicam`；随后只用同一 operation ID
-   调用 `media_operation_status`，读取 exact succeeded result ref 和 core coverage。失败、
-   interrupted、result ref 不一致或授权 stale 时停止，不把对轨迁移给 `render-roughcut`，
-   不扫描 artifact/staging，也不自动重试。把 exact succeeded alignment ref 与 core coverage
-   交给后续正式导出流程；本 Skill 不生成平行 MP4。`main_camera.camera_id` 必须精确使用协议 ID
-   `"main"`，不得用文件夹名、相机型号或用户显示名代替；每个副机位使用唯一且不等于 `"main"` 的 ID。
-   用户已明确给出文件对应关系时，用该副机位组内 closed `source_pairs`
+12. 多机位任务在第 11 步 `workflow_action(adopt_roughcut)` 成功后，Core 会按已持久化的 `multicam_setup` 自动发布并执行多机位音频对轨续接，不得再由 Host 另起新 ID 手动重复调用 `align_multicam`。应直接读回 `workflow_status.multicam_alignment`：
+   - 若为 `pending` / `running`，只用 Core 绑定的 `multicam_alignment.operation_id` 调用 `media_operation_status` 或 `workflow_status` 回读，不启动第二次对轨；
+   - 若为 `succeeded` / `partial`，调用只读 `alignment_read(project_path, alignment_ref.alignment_id, edit_version_id=<当前 adopted Decision ID>)`，核对返回的 `alignment_ref` 与 `workflow_status.multicam_alignment.alignment_ref` 精确一致，再将 exact `alignment_ref` 与 Core 投影出的 `decision_coverage`（含各机位覆盖、空档与整轨空档）交给 `render-roughcut`；
+   - 若为 `failed` / `interrupted`（含平台 `alignment_runtime_unavailable`）、`alignment_ref` 不一致或授权 stale，立即停止并如实报告 `multicam_alignment.failure`，不把对轨迁移给 `render-roughcut`，不扫描 artifact/staging，也不自动重试或静默降级为仅主轨；本 Skill 不生成平行 MP4。
+   前序 `approve_scope` 声明 `input.multicam_setup` 时，`main_camera.camera_id` 必须精确使用协议 ID
+   `"main"`，不得用文件夹名、相机型号或用户显示名代替；每个副机位使用唯一且不等于 `"main"` 的 ID，且 `auxiliary_cameras` 中每个机位对象仅包含 `camera_id` 与 `ordered_source_ids`。
+   用户已明确给出文件对应关系时，通过与 `auxiliary_cameras` 同级的闭合 `input.multicam_setup.source_pairs`
    （每项恰好 `main_source_id` + `auxiliary_source_id`）原样转达，core 只执行列出的 pairs；
-   若 `prepare-roughcut` 产出的 `material_index.json` 含 `many_to_many_sync_groups`（多主对多副组池），须按当前真实磁盘路径映射到已导入的精确 `source_id`，在该组池内请用户显式指定精确 `source_pairs` 后再转达；
+   若 `prepare-roughcut` 产出的 `material_index.json` 含 `many_to_many_sync_groups`（多主对多副组池），须按已核实的原盘路径→已导入 `source_id` 映射，在该组池内请用户显式指定精确 `source_pairs` 后再转达；
    未给出 pairs 且组内不是恰好单 main + 单 aux 时停止询问用户，不按下标、数量或文件名猜配对，
    也不搜索组外素材。
 13. 任一 revision、context、binding 或 Brief stale 时，停止并重新读取；不自动重试旧

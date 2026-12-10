@@ -1,7 +1,7 @@
 # Agent tool contract
 
 Schema version: 1
-Tool schema version: 33
+Tool schema version: 34
 
 `roughcut` and the local `roughcut-mcp` server expose the same application
 services. Their successful payloads include `schema_version`,
@@ -13,7 +13,16 @@ the tool schema; bootstrap requires full identity equality
 (`schema_version` + `core_version` + `tool_schema_version` + `source_commit`)
 for REUSE, any difference → UPDATE.
 
-Tool schema 33 adds optional `frame_rate` (`25` or `50`) to MCP
+Tool schema 34 retains every schema-33 entry and adds read-only MCP
+`alignment_read` / CLI `alignment-read` (`project_path`, `alignment_id`, and
+optional `edit_version_id`). It reads one persisted Multicam Alignment artifact
+by exact ID without executing alignment, scanning for latest artifacts, or
+requiring M2.7 alignment execution capability, returning `project_revision`,
+closed `alignment_ref`, `alignment`, and (when `edit_version_id` is supplied)
+Decision-projected `decision_coverage` (including empty auxiliary tracks and
+unpaired-source gaps) under the same `project_revision`.
+
+Tool schema 33 added optional `frame_rate` (`25` or `50`) to MCP
 `project_create` and `--frame-rate 25|50` to CLI `project-create`. Omission
 keeps 25 fps. Project settings are the export frame-rate basis.
 
@@ -41,14 +50,16 @@ original hashes.
 
 NLE errors can include `source_id`, `clip_id`, `field`, `actual` and
 `expected` alongside the stable `code`. A video extent or channel layout
-that cannot be verified for same-rate 50p uses
+that cannot be verified for projected 25p/50p FCP7 or same-rate 50p uses
 `nle_export_source_frame_extent_unknown` or
 `nle_export_source_audio_channels_unknown`. The file formats and required
 request arguments remain the same, while `approve_nle_export` adds optional
-`target_nle` (`final_cut` default or `davinci_resolve`). The request hash binds
-the new timing and organization policies, and exact historic approvals remain
-readable against their original output. New serialization uses a new action
-and destination.
+`target_nle` (`final_cut` default or `davinci_resolve`; Premiere Pro uses
+`fcp7_xml` and omits `target_nle` to keep the default source timecode policy).
+The request hash binds the new timing (`frame_projection_and_audio_v4`) and
+organization policies, and exact historic approvals (`v3`/`v2`/`v1`/legacy)
+remain readable against their original output without re-serialization. New
+serialization uses a new action and destination.
 
 Tool schema 32 historically retained every schema-31
 entry byte-for-byte and adds exactly three closed Qwen credential tool entries:
@@ -85,7 +96,7 @@ may carry the durable workflow-scoped Multicam Setup described below, and
 Integrity/read failures from that surface use `decision_read_integrity`; no
 workflow action is added.
 
-## Multicam exact source pairs (introduced in tool schema 30; retained by 33)
+## Multicam exact source pairs (introduced in tool schema 30; retained by 34)
 
 Each `align_multicam` auxiliary camera object keeps its required
 `camera_id/ordered_source_ids` shape and may additionally carry exactly one
@@ -385,16 +396,17 @@ surface using its current exact bindings and artifact ref. Unsupported stages,
 completed/canceled runs, stale refs, and missing or corrupt artifacts fail closed;
 the legacy Proposal/Decision Review flags keep their existing behavior.
 
-## Current contract: approved NLE export (introduced in tool schema 30; retained by 33)
+## Current contract: approved NLE export (introduced in tool schema 30; retained by 34)
 
 `approve_nle_export` is the only public entry for writing an editable NLE
 handoff. It is independent from `workflow_action(approve_export)`, which remains
 MP4-only. Before calling it, the Agent must show the user the exact route/profile,
 destination, adopted Decision summary, SourceAsset summary and (for multicam)
-Alignment coverage, then obtain explicit approval. Core re-reads the exact
-adopted Decision, current Project revision, source fingerprints/snapshots and
-Alignment producer/deliverable status; the Agent does not calculate hashes or
-supply a runtime/exporter override.
+Decision-projected Alignment coverage read via `alignment_read(project_path,
+alignment_id, edit_version_id)`, then obtain explicit approval. Core re-reads
+the exact adopted Decision, current Project revision, source
+fingerprints/snapshots and Alignment producer/deliverable status; the Agent
+does not calculate hashes or supply a runtime/exporter override.
 
 The input is closed and contains `project_path`, `run_id`, `action_id`,
 `edit_version_id`, `expected_revision`, `route`, `destination` and
@@ -499,7 +511,8 @@ The exposed tools are:
 - `workflow_start` with `{ "project_path": "path", "run_id": "id", "ordered_source_ids": ["source-id"] }`.
 - `workflow_status` with `{ "project_path": "path", "run_id": "optional id" }`.
 - `media_operation_status` with `{ "project_path": "path", "operation_id": "id" }`.
-- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam. Set optional `target_nle: "davinci_resolve"` for DaVinci Resolve or `"final_cut"` for Final Cut Pro. Omission keeps the Final Cut policy.
+- `alignment_read` with `{ "project_path": "path", "alignment_id": "id", "edit_version_id": "optional id" }` (CLI `alignment-read --project <path> --alignment-id <id> [--edit-version-id <id>] --json`). Pure read-only readback of one exact persisted Multicam Alignment artifact (`project_revision`, closed `alignment_ref`, `alignment`, and optional Decision-projected `decision_coverage` including empty tracks and gaps); returns `alignment_not_found`, `alignment_decision_not_found`, or `alignment_integrity_error` on missing/corrupt inputs.
+- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam. Set optional `target_nle: "davinci_resolve"` for DaVinci Resolve or `"final_cut"` for Final Cut Pro; Premiere Pro uses `fcp7_xml` and omits `target_nle` to keep the default source timecode policy.
 - `workflow_action` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "action": "one frozen business action", "input": { "...": "the action-specific closed input" } }`.
 - `workflow_cancel` with `{ "project_path": "path", "run_id": "id", "action_id": "id" }`.
 - `fake_project_roundtrip` with `{ "project_name": "non-empty string" }`.
@@ -577,7 +590,7 @@ the Agent must not sleep, poll the invalid Host task, or invent progress.
 `operation_not_found` and the closed `operation_*` integrity/write errors are
 returned unchanged in the standard versioned error payload.
 
-## Current contract: tracked public media starts (schema-30 surface retained by 33)
+## Current contract: tracked public media starts (schema-30 surface retained by 34)
 
 This section is normative for the current implementation. It closes the public
 start path after the schema-24 pure-status phase; it retains the schema-28 media
@@ -689,7 +702,7 @@ The next WorkBuddy proof must be written to a new report file and separate:
 Neither proof may use user media, download FunASR, invoke real FFmpeg, or perform
 a formal Render.
 
-## Multicam surface (schema-30 feature retained by 33; Correlation production route)
+## Multicam surface (schema-30 feature retained by 34; Correlation production route)
 
 Tool schema 29 entries above remain unchanged; schema 30 adds the closed
 `source_pairs` input described at the top of this contract. The multicamera public surface is supported on the verified macOS scope. Windows M2.7 entries and automatic continuation fail closed, and natural real multi-file behavior is unverified. This section

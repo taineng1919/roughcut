@@ -370,7 +370,7 @@ def test_stage_five_fake_agent_old_schema_and_wrong_order_fail_closed(
     )
     assert started["ok"] is True
     health = _mcp("health", {})
-    assert health["tool_schema_version"] == 33
+    assert health["tool_schema_version"] == 34
     before = _business_snapshot(root)
     render_calls = 0
     transcribe_calls = 0

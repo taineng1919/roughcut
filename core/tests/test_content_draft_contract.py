@@ -169,7 +169,7 @@ def _stdio(name: str, arguments: dict[str, object]) -> tuple[dict[str, Any], boo
 
 
 def test_content_draft_tools_use_current_tool_schema() -> None:
-    assert TOOL_SCHEMA_VERSION == 33
+    assert TOOL_SCHEMA_VERSION == 34
     assert {tool["name"] for tool in roughcut.mcp.TOOLS} >= {
         "content_draft_create",
         "content_draft_revise_scoped",

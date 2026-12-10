@@ -63,7 +63,7 @@ auxiliary track 在切点两侧必须各有一个完整覆盖对应主片的兼�
 identity，全部原片 ID 按顺序以逗号分隔写入 note/lognote 的首字段。
 
 批准 request hash 绑定 `clip_organization_policy`、
-`export_timing_policy=frame_projection_and_audio_v3` 和 Project 帧率快照。时序策略 v2、
+`export_timing_policy=frame_projection_and_audio_v4` 和 Project 帧率快照。时序策略 v3、v2、
 组织策略 v1 及此前未写策略字段的历史回执按各自的 hash 前像和既有输出校验。相同 action 的幂等读回校验源快照、已采用决定、
 对轨和字节哈希，跳过 writer。重新序列化用新的 action 和目标文件。Receipt schema
 和公开 exporter profile 名称保持原版本。
@@ -258,9 +258,9 @@ only that representation projection; it does not alter the canonical truth.
 - Apple archived xmeml 语义规定 sequence 中的 `in`/`out` 按 sequence rate 表达；mixed-rate
   source 的 source-frame residual 通过 `mixedratesoffset` 保留。实现以 source exact frame
   为真相，按 sequence grid 取基准 `in/out`，不把所有字段 blanket 替换成 source rate。
-- 50p 同帧率复用 FCPXML 的源起点投影和序列边界。其他组合保留 exact-source
-  规则，包括可表示的 mixed-rate residual。所有输出要求 `out - in == end - start`。
-  量化为零帧、源有效帧越界或无法表达的 clip 返回结构化诊断。
+- 50p 同帧率复用 FCPXML 的源起点投影和序列边界（保留源入/出点各自 ≤ 2,400 ticks 预算）。
+  25p 工程搭配 25p/50p 源（含纯音频）同样使用全局绝对序列边界量化与源帧网格量化，并把独立副轨源起点锚定到主轨 FCP7 序列化位置加 canonical 对轨偏移，通过 `mixedratesoffset` 保留 50p 奇数帧。其他帧率组合（如 24p、NTSC、50p 序列配 25p 源）继续保留 exact-source 规则。所有输出要求 `out - in == end - start`。
+  量化为零帧、源有效帧越界、主副轨序列化同步超预算或无法表达的 clip 返回结构化诊断。
 - timeline `start/end` 使用全局绝对 ticks 的 half-up boundary quantization，不逐 clip
   累积 rounding；gap 由辅助 track 缺少 clipitem 表达，不生成 generator/black clip。
 - 同一 logical clip 的 video/audio clipitems 使用 reciprocal `link` 与稳定 group identity，
@@ -278,11 +278,9 @@ FCP7 的实际文件局部帧从 `in/out` 读回，FCPXML 从 `start` 减源时�
 对轨残差是可信验证窗对代表偏移的实测最大偏差，Correlation v2/v3 与 v4 兜底上限为
 2,400 ticks。Correlation v1 证据使用已有的聚类跨度作为保守估计。导出量化误差是
 实际序列化后主副源映射在同一序列位置的相对偏差，与已持久化的代表偏移相比较。
-FCP7/FCPXML 各自量化误差最多 1,200 ticks（半个 50p 源帧），且 50p 同帧率满足
-`对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25/50 已覆盖的混帧组合额外检查
-导出相对误差不超过半个目标帧。50p 视频有效边界用 CFR 源帧数或精确 video stream
-duration 证据，长音轨尾部不能当成可剪视频。50p 工程中 FCP7 纯音频文件长度仅计完整帧，
-可播放的剪点继续遵循共享量化规则。FCP7 同一逻辑轨混排单声道和立体声时，已知
+FCP7/FCPXML 各自量化误差最多半个子源帧（50p 源为 1,200 ticks，25p 源为 2,400 ticks），且 50p 同帧率满足
+`对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25p/50p 覆盖的全部组合（含 25p×25p 与 25p×50p）均从实际序列化后的 `start/in/mixedratesoffset` 复算主副源相对同步偏差，混帧组合额外检查不超过半个目标帧。25p/50p FCP7 与 50p 同帧率视频的有效边界统一使用 CFR 源帧数或精确 video stream duration 证据（缺证据时只读补探测，仍缺失则以 `nle_export_source_frame_extent_unknown` 拒绝；含音轨但缺失声道数证据时以 `nle_export_source_audio_channels_unknown` 拒绝），长音轨尾部不能当成可剪视频。25p/50p 工程中 FCP7 纯音频文件长度仅计完整帧，
+可播放的剪点继续遵循量化规则。FCP7 同一逻辑轨混排单声道和立体声时，已知
 单声道的源通道 1 同时送入输出 L 和 R。容器时长与源指纹照旧用于身份与回执校验。
 
 ## 4. 独立 Core-owned NLE approval boundary

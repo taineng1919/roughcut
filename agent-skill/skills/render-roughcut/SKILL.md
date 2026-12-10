@@ -24,6 +24,8 @@ Auxiliary 被错误授权，即使 `transcribe=false` 也停止，不按文件�
 
 如果当前任务原本已由用户确认是多机位交付，到了导出阶段发现副机位 Source、机位授权或 alignment prerequisite
 缺失，必须报告“前序多机位准备不完整”并停止多机位导出准备；不得把缺失静默解释为“没有副轨”，也不得静默把原来的多机位任务降级成 B「仅主 MP4」。
+排查工程中是否存在副轨素材或对轨关系时，必须核查全量 `project_open` 的 `sources`、`workflow_status.multicam_alignment` 及前置 `material_index.json`（如有），不得仅看当前粗剪已引用的素材就断言没有副轨。
+当用户在导出或交付阶段提到“对轨 / 多轨”且语义不明确时，必须先用一句话确认是指 ① 主副机位同步对轨、② 按人物/素材分轨，还是 ③ 单轨，绝不自行猜测并产出混淆命名的文件。
 只有在用户得知缺失及影响后明确决定“这次只导出主片”，才能进入 B 路径。就副机位本身而言，
 alignment 只依赖已导入的原 Source 音轨及合法机位授权，不要求副机位 Transcript；不得把副机位 Transcript
 声称为 alignment prerequisite。
@@ -136,19 +138,24 @@ C-6. 只报告副机位参考文件结果，不执行主 MP4 正式导出。
 
 NLE handoff 是独立于 MP4 的交付动作，不把 `approve_export`、采用粗剪或普通 Decision adoption
 当作授权。只有用户明确要求创建可编辑工程，并在调用前看到 route/profile、destination、当前
-Adopted Decision、原始素材摘要和（多机位时）exact Alignment coverage 后，才能调用
+Adopted Decision、原始素材摘要和（多机位时）由 Core 投影出的 Decision 级覆盖与空档摘要后，才能调用
 `approve_nle_export`。
 
 固定调用字段为：`project_path`、`run_id`、新的 `action_id`、`edit_version_id`、
 `expected_revision`、`route`（`fcpxml` 或 `fcp7_xml`）、`destination` 和
-`alignment_artifact_id`（单机位必须是 `null`；多机位必须是当前 exact deliverable ID）。
+`alignment_artifact_id`（单机位必须是 `null`；多机位必须是当前 Core 绑定的 `workflow_status.multicam_alignment.alignment_ref.alignment_id`，要求 `status` 为可交付的 `succeeded` 或 `partial`）。
 `fcpxml` 固定生成 `roughcut_fcpxml_1_14`，`fcp7_xml` 固定生成
-`roughcut_fcp7_xml_xmeml_v5`。确认目标剪辑软件并把它与路线一同列入批准摘要。交付
-达芬奇时传可选 `target_nle: "davinci_resolve"`（CLI `--target-nle davinci_resolve`），
-由 Core 读取 Sony RTMD 内嵌时码。Final Cut 传 `final_cut` 或省略，沿用该软件的
-Sony 零源起点。切换目标使用新的 action ID 和输出路径。
+`roughcut_fcp7_xml_xmeml_v5`。确认目标剪辑软件并把它与路线一同列入批准摘要：
+- **Final Cut Pro**：走 `fcpxml`，传 `target_nle: "final_cut"` 或省略（沿用 Final Cut 零源起点策略）；
+- **DaVinci Resolve（达芬奇）**：走 `fcp7_xml`（或 `fcpxml`），传 `target_nle: "davinci_resolve"`（CLI `--target-nle davinci_resolve`），由 Core 读取 Sony RTMD 内嵌时码；
+- **Adobe Premiere Pro（PR）**：原生支持标准 FCP7 XML（`xmeml v5`），走 `fcp7_xml` 并**省略 `target_nle`** 以沿用默认源时码策略（不需要私有 `.prproj`）；
+- **剪映（CapCut）**：无公开可编辑工程格式，仅支持交付成片 MP4 或经 PR / 达芬奇中转。
+切换目标软件或 `target_nle` 时必须使用新的 action ID 和新的输出路径。
 
-调用前先用 `workflow_status`/`decision_read` 取得当前 exact subject，不能自行拼接 hash、从
+调用前先用 `workflow_status`/`decision_read` 取得当前 exact subject；多机位时必须调用只读
+`alignment_read(project_path, alignment_ref.alignment_id, edit_version_id=<当前 adopted Decision ID>)`，
+核对返回的 `alignment_ref` 与 `workflow_status.multicam_alignment.alignment_ref` 精确一致且
+`decision_coverage.is_active_decision` 为真，原样披露各副机位的 `decision_coverage`（覆盖、空档及是否整轨为空，不借用 `multicam_parallel_render_prepare` 代替 NLE 覆盖查询）。不能自行拼接 hash、从
 roughcut/parallel MP4 反推时码，或重新运行对轨。Core 会重新验证 Decision、Project revision、
 SourceAsset fingerprint/snapshot、Alignment producer/deliverable 和 destination；stale、缺失源、
 错误 Alignment、已有目标或 unsafe path 必须停止。

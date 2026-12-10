@@ -31,7 +31,7 @@ from roughcut.application.agent_context import (
     read_multi_source_agent_context,
     read_revision_context,
 )
-from roughcut.application.alignments import run_align_multicam
+from roughcut.application.alignments import read_alignment, run_align_multicam
 from roughcut.application.content_drafts import (
     confirm_content_draft,
     create_content_draft,
@@ -1065,6 +1065,20 @@ TOOLS = (
                 "project_path", "run_id", "action_id", "edit_version_id",
                 "expected_revision", "route", "destination", "alignment_artifact_id",
             ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "alignment_read",
+        "description": "Read one persisted Multicam Alignment artifact and optional Decision-projected coverage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "minLength": 1},
+                "alignment_id": _WORKFLOW_ID_SCHEMA,
+                "edit_version_id": _WORKFLOW_ID_SCHEMA,
+            },
+            "required": ["project_path", "alignment_id"],
             "additionalProperties": False,
         },
     },
@@ -2142,6 +2156,47 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
             return _response(
                 request_id,
                 _tool_result(_versioned_error("invalid_arguments"), is_error=True),
+            )
+    if tool_name == "alignment_read":
+        try:
+            _reject_unexpected_arguments(
+                arguments,
+                "project_path",
+                "alignment_id",
+                "edit_version_id",
+            )
+            project_path = _string_argument(arguments, "project_path")
+            alignment_id = _string_argument(arguments, "alignment_id")
+            edit_version_id = (
+                _string_argument(arguments, "edit_version_id")
+                if "edit_version_id" in arguments
+                else None
+            )
+            state = read_alignment(
+                Path(project_path),
+                alignment_id,
+                edit_version_id=edit_version_id,
+            )
+            payload = health()
+            payload.update(state.to_dict())
+            return _response(request_id, _tool_result(payload))
+        except AlignmentError as error:
+            return _response(
+                request_id,
+                _tool_result(_versioned_error(error.code), is_error=True),
+            )
+        except ValueError:
+            return _response(
+                request_id,
+                _tool_result(_versioned_error("invalid_arguments"), is_error=True),
+            )
+        except (OSError, ProjectError):
+            return _response(
+                request_id,
+                _tool_result(
+                    _versioned_error("alignment_integrity_error"),
+                    is_error=True,
+                ),
             )
     if tool_name in {
         "align_multicam",

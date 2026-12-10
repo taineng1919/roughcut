@@ -77,7 +77,7 @@ def test_proxy_tools_increment_schema_and_cli_mcp_share_application_payloads(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert TOOL_SCHEMA_VERSION == 33
+    assert TOOL_SCHEMA_VERSION == 34
     assert {tool["name"] for tool in roughcut.mcp.TOOLS} >= {"proxy_create", "proxy_read"}
     captured: list[tuple[Path, str, str, int | None]] = []
 
