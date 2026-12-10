@@ -172,6 +172,8 @@ def test_multicam_skill_ownership_and_confirmation_order_are_canonical() -> None
     assert "frame_rate: 50" in basics
     assert "auxiliary_cameras: []" in basics
     assert "sources/<source_id>.<ext>" in basics
+    assert "macOS 与 Windows 均已开放 M2.7 官方多机位对轨与平行输出" in basics
+    assert "operation_not_found" in create
 
     branch = render.split("### 多机位平行输出独立分支", maxsplit=1)[1].split(
         "\n1. ", maxsplit=1

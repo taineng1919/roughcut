@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from roughcut.adapters.alignment_store import AlignmentStore
 from roughcut.adapters.media_operation_store import MediaOperationStore
@@ -139,7 +139,7 @@ def _validate_request_context(
     continuation: MulticamAlignmentContinuation,
     setup: MulticamSetup,
     *,
-    validate_project_revision: bool = True,
+    revision_check: Literal["exact", "at_most_current", "none"] = "exact",
 ) -> None:
     if (
         continuation.requirement != "required"
@@ -162,7 +162,9 @@ def _validate_request_context(
     project = ProjectStore(project_path).load()
     if project.project_id != run.project_id:
         raise _workflow_error("continuation Project scope does not match the WorkflowRun")
-    if validate_project_revision and project.revision != continuation.expected_revision:
+    if revision_check == "at_most_current" and continuation.expected_revision > project.revision:
+        raise _workflow_error("continuation expected revision exceeds the Project revision")
+    if revision_check == "exact" and project.revision != continuation.expected_revision:
         raise _workflow_error("continuation expected revision does not match the Project")
 
 
@@ -175,8 +177,15 @@ def _validate_continuation_identity(
     writer_profile_name: str,
     writer_profile_version: int,
     writer_profile_hash: str,
+    revision_check: Literal["exact", "at_most_current", "none"] = "exact",
 ) -> None:
-    _validate_request_context(project_path, run, continuation, setup)
+    _validate_request_context(
+        project_path,
+        run,
+        continuation,
+        setup,
+        revision_check=revision_check,
+    )
     assert continuation.setup_hash is not None
     assert continuation.operation_id is not None
     assert continuation.alignment_id is not None
@@ -222,14 +231,14 @@ def _request_facts(
     writer_profile: dict[str, object],
     *,
     expected_request_hash: str | None = None,
-    validate_project_revision: bool = True,
+    revision_check: Literal["exact", "at_most_current", "none"] = "exact",
 ) -> tuple[dict[str, object], str]:
     _validate_request_context(
         project_path,
         run,
         continuation,
         setup,
-        validate_project_revision=validate_project_revision,
+        revision_check=revision_check,
     )
     assert continuation.operation_id is not None
     assert continuation.alignment_id is not None
@@ -325,7 +334,7 @@ def build_multicam_alignment_continuation(
         provisional,
         setup,
         AUDALIGN_TWO_STAGE_WRITER_PROFILE,
-        validate_project_revision=False,
+        revision_check="none",
     )
     return MulticamAlignmentContinuation(
         schema_version=1,
@@ -418,6 +427,7 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
         writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
         writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         writer_profile_hash=AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
+        revision_check="at_most_current",
     )
     try:
         request, _request_hash = _request_facts(
@@ -427,6 +437,7 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
             setup,
             AUDALIGN_TWO_STAGE_WRITER_PROFILE,
             expected_request_hash=continuation.request_hash,
+            revision_check="at_most_current",
         )
         existing = _existing_record(project_path, continuation)
         if existing is not None and existing.status in {
@@ -702,6 +713,7 @@ def multicam_alignment_status(
             writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
             writer_profile_version=continuation.writer_profile_version,
             writer_profile_hash=continuation.writer_profile_hash,
+            revision_check="at_most_current",
         )
         try:
             _request, request_hash = _request_facts(
@@ -711,6 +723,7 @@ def multicam_alignment_status(
                 run.multicam_setup,
                 correlation_profile,
                 expected_request_hash=continuation.request_hash,
+                revision_check="at_most_current",
             )
         except WorkflowError:
             raise
@@ -729,6 +742,19 @@ def multicam_alignment_status(
                     responsibility="roughcut_core",
                     action="recover_abandoned_media_operation",
                     message_code="alignment_interrupted",
+                ).to_dict(),
+            }
+        if ProjectStore(project_path).load().revision != continuation.expected_revision:
+            return {
+                "schema_version": 1,
+                "status": "failed",
+                "operation_id": continuation.operation_id,
+                "alignment_ref": None,
+                "failure": MediaOperationFailure(
+                    code="alignment_input_stale",
+                    responsibility="roughcut_core",
+                    action="validate_alignment_basis",
+                    message_code="alignment_failed",
                 ).to_dict(),
             }
         return {

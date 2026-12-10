@@ -7,6 +7,7 @@ import importlib
 import os
 import stat
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -40,6 +41,111 @@ def _error(code: str, evidence: str) -> MediaOperationError:
 
 
 _WINDOWS_SHARING_ERRORS = {32, 33}
+_WINDOWS_TRANSIENT_REPLACE_ERRORS = {5, 32, 33}
+_WINDOWS_REPLACE_RETRY_ATTEMPTS = 40
+_WINDOWS_REPLACE_RETRY_DELAY_SECONDS = 0.005
+
+
+def _windows_oserror(winerror: int, message: str) -> OSError:
+    return OSError(None, message, None, winerror)
+
+
+def _read_bytes_windows_shared(path: Path) -> bytes:
+    """Read a regular operation record on Windows with FILE_SHARE_DELETE.
+
+    Python's default Path.read_bytes() omits FILE_SHARE_DELETE, which causes
+    concurrent os.replace() publication by the operation writer to fail with
+    WinError 5/32. Opening with full share flags plus bounded transient retry
+    allows concurrent status polling without breaking atomic replacement.
+    """
+    from ctypes import wintypes
+
+    win_dll: Any = ctypes.WinDLL  # type: ignore[attr-defined]
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    invalid_handle = ctypes.c_void_p(-1).value
+    # GENERIC_READ, FILE_SHARE_READ|WRITE|DELETE, OPEN_EXISTING,
+    # FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT
+    share_all = 0x00000001 | 0x00000002 | 0x00000004
+    flags_and_attrs = 0x00000080 | 0x00200000
+
+    for attempt in range(_WINDOWS_REPLACE_RETRY_ATTEMPTS):
+        handle = create_file(
+            str(path),
+            0x80000000,
+            share_all,
+            None,
+            3,
+            flags_and_attrs,
+            None,
+        )
+        handle_value = handle.value if hasattr(handle, "value") else handle
+        if handle_value == invalid_handle:
+            error_code = int(ctypes.get_last_error())  # type: ignore[attr-defined]
+            if (
+                error_code in _WINDOWS_TRANSIENT_REPLACE_ERRORS
+                and attempt + 1 < _WINDOWS_REPLACE_RETRY_ATTEMPTS
+            ):
+                time.sleep(_WINDOWS_REPLACE_RETRY_DELAY_SECONDS)
+                continue
+            raise _windows_oserror(
+                error_code,
+                "CreateFileW could not open media operation record",
+            )
+        try:
+            msvcrt: Any = importlib.import_module("msvcrt")
+            descriptor = msvcrt.open_osfhandle(
+                handle_value,
+                os.O_RDONLY | getattr(os, "O_BINARY", 0),
+            )
+        except (OSError, OverflowError):
+            close_handle(handle)
+            raise
+        with os.fdopen(descriptor, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if (
+                stat.S_ISLNK(details.st_mode)
+                or not stat.S_ISREG(details.st_mode)
+                or details.st_nlink != 1
+            ):
+                raise _error(
+                    "operation_integrity_error",
+                    "rejected a symlink, hardlink, or non-regular operation file",
+                )
+            return stream.read()
+    raise _windows_oserror(5, "CreateFileW retry exhausted for media operation record")
+
+
+def _replace_record_file(temporary: Path, path: Path) -> None:
+    """Atomically replace a record file, retrying transient Windows sharing conflicts."""
+    if os.name != "nt":
+        os.replace(temporary, path)
+        return
+    for attempt in range(_WINDOWS_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as error:
+            if (
+                getattr(error, "winerror", None) in _WINDOWS_TRANSIENT_REPLACE_ERRORS
+                and attempt + 1 < _WINDOWS_REPLACE_RETRY_ATTEMPTS
+            ):
+                time.sleep(_WINDOWS_REPLACE_RETRY_DELAY_SECONDS)
+                continue
+            raise
 
 
 def _open_windows_exclusive_lock(lock_path: Path) -> int | None:
@@ -170,6 +276,7 @@ class MediaOperationStore:
                 os.O_WRONLY
                 | os.O_CREAT
                 | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
                 | getattr(os, "O_CLOEXEC", 0)
                 | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
@@ -186,7 +293,7 @@ class MediaOperationStore:
                     "operation_integrity_error",
                     "rejected changed temporary record readback",
                 )
-            os.replace(temporary, path)
+            _replace_record_file(temporary, path)
             self._sync_directory(self.records_root)
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -306,9 +413,24 @@ class MediaOperationStore:
 
     def _validate_temp(self, operation_id: str, *, allow: bool) -> None:
         temporary = self._temp_path(operation_id)
-        if not os.path.lexists(temporary):
+        try:
+            details = os.lstat(temporary)
+        except FileNotFoundError:
             return
-        self._validate_regular_file(temporary)
+        except OSError as error:
+            raise _error(
+                "operation_integrity_error",
+                f"could not inspect controlled file ({type(error).__name__})",
+            ) from error
+        if (
+            stat.S_ISLNK(details.st_mode)
+            or not stat.S_ISREG(details.st_mode)
+            or details.st_nlink != 1
+        ):
+            raise _error(
+                "operation_integrity_error",
+                "rejected a symlink, hardlink, or non-regular operation file",
+            )
         if not allow:
             raise _error(
                 "operation_integrity_error",
@@ -347,7 +469,11 @@ class MediaOperationStore:
     def _read_record(self, path: Path) -> MediaOperationRecord:
         self._validate_regular_file(path)
         try:
-            payload = path.read_bytes()
+            payload = (
+                _read_bytes_windows_shared(path)
+                if os.name == "nt"
+                else path.read_bytes()
+            )
             try:
                 data = load_closed_json(payload)
             except WorkflowError as error:

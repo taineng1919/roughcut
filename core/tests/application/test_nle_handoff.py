@@ -2348,8 +2348,8 @@ def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_t
     )
     AlignmentStore(root).publish(artifact.alignment_id, artifact)
 
-    # Pure read-only alignment_read works even on Windows (no M2.7 execution guard).
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    # Pure read-only alignment_read works even on unsupported M2.7 execution platforms.
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
     state = read_alignment(
         root, artifact.alignment_id, edit_version_id=unpaired_decision.edit_version_id
     )

@@ -156,7 +156,7 @@ def _expected_error(code: str) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("command", "tool_name", "dispatcher_name", "error_code"), PUBLIC_CASES
 )
-def test_windows_cli_and_mcp_fail_closed_before_application_or_project_touch(
+def test_unsupported_platform_cli_and_mcp_fail_closed_before_application_or_project_touch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -165,7 +165,7 @@ def test_windows_cli_and_mcp_fail_closed_before_application_or_project_touch(
     dispatcher_name: str,
     error_code: str,
 ) -> None:
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
     application_calls: list[str] = []
 
     def forbidden_application(*_args: object, **_kwargs: object) -> object:
@@ -207,7 +207,7 @@ def test_windows_cli_and_mcp_fail_closed_before_application_or_project_touch(
 @pytest.mark.parametrize(
     ("command", "tool_name", "_dispatcher_name", "_error_code"), PUBLIC_CASES
 )
-def test_invalid_cli_and_mcp_requests_precede_the_windows_guard(
+def test_invalid_cli_and_mcp_requests_precede_the_platform_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -216,7 +216,7 @@ def test_invalid_cli_and_mcp_requests_precede_the_windows_guard(
     _dispatcher_name: str,
     _error_code: str,
 ) -> None:
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
     project_path = tmp_path / "invalid-request-project"
     invalid_cli_shape = _cli_arguments(command, project_path) + [
         "--source-id",
@@ -245,18 +245,22 @@ class ApplicationReached(RuntimeError):
     pass
 
 
+@pytest.mark.parametrize("platform_name", ("Darwin", "Windows"))
 @pytest.mark.parametrize(
     ("command", "tool_name", "dispatcher_name", "_error_code"), PUBLIC_CASES
 )
-def test_macos_cli_and_mcp_reach_the_existing_application_dispatchers(
+def test_supported_platforms_cli_and_mcp_reach_the_existing_application_dispatchers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
     command: str,
     tool_name: str,
     dispatcher_name: str,
     _error_code: str,
 ) -> None:
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(
+        m2_7_public_capability.platform, "system", lambda: platform_name
+    )
 
     def reached(label: str) -> Callable[..., object]:
         def dispatch(*_args: object, **_kwargs: object) -> object:
@@ -264,7 +268,7 @@ def test_macos_cli_and_mcp_reach_the_existing_application_dispatchers(
 
         return dispatch
 
-    project_path = tmp_path / "macos-dispatch-project"
+    project_path = tmp_path / f"{platform_name.lower()}-dispatch-project"
     monkeypatch.setattr(cli, dispatcher_name, reached("cli"))
     with pytest.raises(ApplicationReached, match="cli"):
         cli.main(_cli_arguments(command, project_path))

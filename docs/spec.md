@@ -16,7 +16,7 @@ When a user explicitly requires content order, the deterministic [content order 
 
 Local FunASR/Paraformer is the default transcription route. An explicit `asr:cloud` source tag selects optional Qwen Cloud Filetrans, subject to a scope disclosure and user level private credential readiness. Cloud credentials and signed URLs must not enter project records, logs, or normal tool responses. `health` and `diagnostics` do not require cloud credentials. FFmpeg and the approved component catalog govern local media operations; installed component selection comes from Roughcut's persistent runtime binding.
 
-The main edit uses source time ranges and project frame time base. Rendering produces an H.264/AAC MP4 with a manifest. Optional multicamera audio alignment keeps the main recording as the sole content and cut authority; auxiliary outputs preserve matching timeline length, use black/silence for gaps, and do not switch cameras. This path is supported on the verified macOS scope; Windows multicamera support is unverified.
+The main edit uses source time ranges and project frame time base. Rendering produces an H.264/AAC MP4 with a manifest. Optional multicamera audio alignment keeps the main recording as the sole content and cut authority; auxiliary outputs preserve matching timeline length, use black/silence for gaps, and do not switch cameras. This path is supported on the verified macOS and Windows scopes.
 
 NLE handoff uses adopted decisions and original source assets. FCPXML and FCP7 XML exporters derive from the same timeline projection. Compatibility is specific to the target application and version; see [NLE contract](architecture/nle-handoff-contract.md). NLE handoff does not replace the MP4 export approval.
 

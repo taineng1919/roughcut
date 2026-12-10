@@ -243,7 +243,7 @@ scope reapproval 语义；scope 修正仍须先说明错误范围及影响、取
    导入完成后在汇报摘要中明确提醒用户：**素材已导入 Roughcut 工程，后续进入粗剪阶段请勿再手动重命名或移动硬盘中的原素材文件，以免导致工程、对轨或 NLE 导出断链。**
    如果本轮确认媒体缺失或 exact match 失败，停止并报告前序导入/回读不一致，不能继续 workflow。
    **多机位交付前置能力检查（仅在确认素材包含副机位配对时触发，无论配对来自 `material_index.json` 还是对话确认；单机位本地流程不触发，不触碰 WP3A 云凭据懒加载规则）**：
-   在提交 `approve_scope` 前，分别核对 ① 平台发布能力（`health`/`diagnostics` 的 `platform`：Windows 当前未开放 M2.7 官方多机位对轨，采用后会以 `alignment_runtime_unavailable` 失败关闭，且首个 Decision 后禁止重批 scope，会阻断后续官方 NLE 导出）与 ② `diagnostics.alignment` 运行时状态，并在现有素材确认摘要中如实说明可交付范围。若用户仍要求官方同步多轨交付但平台或 `alignment` 不可用，**直接停在 scope 确认门等待受支持环境或组件就绪**（既不静默丢弃 `multicam_setup`，也不提交注定在采用后阻断导出的 `multicam_setup`）；只有用户得知限制后明确改选“仅主轨单轨粗剪”，才按单主轨范围继续。
+   在提交 `approve_scope` 前，分别核对 ① 平台发布能力（`health`/`diagnostics` 的 `platform`：macOS 与 Windows 均已开放 M2.7 官方多机位对轨与平行输出；其余未支持平台会在采用后以 `alignment_runtime_unavailable` 失败关闭）与 ② `diagnostics.alignment` 运行时状态（要求 `status == "available"` 且 `production_ready == true`，即受管 `audalign 1.3.1` 组件已就绪），并在现有素材确认摘要中如实说明可交付范围。若用户仍要求官方同步多轨交付但当前平台不受支持或 `alignment` 尚未就绪，**直接停在 scope 确认门等待受支持环境或组件就绪**（既不静默丢弃 `multicam_setup`，也不提交注定在采用后阻断导出的 `multicam_setup`）；只有用户得知限制后明确改选“仅主轨单轨粗剪”，才按单主轨范围继续。
    素材导入和元数据确认完成后，
    为本次工作生成并保留一个安全的 run ID，调用 `workflow_start`；已有 active run 则只调用 `workflow_status`，
    不得静默新建第二个 run。用户确认完整有序素材范围和逐素材转录/说话人处理选择后，从 `workflow_status.confirmation_bases.scope.basis` 原样透传
