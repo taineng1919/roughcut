@@ -28,6 +28,7 @@
 
   // UI & runtime state
   let activeSourceId = SOURCES.length ? SOURCES[0].source_id : '__all__';
+  let sourceBeforeSearch = '';
   let adoptFilter = 'all'; // all | unadopted | partial | adopted
   let speakerFilter = 'all';
   let searchQuery = '';
@@ -677,6 +678,10 @@
     adoptFilter = 'all';
     speakerFilter = 'all';
     visibleLimit = PAGE_SIZE;
+    if (activeSourceId === '__all__' && (sourceBeforeSearch || SOURCES.length)) {
+      activeSourceId = sourceBeforeSearch || SOURCES[0].source_id;
+    }
+    sourceBeforeSearch = '';
     const qInput = $('trQ');
     if (qInput) qInput.value = '';
     const qClear = $('trQClear');
@@ -1132,6 +1137,10 @@
         qClear.classList.remove('show');
         searchQuery = '';
         visibleLimit = PAGE_SIZE;
+        if (activeSourceId === '__all__' && (sourceBeforeSearch || SOURCES.length)) {
+          activeSourceId = sourceBeforeSearch || SOURCES[0].source_id;
+        }
+        sourceBeforeSearch = '';
         renderAll();
       });
     }
@@ -1375,9 +1384,11 @@
       visibleLimit = PAGE_SIZE;
       // When typing a query, default to searching across all sources if >1 source
       if (searchQuery.trim() && SOURCES.length > 1) {
+        if (activeSourceId !== '__all__') sourceBeforeSearch = activeSourceId;
         activeSourceId = '__all__';
-      } else if (!searchQuery.trim() && activeSourceId === '__all__' && SOURCES.length) {
-        activeSourceId = SOURCES[0].source_id;
+      } else if (!searchQuery.trim() && activeSourceId === '__all__' && (sourceBeforeSearch || SOURCES.length)) {
+        activeSourceId = sourceBeforeSearch || SOURCES[0].source_id;
+        sourceBeforeSearch = '';
       }
       renderAll();
     }, 120);
