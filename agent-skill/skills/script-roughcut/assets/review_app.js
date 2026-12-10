@@ -4262,6 +4262,7 @@
           }
         }
         editingId = targetNoteId;
+        if (fb && fb.classList) fb.classList.remove('show');
         renderAside(false);
         return;
       }

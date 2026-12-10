@@ -842,6 +842,9 @@
     syncPlayUI();
     const dock = $('trAudioDock');
     if (dock) dock.classList.remove('show');
+    if ($('trFloatBar') && $('trFloatBar').classList.contains('show')) {
+      updateSelectionFloatBar();
+    }
   }
 
   function syncPlayUI() {
@@ -910,7 +913,12 @@
     const warnEl = $('trAudioWarn');
     if (labelEl) labelEl.textContent = `加载试听：${opts.label || ''}`;
     if (warnEl) warnEl.hidden = true;
-    if (dock) dock.classList.add('show');
+    if (dock) {
+      dock.classList.add('show');
+      if ($('trFloatBar') && $('trFloatBar').classList.contains('show')) {
+        updateSelectionFloatBar();
+      }
+    }
 
     try {
       const resp = await fetch(url, { credentials: 'same-origin' });
