@@ -194,6 +194,60 @@ def test_media_store_replace_failure_preserves_previous_record(
     assert not (store.records_root / ".op_fixture.json.tmp").exists()
 
 
+def test_validate_temp_tolerates_vanished_temp_file_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    store = MediaOperationStore(project_root, "project_fixture")
+    pending = _pending(store)
+    with store.writer(pending.operation_id, create=True) as acquired:
+        assert acquired
+        store.write_locked(pending)
+    temp_path = store._temp_path(pending.operation_id)
+    temp_path.write_text("stale", encoding="utf-8")
+
+    real_lstat = store_module.os.lstat
+
+    def vanish_on_temp(path: object, *args: object, **kwargs: object) -> object:
+        if Path(str(path)) == temp_path:
+            temp_path.unlink(missing_ok=True)
+            raise FileNotFoundError(str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.os, "lstat", vanish_on_temp)
+    assert store.read(pending.operation_id, allow_writer_temp=True) == pending
+
+
+def test_replace_record_file_retries_transient_windows_sharing_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / ".op.tmp"
+    dest = tmp_path / "op.json"
+    source.write_bytes(b"new")
+    dest.write_bytes(b"old")
+    attempts = 0
+    real_replace = store_module.os.replace
+
+    def flaky_replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            err = PermissionError(13, "sharing violation")
+            err.winerror = 32  # type: ignore[attr-defined]
+            raise err
+        real_replace(src, dst)
+
+    monkeypatch.setattr(store_module.os, "name", "nt")
+    monkeypatch.setattr(store_module.os, "replace", flaky_replace)
+    monkeypatch.setattr(store_module.time, "sleep", lambda _s: None)
+    store_module._replace_record_file(source, dest)
+    assert attempts == 3
+    assert dest.read_bytes() == b"new"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows runtime behavior only")
 def test_windows_runtime_media_writer_contends_releases_reacquires_and_roundtrips(
     tmp_path: Path,

@@ -328,7 +328,7 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    只调用 `workflow_action(adopt_roughcut)`（`input` 顶层必带整数 `schema_version: 1`），然后读取 receipt/status（单源与多源已采用 Decision 均统一用 `decision_read` 读取）。不得再调用
    Proposal confirm 低层入口，也不得把采用解释为正式导出批准。
 12. 多机位任务在第 11 步 `workflow_action(adopt_roughcut)` 成功后，Core 会按已持久化的 `multicam_setup` 自动发布并执行多机位音频对轨续接，不得再由 Host 另起新 ID 手动重复调用 `align_multicam`。应直接读回 `workflow_status.multicam_alignment`：
-   - 若为 `pending` / `running`，只用 Core 绑定的 `multicam_alignment.operation_id` 调用 `media_operation_status` 或 `workflow_status` 回读，不启动第二次对轨；
+   - 若为 `running`，只用 Core 绑定的 `multicam_alignment.operation_id` 调用 `media_operation_status` 或 `workflow_status` 回读，不启动第二次对轨；若为 `pending`，调用一次 `media_operation_status(operation_id)`：若返回有效记录则继续按运行态回读，若返回 `operation_not_found`（说明磁盘上从未创建该对轨操作记录，例如旧版未开放对轨时遗留的未完成工程，或采用提交后进程硬退出），**立即停止等待**（不循环轮询、不另起新 ID 调用 `align_multicam`），如实向用户披露磁盘上无该对轨操作记录；仅当用户明确要求继续该未完成工程（排除已完工的历史工程）、最新 `workflow_status` 仍为 `pending`（未发生 `alignment_input_stale`）且 `diagnostics.alignment.production_ready == true` 时，方可经用户明确确认后按原 `action_id` 与原 `proposal_ref` 重放一次 `workflow_action(adopt_roughcut)` 以复用既有回执并触发该续接，否则停止并由用户决定；
    - 若为 `succeeded` / `partial`，调用只读 `alignment_read(project_path, alignment_ref.alignment_id, edit_version_id=<当前 adopted Decision ID>)`，核对返回的 `alignment_ref` 与 `workflow_status.multicam_alignment.alignment_ref` 精确一致，再将 exact `alignment_ref` 与 Core 投影出的 `decision_coverage`（含各机位覆盖、空档与整轨空档）交给 `render-roughcut`；
    - 若为 `failed` / `interrupted`（含平台 `alignment_runtime_unavailable`）、`alignment_ref` 不一致或授权 stale，立即停止并如实报告 `multicam_alignment.failure`，不把对轨迁移给 `render-roughcut`，不扫描 artifact/staging，也不自动重试或静默降级为仅主轨；本 Skill 不生成平行 MP4。
    前序 `approve_scope` 声明 `input.multicam_setup` 时，`main_camera.camera_id` 必须精确使用协议 ID

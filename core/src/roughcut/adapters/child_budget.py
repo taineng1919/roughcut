@@ -48,6 +48,14 @@ def _capture_exception(operation: Callable[[], object]) -> Exception | None:
     return None
 
 
+_SINGLE_THREAD_NUMERICAL_ENV = {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
+
+
 def _controlled_environment(
     base: dict[str, str] | None,
     budget: ChildBudget,
@@ -55,8 +63,10 @@ def _controlled_environment(
     """One controlled environment copy for every alignment child.
 
     The caller may or may not pass an environment; both cases start from a
-    controlled copy (PYTHON* stripped) and always apply the workspace TMPDIR
-    constraint when it is configured.
+    controlled copy (PYTHON* stripped, single-thread BLAS/OpenMP pinned so
+    multi-core Windows hosts do not inflate Win32 Job commit charge on
+    `import numpy`) and always apply the workspace TMPDIR constraint when
+    it is configured.
     """
     environment = dict(base) if base is not None else dict(os.environ)
     environment = {
@@ -64,6 +74,7 @@ def _controlled_environment(
         for name, value in environment.items()
         if not name.startswith("PYTHON")
     }
+    environment.update(_SINGLE_THREAD_NUMERICAL_ENV)
     if budget.apply_tmpdir is not None:
         environment = budget.apply_tmpdir(environment)
     return environment

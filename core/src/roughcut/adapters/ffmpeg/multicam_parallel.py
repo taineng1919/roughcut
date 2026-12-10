@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -138,6 +139,132 @@ def _safe_probe_text(value: object) -> str:
     return text if len(text) <= 256 else "<redacted>"
 
 
+_WINDOWS_CMDLINE_SAFE_CHARS = 24_000
+
+
+def _run_ffmpeg_process(command: list[str]) -> None:
+    """Run one FFmpeg subprocess with deterministic interrupt cleanup."""
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **cast(dict[str, Any], media_child_process_kwargs()),
+    )
+    try:
+        _stdout, stderr = process.communicate()
+    except BaseException as error:
+        deferred_hard_exit, control_error = _terminate_child(process)
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise error from None
+        if deferred_hard_exit is not None:
+            raise deferred_hard_exit from None
+        if control_error is not None:
+            raise ParallelCameraStagingError(
+                "FFmpeg child process control failed after confirmed reap"
+            ) from control_error
+        raise
+    if process.returncode != 0:
+        raise ParallelCameraEncodeError(
+            "FFmpeg camera encode failed",
+            return_code=process.returncode,
+            stderr=bounded_stderr_tail(stderr),
+        )
+
+
+def _needs_chunked_render(command: list[str], *, max_cmdline_chars: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    return len(subprocess.list2cmdline(command)) > max_cmdline_chars
+
+
+def _partition_slots_for_command_limit(
+    slots: list[dict[str, object]],
+    *,
+    source_paths: dict[str, Path],
+    sources: dict[str, SourceAsset],
+    output_path: Path,
+    settings: dict[str, object],
+    ffmpeg: ToolResolution,
+    filter_script: Path,
+    max_cmdline_chars: int,
+) -> list[list[dict[str, object]]]:
+    """Partition slots into bounded chunks that each have positive V+A quotas."""
+    count = len(slots)
+    suffix_frames = [0] * (count + 1)
+    suffix_samples = [0] * (count + 1)
+    for index in range(count - 1, -1, -1):
+        suffix_frames[index] = suffix_frames[index + 1] + cast(int, slots[index]["video_frame_quota"])
+        suffix_samples[index] = suffix_samples[index + 1] + cast(int, slots[index]["audio_sample_quota"])
+
+    chunks: list[list[dict[str, object]]] = []
+    start = 0
+    while start < count:
+        chunk_index = len(chunks)
+        chunk_video = output_path.with_name(f".{output_path.name}.chunk_{chunk_index:04d}.v.mov")
+        chunk_audio = output_path.with_name(f".{output_path.name}.chunk_{chunk_index:04d}.a.mov")
+        current: list[dict[str, object]] = []
+        current_frames = 0
+        current_samples = 0
+        best_end: int | None = None
+        cursor = start
+        while cursor < count:
+            candidate = slots[cursor]
+            candidate_list = [*current, candidate]
+            candidate_frames = current_frames + cast(int, candidate["video_frame_quota"])
+            candidate_samples = current_samples + cast(int, candidate["audio_sample_quota"])
+            cmd = _build_chunk_command(
+                candidate_list,
+                source_paths=source_paths,
+                sources=sources,
+                video_output_path=chunk_video,
+                audio_output_path=chunk_audio,
+                settings=settings,
+                ffmpeg=ffmpeg,
+                chunk_frames=candidate_frames,
+                filter_script=filter_script,
+            )
+            if len(subprocess.list2cmdline(cmd)) > max_cmdline_chars:
+                if best_end is None:
+                    raise ParallelCameraEncodeError(
+                        "FFmpeg chunk command exceeds Windows command-line limit"
+                    )
+                break
+            current = candidate_list
+            current_frames = candidate_frames
+            current_samples = candidate_samples
+            cursor += 1
+            remainder_valid = (
+                cursor == count
+                or (suffix_frames[cursor] > 0 and suffix_samples[cursor] > 0)
+            )
+            if current_frames > 0 and current_samples > 0 and remainder_valid:
+                best_end = cursor
+        if best_end is None:
+            raise ParallelCameraEncodeError(
+                "FFmpeg chunk partition has no encodable video/audio quota"
+            )
+        chunks.append(slots[start:best_end])
+        start = best_end
+    return chunks
+
+
+def _write_concat_list(list_path: Path, chunk_paths: list[Path]) -> None:
+    lines: list[str] = []
+    for chunk in chunk_paths:
+        name = chunk.name
+        if "'" in name or "\n" in name or "\r" in name:
+            raise ParallelCameraStagingError("FFmpeg concat chunk name is unsafe")
+        lines.append(f"file '{name}'")
+    try:
+        list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as error:
+        raise ParallelCameraStagingError("FFmpeg concat list write failed") from error
+
+
 def render_parallel_camera(
     camera: dict[str, object],
     *,
@@ -163,50 +290,88 @@ def render_parallel_camera(
         total_samples=total_samples,
         filter_script=filter_script,
     )
+    temp_files: list[Path] = [filter_script]
     primary_error: BaseException | None = None
     try:
-        try:
-            filter_script.write_text(
-                _build_filter_script(
-                    slots,
-                    sources,
-                    settings,
-                    total_samples=total_samples,
-                ),
-                encoding="utf-8",
+        if not _needs_chunked_render(command, max_cmdline_chars=_WINDOWS_CMDLINE_SAFE_CHARS):
+            try:
+                filter_script.write_text(
+                    _build_filter_script(
+                        slots,
+                        sources,
+                        settings,
+                        total_samples=total_samples,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError as error:
+                raise ParallelCameraStagingError("FFmpeg filter-script write failed") from error
+            _run_ffmpeg_process(command)
+        else:
+            chunks = _partition_slots_for_command_limit(
+                slots,
+                source_paths=source_paths,
+                sources=sources,
+                output_path=output_path,
+                settings=settings,
+                ffmpeg=ffmpeg,
+                filter_script=filter_script,
+                max_cmdline_chars=_WINDOWS_CMDLINE_SAFE_CHARS,
             )
-        except OSError as error:
-            raise ParallelCameraStagingError("FFmpeg filter-script write failed") from error
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **cast(dict[str, Any], media_child_process_kwargs()),
-        )
-        try:
-            _stdout, stderr = process.communicate()
-        except BaseException as error:
-            primary_error = error
-            deferred_hard_exit, control_error = _terminate_child(process)
-            if isinstance(error, (KeyboardInterrupt, SystemExit)):
-                raise error from None
-            if deferred_hard_exit is not None:
-                raise deferred_hard_exit from None
-            if control_error is not None:
-                raise ParallelCameraStagingError(
-                    "FFmpeg child process control failed after confirmed reap"
-                ) from control_error
-            raise
-        if process.returncode != 0:
-            raise ParallelCameraEncodeError(
-                "FFmpeg camera encode failed",
-                return_code=process.returncode,
-                stderr=bounded_stderr_tail(stderr),
+            chunk_video_paths: list[Path] = []
+            chunk_audio_paths: list[Path] = []
+            for chunk_index, chunk_slots in enumerate(chunks):
+                chunk_frames = sum(cast(int, slot["video_frame_quota"]) for slot in chunk_slots)
+                chunk_samples = sum(cast(int, slot["audio_sample_quota"]) for slot in chunk_slots)
+                chunk_video = output_path.with_name(
+                    f".{output_path.name}.chunk_{chunk_index:04d}.v.mov"
+                )
+                chunk_audio = output_path.with_name(
+                    f".{output_path.name}.chunk_{chunk_index:04d}.a.mov"
+                )
+                temp_files.extend([chunk_video, chunk_audio])
+                try:
+                    filter_script.write_text(
+                        _build_filter_script(
+                            chunk_slots,
+                            sources,
+                            settings,
+                            total_samples=chunk_samples,
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError as error:
+                    raise ParallelCameraStagingError("FFmpeg filter-script write failed") from error
+                chunk_command = _build_chunk_command(
+                    chunk_slots,
+                    source_paths=source_paths,
+                    sources=sources,
+                    video_output_path=chunk_video,
+                    audio_output_path=chunk_audio,
+                    settings=settings,
+                    ffmpeg=ffmpeg,
+                    chunk_frames=chunk_frames,
+                    filter_script=filter_script,
+                )
+                _run_ffmpeg_process(chunk_command)
+                chunk_video_paths.append(chunk_video)
+                chunk_audio_paths.append(chunk_audio)
+
+            concat_video_list = output_path.with_name(f".{output_path.name}.concat_v.txt")
+            concat_audio_list = output_path.with_name(f".{output_path.name}.concat_a.txt")
+            temp_files.extend([concat_video_list, concat_audio_list])
+            _write_concat_list(concat_video_list, chunk_video_paths)
+            _write_concat_list(concat_audio_list, chunk_audio_paths)
+            concat_command = _build_concat_command(
+                concat_video_list=concat_video_list,
+                concat_audio_list=concat_audio_list,
+                output_path=output_path,
+                settings=settings,
+                ffmpeg=ffmpeg,
+                total_frames=total_frames,
+                total_samples=total_samples,
             )
+            _run_ffmpeg_process(concat_command)
     except ParallelCameraStagingError as error:
         primary_error = error
         raise
@@ -220,13 +385,17 @@ def render_parallel_camera(
         primary_error = error
         raise
     finally:
-        try:
-            filter_script.unlink(missing_ok=True)
-        except OSError as error:
-            if primary_error is None:
-                raise ParallelCameraStagingError(
-                    "FFmpeg filter-script cleanup failed"
-                ) from error
+        cleanup_error: OSError | None = None
+        for path in temp_files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+        if cleanup_error is not None and primary_error is None:
+            raise ParallelCameraStagingError(
+                "FFmpeg filter-script cleanup failed"
+            ) from cleanup_error
 
 
 def verify_parallel_camera(
@@ -478,6 +647,142 @@ def _build_command(
     command.extend(["-/filter_complex", str(filter_script), "-map", "[vout]", "-map", "[aout]", "-frames:v", str(total_frames), "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv", "-r", rate, "-fps_mode", "cfr", "-c:a", "aac", "-ar", str(settings["audio_sample_rate"]), "-ac", "2", "-map_metadata", "-1", "-movflags", "+faststart", "-f", "mp4", "-y", str(output_path)])
     del input_index, total_samples
     return command
+
+
+def _build_chunk_command(
+    slots: list[dict[str, object]],
+    *,
+    source_paths: dict[str, Path],
+    sources: dict[str, SourceAsset],
+    video_output_path: Path,
+    audio_output_path: Path,
+    settings: dict[str, object],
+    ffmpeg: ToolResolution,
+    chunk_frames: int,
+    filter_script: Path,
+) -> list[str]:
+    """Encode one chunk into separate single-stream video (.mov) and PCM audio (.mov) files."""
+    command = [ffmpeg.resolved_path, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    for slot in slots:
+        prepared = _slot_input(slot)
+        if prepared is None:
+            continue
+        source = sources[prepared.source_id]
+        source_path = source_paths[prepared.source_id]
+        command.extend([
+            "-ss",
+            ticks_to_seconds_text(prepared.start_ticks),
+            "-t",
+            ticks_to_seconds_text(prepared.end_ticks - prepared.start_ticks),
+        ])
+        if source.probe.video_codec is not None:
+            command.append("-noautorotate")
+        command.extend(["-i", str(source_path)])
+    frame_rate = cast(dict[str, object], settings["frame_rate"])
+    rate = f"{frame_rate['numerator']}/{frame_rate['denominator']}"
+    command.extend([
+        "-/filter_complex",
+        str(filter_script),
+        "-map",
+        "[vout]",
+        "-frames:v",
+        str(chunk_frames),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "18",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        "-color_range",
+        "tv",
+        "-r",
+        rate,
+        "-fps_mode",
+        "cfr",
+        "-an",
+        "-map_metadata",
+        "-1",
+        "-f",
+        "mov",
+        "-y",
+        str(video_output_path),
+        "-map",
+        "[aout]",
+        "-vn",
+        "-c:a",
+        "pcm_s16le",
+        "-ar",
+        str(settings["audio_sample_rate"]),
+        "-ac",
+        "2",
+        "-map_metadata",
+        "-1",
+        "-f",
+        "mov",
+        "-y",
+        str(audio_output_path),
+    ])
+    return command
+
+
+def _build_concat_command(
+    *,
+    concat_video_list: Path,
+    concat_audio_list: Path,
+    output_path: Path,
+    settings: dict[str, object],
+    ffmpeg: ToolResolution,
+    total_frames: int,
+    total_samples: int,
+) -> list[str]:
+    """Concatenate independent video and PCM audio streams into one verified MP4."""
+    return [
+        ffmpeg.resolved_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_video_list),
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_audio_list),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-frames:v",
+        str(total_frames),
+        "-af",
+        f"atrim=end_sample={total_samples},asetpts=PTS-STARTPTS",
+        "-c:a",
+        "aac",
+        "-ar",
+        str(settings["audio_sample_rate"]),
+        "-ac",
+        "2",
+        "-map_metadata",
+        "-1",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        "-y",
+        str(output_path),
+    ]
 
 
 def _build_filter_script(

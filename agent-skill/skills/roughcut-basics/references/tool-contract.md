@@ -130,23 +130,24 @@ provider, or expose exception text. Each result labels its origin as exactly one
 `Roughcut runtime binding 未配置` and `next_action: component_plan`; it does not
 probe an assumed default FunASR directory.
 
-## M2.7 platform release split and retained Correlation provider
+## M2.7 platform release scope and retained Correlation provider
 
 The fixed candidate `a81d36aff0d813419b40bcf3cc1ccd94a9dc0a73`, with core
-version `0.1.13`, passed the one-time macOS source-checkout platform-slice
-release gate. Its evidence remains historical; the subsequent bounded M3.4
-Review UX revisions supersede it as the production candidate. No public binary,
-PyPI package, or GitHub Release was published. The first `0.1.14` M3.4
+version `0.1.13`, historically passed the one-time macOS source-checkout platform-slice
+release gate while Windows M2.7 remained deferred. Its evidence remains historical; the
+subsequent bounded M3.4 Review UX revisions supersede it as the production candidate. No
+public binary, PyPI package, or GitHub Release was published. The first `0.1.14` M3.4
 implementation batch completed, but project-owner page acceptance failed; the
 subsequent `0.1.15` candidate also failed its bounded acceptance/release
 evidence. The unpublished `0.1.16` experiment and `0.2.0` are historical identities;
 the macOS trial Core at that stage was `0.2.8`. Its production writer is pinned Audalign
-1.3.1 `CorrelationRecognizer`; old Fingerprint, waveform, and BBC artifacts remain
-exact-ID readback only. This is not cross-platform M2.7
-completion. Windows M2.7 is deferred. On
-Windows, only the following three schema-26 direct CLI/MCP entries
-are release-blocked and must fail closed before creating an operation, starting a
-worker/child, touching multicam staging, or reading user media:
+1.3.1 `CorrelationRecognizer` (two-stage v5, `1.3.1+roughcut.5`); old Fingerprint,
+waveform, and BBC artifacts remain exact-ID readback only.
+
+M2.7 is now released on both verified **macOS (`Darwin`)** and **Windows (`Windows`)**
+scopes. On unsupported OS platforms (e.g., Linux), only the following three schema-26
+direct CLI/MCP entries are release-blocked and must fail closed before creating an
+operation, starting a worker/child, touching multicam staging, or reading user media:
 
 - `align_multicam` / `align-multicam`:
   `alignment_runtime_unavailable`;
@@ -168,32 +169,36 @@ The direct-entry guard does not cover the public `workflow_action(adopt_roughcut
 `adopt_roughcut` itself must remain successful. Adoption preparation may construct and
 persist the continuation requirement, deterministic `operation_id`, `alignment_id`,
 `request_hash`, and writer-profile identity as immutable durable adoption metadata.
-Those identities are not an Alignment `MediaOperationRecord`, operational execution,
-or Windows M2.7 release. The existing preparation order is
+Those identities are not an Alignment `MediaOperationRecord` or operational execution.
+The existing preparation order is
 `prepare_decision → build_multicam_alignment_continuation → construct deterministic
 continuation operation/alignment identity → calculate request_hash → publish adoption /
 receipt → run_multicam_alignment_continuation`; the release decision is not moved ahead
 of durable identity/request construction.
 
-The single required production correction has two guard sites. First,
-`run_multicam_alignment_continuation` may read the `WorkflowRun`, durable continuation,
-and requirement; it must then invoke the same core-owned M2.7 release decision before
-any alignment operational work. On Windows denial, the adoption receipt remains
-successful; the continuation must not call `run_align_multicam`, create an Alignment
-`MediaOperationRecord`, read alignment runtime, user media, or artifact execution state,
-create alignment workspace/staging, or start a worker/child. Second,
-`multicam_alignment_status` must invoke the same decision for a required continuation
-on deferred Windows before entering `MediaOperationStore`, continuation identity/request
-revalidation, or alignment runtime/media/artifact operational access. It must return the
-existing public schema with `status = failed`, `operation_id =` the durable
-continuation `operation_id`, `alignment_ref = null`, and
-`failure.code = alignment_runtime_unavailable`; no synthetic Alignment
-`MediaOperationRecord` is created. Correcting execution alone is insufficient. No new
-workflow action, status enum, platform fork, or environment-variable bypass is allowed.
+The two continuation guard sites remain active for unsupported platforms:
+`run_multicam_alignment_continuation` and `multicam_alignment_status` invoke the same
+core-owned M2.7 release decision before any alignment operational work. On an unsupported
+platform, `adopt_roughcut` remains successful without creating an Alignment
+`MediaOperationRecord`, and `multicam_alignment_status` deterministically returns
+`status = failed`, `operation_id =` the durable continuation `operation_id`,
+`alignment_ref = null`, and `failure.code = alignment_runtime_unavailable`.
+
+On supported macOS and Windows scopes, `multicam_alignment_status` validates the durable
+continuation identity and `request_hash` while tolerating subsequent Project revision
+advances (rejecting any forged `expected_revision > project.revision` or hash mismatch):
+an already-recorded operation reads back normally; if no `MediaOperationRecord` exists
+on disk (for example, a pre-release Windows run adopted while M2.7 was deferred) and
+`project.revision` has advanced past `continuation.expected_revision`, status converges
+cleanly to `status = failed` with `failure.code = alignment_input_stale` rather than
+failing `workflow_status`; if `project.revision` still matches, status reports `pending`
+(and an explicit exact replay of the original `adopt_roughcut` action runs the
+continuation once). No new workflow action, status enum, platform fork, or
+environment-variable bypass is allowed.
 
 Existing schema-25 tools and single-track ASR, Proxy, Draft/Review, Render,
-workflow actions and `media_operation_status` remain available on Windows. This
-split does not add a schema, status, error code, retry, polling path, runtime
+workflow actions and `media_operation_status` remain available across platforms. This
+capability guard does not add a schema, status, error code, retry, polling path, runtime
 manager or filesystem adapter; the three rejections use the existing standard
 versioned error envelope and closed entry error unions.
 
@@ -705,7 +710,7 @@ a formal Render.
 ## Multicam surface (schema-30 feature retained by 34; Correlation production route)
 
 Tool schema 29 entries above remain unchanged; schema 30 adds the closed
-`source_pairs` input described at the top of this contract. The multicamera public surface is supported on the verified macOS scope. Windows M2.7 entries and automatic continuation fail closed, and natural real multi-file behavior is unverified. This section
+`source_pairs` input described at the top of this contract. The multicamera public surface is supported on the verified macOS and Windows scopes; unsupported platforms fail closed via `require_m2_7_public_capability`, and natural real multi-file behavior is unverified. This section
 records the one atomic multicam public surface; it does not install Audalign,
 change the main Decision/Render/Workflow schemas, or add a second status/runtime
 manager. The exact domain/store/operation semantics are normative in

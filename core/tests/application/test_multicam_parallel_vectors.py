@@ -3050,3 +3050,318 @@ def test_cli_and_mcp_parallel_dispatch_success_and_alignment_error_envelopes(
     error_payload = mcp_error["result"]["structuredContent"]
     assert error_payload["error"] == {"code": "alignment_main_probe_failed"}
     assert "traceback" not in json.dumps(error_payload).lower()
+
+
+def test_chunked_split_va_render_preserves_exact_video_pts_across_subframe_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate V/A chunk concat prevents audio-longer-than-video PTS drift."""
+    import shutil
+    from types import SimpleNamespace
+
+    from roughcut.adapters.ffmpeg import multicam_parallel as mp_adapter
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg/ffprobe required for chunked split-V/A test")
+
+    src_path = tmp_path / "aux_50p.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x90:r=50:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=48000:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-fps_mode",
+            "cfr",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-shortest",
+            str(src_path),
+        ],
+        check=True,
+    )
+    # Chunk 0: 4 frames (80 ms) + 4128 PCM samples (86 ms);
+    # Chunk 1: 4 frames (80 ms) + 3552 PCM samples (74 ms).
+    # Total = 8 frames (160 ms) + 7680 samples (160 ms).
+    slots = [
+        {
+            "slot_id": "slot_000000",
+            "classification": "mapped",
+            "auxiliary_ref": {
+                "source_id": "src_aux",
+                "source_start_ticks": 0,
+                "source_end_ticks": 10_320,
+            },
+            "video_frame_start": 0,
+            "video_frame_end": 4,
+            "video_frame_quota": 4,
+            "audio_sample_start": 0,
+            "audio_sample_end": 4_128,
+            "audio_sample_quota": 4_128,
+        },
+        {
+            "slot_id": "slot_000001",
+            "classification": "mapped",
+            "auxiliary_ref": {
+                "source_id": "src_aux",
+                "source_start_ticks": 24_000,
+                "source_end_ticks": 32_880,
+            },
+            "video_frame_start": 4,
+            "video_frame_end": 8,
+            "video_frame_quota": 4,
+            "audio_sample_start": 4_128,
+            "audio_sample_end": 7_680,
+            "audio_sample_quota": 3_552,
+        },
+    ]
+    source = SimpleNamespace(
+        probe=SimpleNamespace(video_codec="h264", audio_codec="aac", rotation_degrees=0)
+    )
+    settings = {
+        "width": 160,
+        "height": 90,
+        "frame_rate": {"numerator": 50, "denominator": 1},
+        "audio_sample_rate": 48_000,
+    }
+    output_path = tmp_path / "camera_aux.mp4"
+    monkeypatch.setattr(mp_adapter.sys, "platform", "win32")
+    monkeypatch.setattr(
+        mp_adapter,
+        "_needs_chunked_render",
+        lambda _cmd, *, max_cmdline_chars: True,
+    )
+    monkeypatch.setattr(
+        mp_adapter,
+        "_partition_slots_for_command_limit",
+        lambda chunk_slots, **_kwargs: [[chunk_slots[0]], [chunk_slots[1]]],
+    )
+    mp_adapter.render_parallel_camera(
+        {"slots": slots},
+        source_paths={"src_aux": src_path},
+        sources={"src_aux": source},  # type: ignore[dict-item]
+        output_path=output_path,
+        settings=settings,
+        ffmpeg=ToolResolution(ffmpeg, ffmpeg, "ffmpeg"),
+    )
+    verification = mp_adapter.verify_parallel_camera(
+        {"slots": slots},
+        output_path=output_path,
+        settings=settings,
+        ffmpeg=ToolResolution(ffmpeg, ffmpeg, "ffmpeg"),
+        ffprobe=ToolResolution(ffprobe, ffprobe, "ffprobe"),
+    )
+    assert verification.accepted is True
+    assert verification.frame_count == 8
+    probe = json.loads(
+        subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=pts_time",
+                "-of",
+                "json",
+                str(output_path),
+            ],
+            text=True,
+        )
+    )
+    assert [frame["pts_time"] for frame in probe["frames"]] == [
+        "0.000000",
+        "0.020000",
+        "0.040000",
+        "0.060000",
+        "0.080000",
+        "0.100000",
+        "0.120000",
+        "0.140000",
+    ]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["aux_50p.mp4", "camera_aux.mp4"]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "fps_num", "fps_den", "chunk_frame_counts"),
+    [
+        ("50p_tail_single_frame", 50, 1, (7, 1)),
+        ("50p_head_single_frame", 50, 1, (1, 7)),
+        ("50p_all_single_frames", 50, 1, (1, 1, 1)),
+        ("ntsc_tail_single_frame", 30_000, 1_001, (7, 1)),
+    ],
+)
+def test_chunked_split_va_render_preserves_exact_rate_across_single_frame_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    fps_num: int,
+    fps_den: int,
+    chunk_frame_counts: tuple[int, ...],
+) -> None:
+    """Zero-B-frame chunk video encoding prevents single-frame tail DTS/avg_frame_rate drift."""
+    import shutil
+    from types import SimpleNamespace
+
+    from roughcut.adapters.ffmpeg import multicam_parallel as mp_adapter
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg/ffprobe required for single-frame chunk concat test")
+
+    rate_str = f"{fps_num}/{fps_den}"
+    src_path = tmp_path / f"aux_{case_id}.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=navy:s=160x90:r={rate_str}:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=48000:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-fps_mode",
+            "cfr",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-shortest",
+            str(src_path),
+        ],
+        check=True,
+    )
+    total_frames = sum(chunk_frame_counts)
+    total_samples = round((total_frames * fps_den * 48_000) / fps_num)
+    slots: list[dict[str, object]] = []
+    frame_cursor = 0
+    sample_cursor = 0
+    for idx, frames in enumerate(chunk_frame_counts):
+        if idx == len(chunk_frame_counts) - 1:
+            samples = total_samples - sample_cursor
+        else:
+            nominal = round((frames * fps_den * 48_000) / fps_num)
+            samples = max(480, nominal + (192 if idx % 2 == 0 else -192))
+        src_start = idx * 24_000
+        src_dur = max(2_400, round((frames * fps_den * 120_000) / fps_num))
+        slots.append(
+            {
+                "slot_id": f"slot_{idx:06d}",
+                "classification": "mapped",
+                "auxiliary_ref": {
+                    "source_id": "src_aux",
+                    "source_start_ticks": src_start,
+                    "source_end_ticks": src_start + src_dur,
+                },
+                "video_frame_start": frame_cursor,
+                "video_frame_end": frame_cursor + frames,
+                "video_frame_quota": frames,
+                "audio_sample_start": sample_cursor,
+                "audio_sample_end": sample_cursor + samples,
+                "audio_sample_quota": samples,
+            }
+        )
+        frame_cursor += frames
+        sample_cursor += samples
+
+    source = SimpleNamespace(
+        probe=SimpleNamespace(video_codec="h264", audio_codec="aac", rotation_degrees=0)
+    )
+    settings = {
+        "width": 160,
+        "height": 90,
+        "frame_rate": {"numerator": fps_num, "denominator": fps_den},
+        "audio_sample_rate": 48_000,
+    }
+    output_path = tmp_path / f"camera_{case_id}.mp4"
+    monkeypatch.setattr(mp_adapter.sys, "platform", "win32")
+    monkeypatch.setattr(
+        mp_adapter,
+        "_needs_chunked_render",
+        lambda _cmd, *, max_cmdline_chars: True,
+    )
+    monkeypatch.setattr(
+        mp_adapter,
+        "_partition_slots_for_command_limit",
+        lambda chunk_slots, **_kwargs: [[slot] for slot in chunk_slots],
+    )
+    mp_adapter.render_parallel_camera(
+        {"slots": slots},
+        source_paths={"src_aux": src_path},
+        sources={"src_aux": source},  # type: ignore[dict-item]
+        output_path=output_path,
+        settings=settings,
+        ffmpeg=ToolResolution(ffmpeg, ffmpeg, "ffmpeg"),
+    )
+    verification = mp_adapter.verify_parallel_camera(
+        {"slots": slots},
+        output_path=output_path,
+        settings=settings,
+        ffmpeg=ToolResolution(ffmpeg, ffmpeg, "ffmpeg"),
+        ffprobe=ToolResolution(ffprobe, ffprobe, "ffprobe"),
+    )
+    assert verification.accepted is True
+    assert verification.frame_count == total_frames
+    probe = json.loads(
+        subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_streams",
+                "-show_packets",
+                "-of",
+                "json",
+                str(output_path),
+            ],
+            text=True,
+        )
+    )
+    stream = probe["streams"][0]
+    assert stream["avg_frame_rate"] == rate_str
+    assert stream["r_frame_rate"] == rate_str
+    packets = probe["packets"]
+    assert len(packets) == total_frames
+    assert all(pkt["pts"] == pkt["dts"] for pkt in packets)
+    dts_diffs = {
+        int(packets[idx + 1]["dts"]) - int(packets[idx]["dts"])
+        for idx in range(len(packets) - 1)
+    }
+    assert len(dts_diffs) == 1

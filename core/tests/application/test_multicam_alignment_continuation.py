@@ -573,11 +573,11 @@ def test_adopt_with_confirmed_no_aux_setup_is_not_required(
     assert adopted.status["multicam_alignment"]["status"] == "not_required"
 
 
-def test_windows_without_multicam_continuation_remains_not_required(
+def test_unsupported_platform_without_multicam_continuation_remains_not_required(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
     calls: list[object] = []
 
     def unexpected_runner(*args: object, **kwargs: object) -> None:
@@ -585,7 +585,7 @@ def test_windows_without_multicam_continuation_remains_not_required(
         raise AssertionError("alignment must not run without a required continuation")
 
     monkeypatch.setattr(continuation_module, "run_align_multicam", unexpected_runner)
-    root = _workflow_project(tmp_path / "windows-no-aux")
+    root = _workflow_project(tmp_path / "unsupported-no-aux")
     adopted = _advance_to_export_review(
         root,
         multicam_setup={
@@ -607,21 +607,21 @@ def test_windows_without_multicam_continuation_remains_not_required(
     assert not media_root.exists() or not list(media_root.glob("*.json"))
 
 
-def test_windows_required_adopt_publishes_durable_identity_without_alignment_work(
+def test_unsupported_platform_required_adopt_publishes_durable_identity_without_alignment_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
     calls: list[object] = []
 
     def unexpected_runner(*args: object, **kwargs: object) -> None:
         calls.append((args, kwargs))
-        raise AssertionError("Windows deferred continuation must not start alignment")
+        raise AssertionError("unsupported platform continuation must not start alignment")
 
     monkeypatch.setattr(continuation_module, "run_align_multicam", unexpected_runner)
 
     def forbidden_alignment_path(*args: object, **kwargs: object) -> object:
-        raise AssertionError("Windows guard was reached after durable continuation reads")
+        raise AssertionError("platform guard was reached after durable continuation reads")
 
     for name in (
         "_require_continuation_profile",
@@ -630,7 +630,7 @@ def test_windows_required_adopt_publishes_durable_identity_without_alignment_wor
     ):
         monkeypatch.setattr(continuation_module, name, forbidden_alignment_path)
 
-    root = _workflow_project(tmp_path / "windows-required-adopt")
+    root = _workflow_project(tmp_path / "unsupported-required-adopt")
     adopted = _adopt_required_setup(root)
     continuation = adopted.workflow_run.multicam_alignment_continuation
     assert continuation is not None
@@ -655,17 +655,17 @@ def test_windows_required_adopt_publishes_durable_identity_without_alignment_wor
     assert not media_root.exists() or not list(media_root.glob("*.json"))
 
 
-def test_windows_required_workflow_status_is_deterministic_without_operational_readback(
+def test_unsupported_platform_required_workflow_status_is_deterministic_without_operational_readback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
-    root = _workflow_project(tmp_path / "windows-required-status")
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
+    root = _workflow_project(tmp_path / "unsupported-required-status")
     calls: list[object] = []
 
     def unexpected_runner(*args: object, **kwargs: object) -> None:
         calls.append((args, kwargs))
-        raise AssertionError("Windows deferred continuation must not start alignment")
+        raise AssertionError("unsupported platform continuation must not start alignment")
 
     monkeypatch.setattr(continuation_module, "run_align_multicam", unexpected_runner)
     adopted = _adopt_required_setup(root)
@@ -712,6 +712,81 @@ def test_windows_required_workflow_status_is_deterministic_without_operational_r
     assert calls == []
     media_root = root / "workflow" / "operations" / "media"
     assert not media_root.exists() or not list(media_root.glob("*.json"))
+
+
+def test_windows_required_adopt_runs_alignment_continuation_and_tolerates_later_revision_advance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    root = _workflow_project(tmp_path / "windows-released-adopt")
+    calls: list[object] = []
+    fake = _fake_success_runner(root, partial=False)
+
+    def counting_runner(*args: object, **kwargs: object) -> AlignmentOutcome:
+        calls.append((args, kwargs))
+        return fake(*args, **kwargs)
+
+    monkeypatch.setattr(continuation_module, "run_align_multicam", counting_runner)
+    adopted = _adopt_required_setup(root)
+    assert adopted.status["multicam_alignment"]["status"] == "succeeded"
+    assert len(calls) == 1
+
+    # Advancing Project revision after adoption (e.g., source_add) must not break workflow_status.
+    _add_fixture_source(root, "src_later")
+    after_advance = workflow_status(root, "wfr_test")
+    assert after_advance["multicam_alignment"] == adopted.status["multicam_alignment"]
+
+
+def test_unstarted_prerelease_continuation_with_advanced_revision_reports_alignment_input_stale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate a pre-release Windows adopt that persisted continuation without creating a record.
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Linux")
+    root = _workflow_project(tmp_path / "prerelease-deferred")
+    adopted = _adopt_required_setup(root)
+    continuation = adopted.workflow_run.multicam_alignment_continuation
+    assert continuation is not None
+    assert continuation.operation_id is not None
+
+    # After upgrading to Windows M2.7 release: before revision changes, status is pending.
+    monkeypatch.setattr(m2_7_public_capability.platform, "system", lambda: "Windows")
+    before_advance = workflow_status(root, "wfr_test")
+    assert before_advance["multicam_alignment"]["status"] == "pending"
+
+    # Once Project revision advances (e.g., via source_add), status cleanly converges to
+    # alignment_input_stale instead of crashing workflow_status with workflow_integrity_error.
+    _add_fixture_source(root, "src_added_later")
+    after_advance = workflow_status(root, "wfr_test")
+    assert after_advance["multicam_alignment"] == {
+        "schema_version": 1,
+        "status": "failed",
+        "operation_id": continuation.operation_id,
+        "alignment_ref": None,
+        "failure": {
+            "code": "alignment_input_stale",
+            "responsibility": "roughcut_core",
+            "action": "validate_alignment_basis",
+            "message_code": "alignment_failed",
+        },
+    }
+
+    # Replaying adopt_roughcut on a stale revision persists alignment_input_stale cleanly.
+    proposal = adopted.workflow_run.artifact_refs["proposal"]
+    assert proposal is not None
+    replayed = workflow_action(
+        root,
+        "wfr_test",
+        adopted.receipt.action_id,
+        "adopt_roughcut",
+        {"schema_version": 1, "proposal_ref": proposal.to_dict()},
+    )
+    assert replayed.status["multicam_alignment"]["status"] == "failed"
+    assert (
+        replayed.status["multicam_alignment"]["failure"]["code"]
+        == "alignment_input_stale"
+    )
 
 
 def test_abandoned_pending_continuation_is_read_as_interrupted(

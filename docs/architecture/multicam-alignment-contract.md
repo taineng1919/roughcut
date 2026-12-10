@@ -1,13 +1,11 @@
 # 多机位对轨生产契约
 
 
-当前实现对每个精确源配对先走 Correlation v1，再为未验证的配对定位重叠并精配。macOS 多机位能力按支持范围提供；Windows 的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
+当前实现对每个精确源配对先走 Correlation v1，再为未验证的配对定位重叠并精配。macOS 与 Windows 多机位能力均按支持范围提供；未支持平台的多机位入口按现有错误码拒绝。自然停机/重启多文件真实行为尚未验证。协议示例见 `core/tests/fixtures/multicam-alignment-vectors.json`。
 
-## 0. 平台拆分发布冻结
+## 0. 平台发布范围与 capability guard
 
-历史 schema 26 公共面保持不变，但发布按平台拆分：上述固定候选已通过 macOS `0.1.13`
-source-checkout 平台切片发布门，Windows M2.7 暂缓。Windows 只对以下三个 direct CLI/MCP
-entry 执行 release guard：`align_multicam` 使用既有
+历史 schema 26 公共面保持不变。历史上 macOS `0.1.13` 曾作为首个 source-checkout 平台切片先行发布、Windows M2.7 暂缓；完成原生 Windows 11 验收后，当前 M2.7（`align_multicam`、`multicam_parallel_render_prepare`、`multicam_parallel_render_start` 及 `adopt_roughcut` 自动对轨续接）已在 **macOS（`Darwin`）与 Windows（`Windows`）** 两个受支持平台开放。其余未支持平台（如 Linux）继续对三个 direct CLI/MCP entry 与自动续接执行 release guard：`align_multicam` 使用既有
 `alignment_runtime_unavailable`，`multicam_parallel_render_prepare` 和
 `multicam_parallel_render_start` 使用既有 `parallel_render_runtime_unavailable`。既有 schema-25
 单轨工具、ASR、Proxy、Draft/Review、Render、workflow action 和 `media_operation_status` 不受影响。
@@ -15,15 +13,13 @@ pure prepare closed union 只增加已存在的 `parallel_render_runtime_unavail
 status 或 error code。
 
 core 只实现一个 M2.7 专用 public-capability guard：
-`require_m2_7_public_capability(entry_name)`，由 CLI/MCP 共用。transport 必须先完成该入口既有的
+`require_m2_7_public_capability(entry_name)`，由 CLI/MCP 与自动续接共用。transport 必须先完成该入口既有的
 closed request shape/type 校验，再调用 guard；guard 通过前不得调用 M2.7 application、打开 Project、
 读取用户媒体、访问 alignment/parallel staging、创建 OperationRecord 或启动 worker/child。不得在
 CLI/MCP 复制平台判断，不得增加环境变量旁路、测试专用生产开关、通用平台/filesystem adapter、
 retry、polling 或第二套 runtime manager。
 
-
-
-当前平台边界：macOS 支持对轨和平行输出；Windows 的三个直接入口及自动 continuation 按现有错误码 fail closed。Windows status/readback 使用持久 operation identity，返回 `alignment_runtime_unavailable`，不创建虚假的 Alignment operation。
+当前平台边界：macOS 与 Windows 支持对轨和平行输出；未支持平台的三个直接入口及自动 continuation 按现有错误码 fail closed，status/readback 使用持久 operation identity 返回 `alignment_runtime_unavailable`，不创建虚假的 Alignment operation。
 
 ## 1. 审计基线与非目标
 
@@ -605,11 +601,26 @@ code union 恰好为：`alignment_disk_budget_exceeded`、
 `alignment_store_integrity_error`、`alignment_publish_conflict`、`alignment_publish_failed`、
 `alignment_interrupted`。closed union 之外的异常不得写入 record。
 
-### 4.1 Windows Job 内存强制与错误归因边界
+### 4.1 Windows Job 内存强制、并发读写与长命令行边界
 
 Windows child tree 始终以 `JOB_OBJECT_LIMIT_JOB_MEMORY` 强制 exact
 `4,294,967,296` bytes hard ceiling；`7,200` 秒 runtime ceiling 和 `2,147,483,648` bytes
-(2 GiB) 临时磁盘 ceiling 同样保持不变。资源安全与错误归因是两个独立判断：hard ceiling 始终生效，
+(2 GiB) 临时磁盘 ceiling 同样保持不变。因为 Windows Job 限制按提交内存（commit charge）计费，
+`child_budget._controlled_environment` 固定将 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`、
+`MKL_NUM_THREADS=1`、`NUMEXPR_NUM_THREADS=1` 写入对轨子进程环境，防止多核 Windows 主机仅在
+`import numpy` 时因 OpenBLAS 线程池预留数百 MiB 至数 GiB 提交内存而误触 Job 上限。
+
+Windows 并发与进程边界同时遵守两项原生契约：
+- `MediaOperationStore` 在 Windows 上以 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
+  与 `FILE_FLAG_OPEN_REPARSE_POINT` 读取记录，配合 `os.replace` 有限瞬态共享冲突重试与单次 `os.lstat`
+  临时文件校验，确保宿主并发轮询 `media_operation_status` / `workflow_status` 不打断原子发布，也不因
+  临时文件在发布瞬间消失而误报 `operation_integrity_error`。
+- 平行渲染 `render_parallel_camera` 在 Windows 单条 FFmpeg 命令超过 `24,000` 字符安全阈值（防超
+  Win32 `CreateProcessW` 32,767 字符上限）时，按 staging 内部有界分片分别输出独立纯视频 `.v.mov`
+  （`libx264` CFR 精确帧数）与独立纯音频 `.a.mov`（无损 `pcm_s16le` 精确采样数），再以双路独立
+  `-f concat` 按流各自时间戳合并并单次编码 AAC，最后在 `finally` 中完整清除全部临时分片与清单。
+
+资源安全与错误归因是两个独立判断：hard ceiling 始终生效，
 但只有父进程实际取得下列正证据之一时，才允许抛出 typed
 `ChildProcessMemoryBudgetError` 并映射为全局 `alignment_memory_budget_exceeded`：
 
@@ -1105,7 +1116,8 @@ schema 26 在 schema 25 全部入口之外只增加：
 
 三个入口的公共调度顺序固定为：先由 CLI parser/MCP argument decoder 完成既有 closed request
 shape/type 校验，再调用同一个 core-owned
-`require_m2_7_public_capability(entry_name)`，最后才可进入对应 application。Windows guard 的 exact
+`require_m2_7_public_capability(entry_name)`，最后才可进入对应 application。当前受支持平台为
+macOS（`Darwin`）与 Windows（`Windows`）；未支持平台 guard 的 exact
 映射为 `align_multicam → alignment_runtime_unavailable`、
 `multicam_parallel_render_prepare → parallel_render_runtime_unavailable`、
 `multicam_parallel_render_start → parallel_render_runtime_unavailable`。guard 不读取 `project_path`，
