@@ -545,13 +545,13 @@ def _validate_transcripts_coupling(
         )
     r_hash = str(review_meta.get("draft_content_hash") or "").strip().lower()
     t_hash = str(tdata.get("draft_content_hash") or "").strip().lower()
-    if r_hash and t_hash and r_hash != t_hash:
+    if (r_hash or t_hash) and r_hash != t_hash:
         raise ValueError(
-            f"Transcripts HTML draft_content_hash ({t_hash[:12]}) does not match review HTML ({r_hash[:12]})."
+            f"Transcripts HTML draft_content_hash ({t_hash[:12] or 'missing'}) does not match review HTML ({r_hash[:12] or 'missing'})."
         )
     r_did = str(review_meta.get("draft_id") or "").strip()
     t_did = str(tdata.get("draft_id") or "").strip()
-    if r_did and t_did and r_did != t_did:
+    if (r_did or t_did) and r_did != t_did:
         raise ValueError(
             f"Transcripts HTML draft_id ({t_did!r}) does not match review HTML ({r_did!r})."
         )
@@ -2154,6 +2154,34 @@ def make_handler(
                 if not self._is_authenticated_non_entry():
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Authentication required"})
                     return
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                req_pkg = (qs.get("package_id") or [""])[0]
+                req_ver = (qs.get("v") or [""])[0]
+                valid_vers = {v for v in (resolved_sha12, resolved_transcripts_sha12) if v}
+                if (req_pkg and req_pkg != expected_pkg) or (req_ver and req_ver not in valid_vers):
+                    latest_tr_btn = (
+                        "<a href=\"/transcripts\" style=\"display:inline-block;padding:7px 14px;background:#1f1f1f;"
+                        "color:#fff;border-radius:8px;text-decoration:none;margin-right:8px;\">打开最新版全部同期声</a>"
+                        if frozen_transcripts_served is not None
+                        else ""
+                    )
+                    stale_dl_html = (
+                        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                        "<title>快照已更新 · Roughcut</title></head>"
+                        "<body style=\"font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;"
+                        "background:#f7f7f7;color:#1f1f1f;padding:48px 20px;\">"
+                        "<div style=\"max-width:520px;margin:0 auto;background:#fff;border:1px solid #e6e6e6;"
+                        "border-radius:12px;padding:24px 26px;\">"
+                        "<h2 style=\"margin:0 0 10px;font-size:17px;\">当前页面版本已过期，已阻止下载错版离线文件</h2>"
+                        "<p style=\"margin:0 0 18px;font-size:13.5px;line-height:1.7;color:#555;\">"
+                        "服务已切换到新版台本，请先刷新到最新版再下载离线「全部同期声」HTML。</p>"
+                        f"{latest_tr_btn}"
+                        "<a href=\"/\" style=\"display:inline-block;padding:7px 14px;border:1px solid #d4d4d4;"
+                        "color:#1f1f1f;border-radius:8px;text-decoration:none;\">返回最新版台本</a>"
+                        "</div></body></html>"
+                    ).encode("utf-8")
+                    self._send_bytes(HTTPStatus.CONFLICT, stale_dl_html, "text/html; charset=utf-8")
+                    return
                 if frozen_transcripts_raw is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Transcripts snapshot not found"})
                     return
@@ -2173,6 +2201,15 @@ def make_handler(
             if req_path == "/download/html":
                 if not self._is_authenticated_non_entry():
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Authentication required"})
+                    return
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                req_pkg = (qs.get("package_id") or [""])[0]
+                req_ver = (qs.get("v") or [""])[0]
+                if (req_pkg and req_pkg != expected_pkg) or (req_ver and resolved_sha12 and req_ver != resolved_sha12):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "Snapshot version or package_id mismatch; please reload page before downloading"},
+                    )
                     return
                 if frozen_raw is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "HTML snapshot not found"})

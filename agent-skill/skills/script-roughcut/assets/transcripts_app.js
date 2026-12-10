@@ -480,6 +480,12 @@
     }
     if (dlLink) {
       dlLink.style.display = isOnline && !staleServer ? 'inline-flex' : 'none';
+      if (isOnline) {
+        const dlQs = new URLSearchParams();
+        if (DATA.package_id) dlQs.set('package_id', String(DATA.package_id));
+        if (localSnapshotSha12) dlQs.set('v', localSnapshotSha12);
+        dlLink.href = `/download/transcripts${dlQs.toString() ? `?${dlQs.toString()}` : ''}`;
+      }
     }
     // Toggle play buttons in-place without rebuilding paragraph DOM
     const playBtns = document.querySelectorAll('.tr-play-btn');

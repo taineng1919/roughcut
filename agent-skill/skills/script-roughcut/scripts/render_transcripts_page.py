@@ -10,6 +10,7 @@ commands (`project-open`, `content-draft-read`, `readable-transcript-read`,
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -17,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -226,6 +228,44 @@ def _short_draft_id(draft_id: str) -> str:
     if len(text) <= 14:
         return text
     return text[:12]
+
+
+def _canonical_normalize_json(value: Any) -> Any:
+    """Mirror Core domain/workflow.py canonical_json_v1 NFC normalization for exact subject_content_hash."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_canonical_normalize_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            unicodedata.normalize("NFC", str(k)): _canonical_normalize_json(v)
+            for k, v in value.items()
+        }
+    raise ValueError(f"Unsupported value type in canonical JSON: {type(value).__name__}")
+
+
+def _content_draft_subject_hash(draft: Dict[str, Any]) -> Optional[str]:
+    """Derive exact Core subject_content_hash('content_draft', schema_version, draft) when schema_version is present."""
+    sv = draft.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv <= 0:
+        return None
+    envelope = {
+        "hash_schema": 1,
+        "hash_kind": "subject_content",
+        "subject_kind": "content_draft",
+        "schema_version": sv,
+        "content": draft,
+    }
+    raw = json.dumps(
+        _canonical_normalize_json(envelope),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _ticks_to_sec(ticks: int) -> float:
@@ -451,7 +491,7 @@ def _build_entry_map_from_review_data(
         }
         if info["draftBlockId"]:
             by_block.setdefault(info["draftBlockId"], []).append(info)
-        if e.get("type") == "同期声":
+        if e.get("type") in ("同期声", "解说"):
             voice_entries.append({**info, "_raw": e})
     return by_block, voice_entries
 
@@ -464,7 +504,7 @@ def _build_draft_coverage_index(
     Dict[Tuple[str, str, str], List[Dict[str, Any]]],
     Dict[str, List[Tuple[int, int, Dict[str, Any]]]],
 ]:
-    """Build exact tick-interval coverage maps from bound ContentDraft blocks (or fallback review_data)."""
+    """Build exact tick-interval coverage maps from bound ContentDraft blocks (source_excerpt.refs + recorded narration.recorded_refs)."""
     by_block, voice_entries = _build_entry_map_from_review_data(review_data)
     seg_intervals_raw: Dict[Tuple[str, str, str], List[Tuple[int, int]]] = {}
     seg_users: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
@@ -472,11 +512,18 @@ def _build_draft_coverage_index(
 
     if isinstance(draft, dict) and isinstance(draft.get("blocks"), list):
         for blk in draft["blocks"]:
-            if not isinstance(blk, dict) or blk.get("kind") != "source_excerpt":
+            if not isinstance(blk, dict):
+                continue
+            kind = blk.get("kind")
+            if kind == "source_excerpt":
+                blk_refs = blk.get("refs") or []
+            elif kind == "narration" and blk.get("status") == "recorded":
+                blk_refs = blk.get("recorded_refs") or []
+            else:
                 continue
             bid = str(blk.get("block_id") or "").strip()
             linked_entries = by_block.get(bid) or ([{"entryId": bid, "no": 0, "chapter": "", "chapterTitle": ""}] if bid else [])
-            for ref in blk.get("refs") or []:
+            for ref in blk_refs:
                 if not isinstance(ref, dict):
                     continue
                 sid = str(ref.get("source_id") or "").strip()
@@ -543,13 +590,24 @@ def _assemble_from_project(
     proj = _read_project(cli_cmd, project_dir)
     revision = int(proj["revision"])
     draft: Optional[Dict[str, Any]] = None
-    resolved_draft_id = (
-        str(content_draft_id).strip()
-        if content_draft_id
-        else str((review_data or {}).get("draft_id") or "").strip()
-    )
+    cli_draft_id = str(content_draft_id).strip() if content_draft_id else ""
+    rd_draft_id = str((review_data or {}).get("draft_id") or "").strip()
+    if cli_draft_id and rd_draft_id and cli_draft_id != rd_draft_id:
+        raise ValueError(
+            f"--content-draft-id ({cli_draft_id!r}) does not match review_data.draft_id ({rd_draft_id!r}); "
+            "refusing to mix draft identity across versions."
+        )
+    resolved_draft_id = cli_draft_id or rd_draft_id
+    computed_draft_hash: Optional[str] = None
     if resolved_draft_id:
         draft = _read_content_draft(cli_cmd, project_dir, resolved_draft_id)
+        computed_draft_hash = _content_draft_subject_hash(draft)
+        rd_hash = str((review_data or {}).get("draft_content_hash") or "").strip().lower()
+        if computed_draft_hash and rd_hash and rd_hash != computed_draft_hash:
+            raise ValueError(
+                f"review_data.draft_content_hash ({rd_hash[:12]}) does not match authoritative "
+                f"content-draft-read payload ({computed_draft_hash[:12]}) for {resolved_draft_id!r}."
+            )
         raw_bindings = draft.get("source_bindings")
         if not isinstance(raw_bindings, list) or not raw_bindings:
             raise ValueError(f"ContentDraft {resolved_draft_id!r} has no source_bindings")
@@ -590,7 +648,8 @@ def _assemble_from_project(
         ps = proj_sources_by_id.get(sid) or {}
         loc = ps.get("locator") if isinstance(ps.get("locator"), dict) else {}
         raw_path = loc.get("project_relative_path") or loc.get("relative_path") or loc.get("absolute_path")
-        dur_ticks = int(ps.get("duration_ticks") or 0)
+        probe = ps.get("probe") if isinstance(ps.get("probe"), dict) else {}
+        dur_ticks = int(probe.get("duration_ticks") or ps.get("duration_ticks") or 0)
         sources_raw.append(
             {
                 "source_id": sid,
@@ -662,11 +721,24 @@ def _assemble_from_project(
         "sources": sources_raw,
         "paragraphs": paragraphs_raw,
     }
-    for k in ("draft_id", "draft_schema_version", "draft_content_hash", "run_id", "version_label", "draft_anchor_id"):
+    for k in ("run_id", "version_label", "draft_anchor_id"):
         if review_data and review_data.get(k) not in (None, ""):
             base_meta[k] = review_data[k]
-    if resolved_draft_id and not base_meta.get("draft_id"):
-        base_meta["draft_id"] = resolved_draft_id
+    if draft is not None:
+        # Authoritative draft identity ALWAYS comes from content-draft-read, never spoofed by mismatched review_data.
+        base_meta["draft_id"] = str(draft["content_draft_id"])
+        if not isinstance(draft.get("schema_version"), bool) and isinstance(draft.get("schema_version"), int):
+            base_meta["draft_schema_version"] = int(draft["schema_version"])
+        elif review_data and review_data.get("draft_schema_version") not in (None, ""):
+            base_meta["draft_schema_version"] = review_data["draft_schema_version"]
+        if computed_draft_hash:
+            base_meta["draft_content_hash"] = computed_draft_hash
+        elif review_data and review_data.get("draft_content_hash") not in (None, ""):
+            base_meta["draft_content_hash"] = review_data["draft_content_hash"]
+    elif review_data:
+        for k in ("draft_id", "draft_schema_version", "draft_content_hash"):
+            if review_data.get(k) not in (None, ""):
+                base_meta[k] = review_data[k]
 
     return normalize_and_validate(base_meta, draft=draft, review_data=review_data)
 

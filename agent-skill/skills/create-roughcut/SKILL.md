@@ -299,8 +299,8 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    只读证据确定根因后，若是业务意图不变的安全机械纠错，允许一次正式恢复动作；若涉及新的用户决定，必须先说明
    根因与影响并取得明确决定，再允许一次正式恢复动作。恢复动作是正式执行，不得继续被当 validator；若只读证据
    不能证明安全则停止并报告。保留现有合法 scope reapproval 语义。
-8. **默认初稿审阅交付（方案 A：`Roughcut / 台本` 互动审阅页）**：
-   `submit_draft` 完成后，默认按 `script-roughcut` 使用该次 `receipt.mutation` 返回的精确三元组 `{artifact_id, schema_version, content_hash}` 渲染绑定审阅页（`render_review_page.py --require-roughcut-binding`），并通过独立后台服务（`serve_review.py start --session <key> --html <review.html> --project <project_dir> [--open | --lan]`，传 `--project` 自动开启只读原声试听）托管交付（默认本机 `127.0.0.1` 打开默认浏览器；用户自然语言要求局域网/另一台电脑打开时使用 `--lan` 并将 `start` 输出的 `authorized_mdns_url` / `authorized_lan_url` 交给用户点击打开），在交付摘要顶部如实输出三态独立评审回执与 `version_label` / 短 `draft_id`。
+8. **默认初稿审阅交付（方案 A：`Roughcut / 台本` 互动审阅页 + 伴生「全部同期声」页）**：
+   `submit_draft` 完成后，默认按 `script-roughcut` 使用该次 `receipt.mutation` 返回的精确三元组 `{artifact_id, schema_version, content_hash}` 渲染绑定审阅页（`render_review_page.py --require-roughcut-binding`），并同步调用只读 `render_transcripts_page.py --project <project_dir> --content-draft-id <draft_id> --review-data <review_data.json> --output <transcripts.html>` 渲染同版本伴生「全部同期声」页，随后通过独立后台服务（`serve_review.py start --session <key> --html <review.html> --transcripts-html <transcripts.html> --project <project_dir> [--open | --lan]`，传 `--project` 自动开启只读原声试听）托管交付（默认本机 `127.0.0.1` 打开默认浏览器；用户自然语言要求局域网/另一台电脑打开时使用 `--lan` 并将 `start` 输出的 `authorized_mdns_url` / `authorized_lan_url` 交给用户点击打开），在交付摘要顶部如实输出三态独立评审回执与 `version_label` / 短 `draft_id`。
    **不再强制启动原生 `roughcut review` 页面**，也不会因未打开老页面而阻断进入第 9 步 `approve_draft`。
 
    **按需兜底（原生 `roughcut review` 页面）**：仅当用户明确要求打开原生 `roughcut review` 页面做浏览器内机械删移、网页内原片试听或 Virtual Timeline 连续播放时，把 `roughcut review` 作为由当前宿主托管的前台长生命周期进程启动，

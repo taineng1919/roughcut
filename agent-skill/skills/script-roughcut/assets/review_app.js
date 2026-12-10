@@ -1763,7 +1763,13 @@
     const dlTr = $('downloadTranscriptsLink');
     if (dlTr) {
       dlTr.style.display = transcriptsEnabled ? '' : 'none';
-      if (transcriptsEnabled) dlTr.download = `${safeFileStem(DATA.title)}_全部同期声.html`;
+      if (transcriptsEnabled) {
+        const trQs = [];
+        if (DATA.package_id) trQs.push(`package_id=${encodeURIComponent(DATA.package_id)}`);
+        if (PAGE_SNAPSHOT_SHA) trQs.push(`v=${encodeURIComponent(PAGE_SNAPSHOT_SHA)}`);
+        dlTr.href = `/download/transcripts${trQs.length ? '?' + trQs.join('&') : ''}`;
+        dlTr.download = `${safeFileStem(DATA.title)}_全部同期声.html`;
+      }
     }
     if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
       for (const foot of document.querySelectorAll('.orig-foot')) {
@@ -2208,20 +2214,6 @@
   }
 
   /* ---------- Right Pane (Zero-Draft Inline Editing + Order B Local Preview Quote) ---------- */
-  function clampQuoteRange(qr, clippedText, fullSelectedText) {
-    if (!qr || !clippedText) return null;
-    const norm = normalizeQuoteRange(qr);
-    if (!norm) return null;
-    if (!fullSelectedText || clippedText === fullSelectedText) return norm;
-    const cpLen = Array.from(clippedText).length;
-    if (cpLen <= 0) return null;
-    return {
-      start: norm.start,
-      end: norm.start + cpLen,
-      occurrence: Number.isInteger(norm.occurrence) ? norm.occurrence : 0,
-    };
-  }
-
   function clearOrderBPreview(removeDom = true) {
     pendingEditQuoteForId = '';
     pendingEditQuoteText = '';
@@ -3045,6 +3037,10 @@
       const dl = $('downloadHtmlLink');
       if (dl) {
         dl.style.display = '';
+        const dlQs = [];
+        if (DATA.package_id) dlQs.push(`package_id=${encodeURIComponent(DATA.package_id)}`);
+        if (PAGE_SNAPSHOT_SHA) dlQs.push(`v=${encodeURIComponent(PAGE_SNAPSHOT_SHA)}`);
+        dl.href = `/download/html${dlQs.length ? '?' + dlQs.join('&') : ''}`;
         dl.download = DATA.download_filename || `${safeFileStem(DATA.title)}_台本.html`;
       }
       if (audioEnabled) {
@@ -3845,8 +3841,8 @@
 
     const nt = $('newText');
     const hasTypedNew = Boolean(nt && String(nt.value || '').trim().length > 0);
-    const nextQuote = resolved.text.slice(0, 140);
-    const nextRange = resolved.sameCard ? clampQuoteRange(resolved.quoteRange, nextQuote, resolved.text) : null;
+    const nextQuote = resolved.text;
+    const nextRange = resolved.sameCard ? normalizeQuoteRange(resolved.quoteRange) : null;
 
     // Order B (paste-first -> drag script): pure local transient preview inside the recently created/opened note (ZERO premature POST)
     const orderBActive = Boolean(
@@ -3994,8 +3990,8 @@
         flushPendingScriptRerender();
         return;
       }
-      const nextQuote = info.text.slice(0, 140);
-      const nextRange = info.sameCard ? clampQuoteRange(info.quoteRange, nextQuote, info.text) : null;
+      const nextQuote = info.text;
+      const nextRange = info.sameCard ? normalizeQuoteRange(info.quoteRange) : null;
       if (info.sameCard && isOrderBEligibleNote(recentQuoteTargetId, info.entryId)) {
         const targetId = recentQuoteTargetId;
         flushPendingScriptRerender();

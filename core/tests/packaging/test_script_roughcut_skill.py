@@ -3929,7 +3929,45 @@ def test_render_transcripts_page_project_cli_and_exact_adoption(tmp_path: Path) 
     cli_log = tmp_path / "cli_calls.jsonl"
     fake_cli = tmp_path / "fake_roughcut_cli.py"
     view_hash = "b" * 64
-    draft_hash = "c" * 64
+    tr_mod = _load_module("render_transcripts_unit_helper", RENDER_TRANSCRIPTS_SCRIPT)
+    draft_payload = {
+        "schema_version": 2,
+        "content_draft_id": "draft_v2",
+        "source_bindings": [{"source_id": "src_01", "transcript_version_id": "tv_01"}],
+        "blocks": [
+            {
+                "kind": "source_excerpt",
+                "block_id": "blk_001",
+                "refs": [
+                    {"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_01", "start_ticks": 120000, "end_ticks": 360000},
+                    {"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_02", "start_ticks": 360000, "end_ticks": 600000},
+                ],
+            },
+            {
+                "kind": "source_excerpt",
+                "block_id": "blk_002",
+                "refs": [
+                    {"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_03", "start_ticks": 600000, "end_ticks": 840000},
+                ],
+            },
+            {
+                "kind": "narration",
+                "block_id": "blk_003",
+                "status": "recorded",
+                "recorded_refs": [
+                    {"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_05", "start_ticks": 1440000, "end_ticks": 1920000},
+                ],
+            },
+            {
+                "kind": "narration",
+                "block_id": "blk_004",
+                "status": "unrecorded",
+                "text": "未录解说占位",
+            },
+        ],
+    }
+    draft_hash = tr_mod._content_draft_subject_hash(draft_payload)
+    assert draft_hash and len(draft_hash) == 64
 
     fake_cli.write_text(
         f"""#!{sys.executable}
@@ -3959,7 +3997,7 @@ if sub == "project-open":
             "sources": [{{
                 "source_id": "src_01",
                 "display_name": "01_深度采访",
-                "duration_ticks": 120_000 * 300,
+                "probe": {{"duration_ticks": 120_000 * 300}},
                 "locator": {{"absolute_path": "/Users/secretuser/Movies/A机/C0011.MP4"}}
             }}]
         }}
@@ -3969,28 +4007,7 @@ elif sub == "content-draft-read":
     assert did == "draft_v2", f"Unexpected draft id: {{did}}"
     print(json.dumps({{
         "ok": True,
-        "content_draft": {{
-            "content_draft_id": "draft_v2",
-            "source_bindings": [{{"source_id": "src_01", "transcript_version_id": "tv_01"}}],
-            "blocks": [
-                {{
-                    "kind": "source_excerpt",
-                    "block_id": "blk_001",
-                    "refs": [
-                        {{"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_01", "start_ticks": 120000, "end_ticks": 360000}},
-                        {{"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_02", "start_ticks": 360000, "end_ticks": 600000}},
-                    ]
-                }},
-                {{
-                    "kind": "source_excerpt",
-                    "block_id": "blk_002",
-                    "refs": [
-                        # Only half of seg_03 covered (600000..840000 vs full 600000..1080000) -> MUST be partial!
-                        {{"source_id": "src_01", "transcript_version_id": "tv_01", "segment_id": "seg_03", "start_ticks": 600000, "end_ticks": 840000}},
-                    ]
-                }},
-            ]
-        }}
+        "content_draft": {json.dumps(draft_payload, ensure_ascii=False)}
     }}, ensure_ascii=False))
 elif sub == "readable-transcript-read":
     offset = int(flag("--offset"))
@@ -4035,13 +4052,28 @@ elif sub == "readable-transcript-read":
             "source_id": "src_01",
             "transcript_version_id": "tv_01",
             "source_display_name": "01_深度采访",
-            "person_name": "李四",
-            "local_speaker_id": "spk_1",
-            "text": "哈哈，我真的哈哈，最后哈哈。",
+            "person_name": "旁白",
+            "local_speaker_id": "spk_nar",
+            "text": "这是一段已录解说，已被草稿采用。",
             "start_ticks": 1440000,
             "end_ticks": 1920000,
             "refs": [
                 {{"segment_id": "seg_05", "start_ticks": 1440000, "end_ticks": 1920000}},
+            ]
+        }},
+        {{
+            "paragraph_id": "para_004",
+            "display_number": "P004",
+            "source_id": "src_01",
+            "transcript_version_id": "tv_01",
+            "source_display_name": "01_深度采访",
+            "person_name": "李四",
+            "local_speaker_id": "spk_1",
+            "text": "哈哈，我真的哈哈，最后哈哈。",
+            "start_ticks": 2040000,
+            "end_ticks": 2400000,
+            "refs": [
+                {{"segment_id": "seg_06", "start_ticks": 2040000, "end_ticks": 2400000}},
             ]
         }},
     ]
@@ -4070,7 +4102,8 @@ elif sub == "transcript-page":
         {{"segment_id": "seg_02", "start_ticks": 360000, "end_ticks": 600000, "original_text": "第二句完整入选。", "corrected_text": None}},
         {{"segment_id": "seg_03", "start_ticks": 600000, "end_ticks": 1080000, "original_text": "第三句只用了一半。", "corrected_text": None}},
         {{"segment_id": "seg_04", "start_ticks": 1080000, "end_ticks": 1320000, "original_text": "第四句完全没用。", "corrected_text": None}},
-        {{"segment_id": "seg_05", "start_ticks": 1440000, "end_ticks": 1920000, "original_text": "哈哈，我真的哈哈，最后哈哈。", "corrected_text": None}},
+        {{"segment_id": "seg_05", "start_ticks": 1440000, "end_ticks": 1920000, "original_text": "这是一段已录解说，已被草稿采用。", "corrected_text": None}},
+        {{"segment_id": "seg_06", "start_ticks": 2040000, "end_ticks": 2400000, "original_text": "哈哈，我真的哈哈，最后哈哈。", "corrected_text": None}},
     ]
     if offset == 0:
         out_segs, next_off = segs[:3], 3
@@ -4093,13 +4126,14 @@ else:
         "title": "示例人物片",
         "version": "V2｜初稿",
         "draft_id": "draft_v2",
-        "draft_schema_version": 1,
+        "draft_schema_version": 2,
         "draft_content_hash": draft_hash,
         "version_label": "V2",
         "sections": [{"id": "01", "title": "第一章 开场"}],
         "entries": [
             {"id": "S01-001", "chapter": "01", "type": "同期声", "draftBlockId": "blk_001", "text": "第一句"},
             {"id": "S01-002", "chapter": "01", "type": "同期声", "draftBlockId": "blk_002", "text": "第三句"},
+            {"id": "S01-003", "chapter": "01", "type": "解说", "draftBlockId": "blk_003", "text": "这是一段已录解说"},
         ],
     }
     review_data_path.write_text(json.dumps(review_data, ensure_ascii=False), encoding="utf-8")
@@ -4107,6 +4141,33 @@ else:
     out_html = tmp_path / "transcripts_v2.html"
     proj_dir = tmp_path / "fake_project"
     proj_dir.mkdir()
+
+    # Cross-version mismatch guards: wrong --content-draft-id or wrong draft_content_hash MUST fail fast!
+    res_bad_id = _run_py(
+        RENDER_TRANSCRIPTS_SCRIPT,
+        "--project", str(proj_dir),
+        "--content-draft-id", "draft_v1",
+        "--review-data", str(review_data_path),
+        "--cli", str(fake_cli),
+        "--output", str(tmp_path / "bad_id.html"),
+    )
+    assert res_bad_id.returncode != 0 and "does not match review_data.draft_id" in res_bad_id.stderr
+
+    bad_rd = copy.deepcopy(review_data)
+    bad_rd["draft_content_hash"] = "9" * 64
+    bad_rd_path = tmp_path / "bad_review_data.json"
+    bad_rd_path.write_text(json.dumps(bad_rd, ensure_ascii=False), encoding="utf-8")
+    res_bad_hash = _run_py(
+        RENDER_TRANSCRIPTS_SCRIPT,
+        "--project", str(proj_dir),
+        "--content-draft-id", "draft_v2",
+        "--review-data", str(bad_rd_path),
+        "--cli", str(fake_cli),
+        "--output", str(tmp_path / "bad_hash.html"),
+    )
+    assert res_bad_hash.returncode != 0 and "does not match authoritative" in res_bad_hash.stderr
+
+    cli_log.unlink(missing_ok=True)
     res = _run_py(
         RENDER_TRANSCRIPTS_SCRIPT,
         "--project",
@@ -4123,9 +4184,9 @@ else:
     assert res.returncode == 0, res.stderr + res.stdout
     summary = json.loads(res.stdout)
     assert summary["ok"] is True
-    assert summary["adopted_count"] == 1
-    assert summary["partial_count"] == 1
-    assert summary["unadopted_count"] == 1
+    assert summary["adopted_count"] == 2  # P001 (source_excerpt) + P003 (recorded narration!)
+    assert summary["partial_count"] == 1  # P002
+    assert summary["unadopted_count"] == 1  # P004
 
     calls = [json.loads(line) for line in cli_log.read_text(encoding="utf-8").splitlines()]
     assert all(c[0] != "workflow-status" for c in calls)
@@ -4141,8 +4202,10 @@ else:
     assert embedded["package_id"] == "pkg-demo-v2"
     assert embedded["draft_content_hash"] == draft_hash
     assert embedded["sources"][0]["original_file"] == "A机/C0011.MP4"
+    # Source duration comes from probe.duration_ticks (300.0s), NOT last segment end (20.0s)!
+    assert embedded["sources"][0]["duration_sec"] == 300.0
 
-    p1, p2, p3 = embedded["paragraphs"]
+    p1, p2, p3, p4 = embedded["paragraphs"]
     assert p1["adoption_status"] == "adopted"
     assert p1["segments"][0]["char_start"] == 0
     assert p1["segments"][0]["char_end"] == len("第一句已校对文本。")
@@ -4151,7 +4214,8 @@ else:
     assert p2["adoption_status"] == "partial"
     assert p2["segments"][0]["adoption_status"] == "partial"
     assert p2["segments"][1]["adoption_status"] == "unadopted"
-    assert p3["adoption_status"] == "unadopted"
+    assert p3["adoption_status"] == "adopted"  # recorded narration!
+    assert p4["adoption_status"] == "unadopted"
 
 
 def test_transcripts_app_js_vm_citations_occurrences_and_adjacency_guards() -> None:
@@ -4383,6 +4447,20 @@ def test_serve_review_transcripts_routes_lan_auth_hotswap_and_audio_truncation(t
             bad_tr_html.read_bytes(),
             str(bad_tr_html),
         )
+    # Asymmetric coupling check: unbound transcripts missing draft_content_hash/draft_id MUST be rejected by bound review HTML
+    unbound_tr = copy.deepcopy(tr_v1_data)
+    unbound_tr.pop("draft_id", None)
+    unbound_tr.pop("draft_content_hash", None)
+    unbound_tr_json = work_dir / "tr_unbound.json"
+    unbound_tr_html = work_dir / "tr_unbound.html"
+    unbound_tr_json.write_text(json.dumps(unbound_tr, ensure_ascii=False), encoding="utf-8")
+    assert _run_py(RENDER_TRANSCRIPTS_SCRIPT, "--input", str(unbound_tr_json), "--output", str(unbound_tr_html)).returncode == 0
+    with pytest.raises(ValueError, match="draft_content_hash|draft_id"):
+        serve_mod._validate_transcripts_coupling(
+            serve_mod.extract_metadata_from_html(review_v1_html),
+            unbound_tr_html.read_bytes(),
+            str(unbound_tr_html),
+        )
 
     # Create a tiny synthetic WAV file in an isolated source_media folder if ffmpeg is available
     ffmpeg_bin = serve_mod._discover_ffmpeg()
@@ -4570,6 +4648,13 @@ def test_serve_review_transcripts_routes_lan_auth_hotswap_and_audio_truncation(t
         with pytest.raises(urllib.error.HTTPError) as exc_409_hs:
             opener.open(f"{hs_base}/transcripts?package_id=pkg-tr-srv&v={rev_sha}")
         assert exc_409_hs.value.code == 409
+        # Old Taiben/transcripts tab download link with old v= MUST ALSO return HTTP 409 (never silently download V2!)
+        with pytest.raises(urllib.error.HTTPError) as exc_409_dl:
+            opener.open(f"{hs_base}/download/transcripts?package_id=pkg-tr-srv&v={tr_sha}")
+        assert exc_409_dl.value.code == 409
+        with pytest.raises(urllib.error.HTTPError) as exc_409_dl_rev:
+            opener.open(f"{hs_base}/download/html?package_id=pkg-tr-srv&v={rev_sha}")
+        assert exc_409_dl_rev.value.code == 409
     finally:
         _run_py(SERVE_SCRIPT, "stop", "--session", sess_name, "--registry-dir", str(reg_dir))
 
@@ -4781,9 +4866,13 @@ function makeCardRange(id) {
   const flush = () => new Promise(r => setImmediate(r));
   await flush();
 
-  // Verify transcripts top link became visible when health.transcripts_enabled === true
+  // Verify transcripts top link & versioned download links became visible when health.transcripts_enabled === true
   if (h.elements.get('openTranscripts').style.display !== '') {
     throw new Error('openTranscripts should be visible when transcripts_enabled=true');
+  }
+  const dlTrHref = h.elements.get('downloadTranscriptsLink').href || '';
+  if (!dlTrHref.includes('package_id=pkg-orderb') || !dlTrHref.includes('v=sha123456789')) {
+    throw new Error('downloadTranscriptsLink must carry version params: ' + dlTrHref);
   }
 
   // Select card 1
@@ -4875,6 +4964,23 @@ function makeCardRange(id) {
   const committedByOpen = h.getLastPostedBody().client_ops.upsertComments;
   if (committedByOpen[0].id !== firstNoteId || committedByOpen[0].quote !== '我觉得对') {
     throw new Error('Clicking [data-open] committed wrong quote: ' + JSON.stringify(committedByOpen));
+  }
+
+  // Long selection >140 chars MUST NOT be silently truncated to 140 chars!
+  h.elements.get('asideBody').dispatch('click', { target: { dataset: { clearQuote: firstNoteId } } });
+  await flush();
+  h.elements.get('asideBody').dispatch('focusout', { target: { dataset: { edit: firstNoteId } } });
+  await flush();
+  const longText = '这是一段超过一百四十个字符的完整同期声选中片段，用来验证不会在预览或确认提交时被静默截断为前缀。'.repeat(4);
+  if (longText.length <= 140) throw new Error('Test fixture must exceed 140 chars');
+  h.setSelection({ rangeCount: 1, toString: () => longText, removeAllRanges: () => {}, getRangeAt: () => rng });
+  h.doc.dispatch('mouseup', { target: {}, shiftKey: false });
+  await flush();
+  h.elements.get('fbQuote').click();
+  await flush();
+  const committedLong = h.getLastPostedBody().client_ops.upsertComments;
+  if (committedLong[0].quote !== longText) {
+    throw new Error('Long selection (>140 chars) was silently truncated! len=' + committedLong[0].quote.length);
   }
 
   console.log('ORDER_B_VM_OK');
