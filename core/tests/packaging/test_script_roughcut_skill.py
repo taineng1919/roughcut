@@ -3977,6 +3977,9 @@ def test_render_transcripts_page_project_cli_and_exact_adoption(tmp_path: Path) 
 import json, sys
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 args = sys.argv[1:]
 sub = args[0]
 with open({str(cli_log)!r}, "a", encoding="utf-8") as fh:

@@ -293,6 +293,8 @@ def _resolve_cli_cmd(explicit_cli: Optional[str]) -> List[str]:
         cand = Path(explicit_cli).expanduser().resolve()
         if not cand.is_file():
             raise FileNotFoundError(f"roughcut CLI not found at --cli: {cand}")
+        if cand.suffix.lower() == ".py":
+            return [sys.executable, str(cand)]
         return [str(cand)]
     found = shutil.which("roughcut")
     if found:
