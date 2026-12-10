@@ -152,6 +152,7 @@ def test_multicam_skill_ownership_and_confirmation_order_are_canonical() -> None
     assert "`align_multicam`" in create
     assert "`align_multicam`" not in render
     assert "不得再由 Host 另起新 ID 手动重复调用 `align_multicam`" in create
+    assert "与 `auxiliary_cameras` 同级的闭合 `input.multicam_setup.source_pairs`" in create
     assert create.index("收集并向用户逐项回读主机位、副机位分组和素材授权") < create.index(
         "`workflow_action(adopt_roughcut)`"
     )

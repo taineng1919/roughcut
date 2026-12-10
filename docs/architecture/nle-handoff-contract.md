@@ -279,7 +279,7 @@ FCP7 的实际文件局部帧从 `in/out` 读回，FCPXML 从 `start` 减源时�
 2,400 ticks。Correlation v1 证据使用已有的聚类跨度作为保守估计。导出量化误差是
 实际序列化后主副源映射在同一序列位置的相对偏差，与已持久化的代表偏移相比较。
 FCP7/FCPXML 各自量化误差最多半个子源帧（50p 源为 1,200 ticks，25p 源为 2,400 ticks），且 50p 同帧率满足
-`对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25p/50p 覆盖的全部组合（含 25p×25p 与 25p×50p）均从实际序列化后的 `start/in/mixedratesoffset` 复算主副源相对同步偏差，混帧组合额外检查不超过半个目标帧。参与该投影的视频有效边界统一使用 CFR 源帧数或精确 video stream duration 证据（缺证据时只读补探测，仍缺失则以 `nle_export_source_frame_extent_unknown` 拒绝），长音轨尾部不能当成可剪视频。25p/50p 工程中 FCP7 纯音频文件长度仅计完整帧，
+`对轨残差 + abs(导出量化误差) <= 2,400 ticks`。25p/50p 覆盖的全部组合（含 25p×25p 与 25p×50p）均从实际序列化后的 `start/in/mixedratesoffset` 复算主副源相对同步偏差，混帧组合额外检查不超过半个目标帧。25p/50p FCP7 与 50p 同帧率视频的有效边界统一使用 CFR 源帧数或精确 video stream duration 证据（缺证据时只读补探测，仍缺失则以 `nle_export_source_frame_extent_unknown` 拒绝；含音轨但缺失声道数证据时以 `nle_export_source_audio_channels_unknown` 拒绝），长音轨尾部不能当成可剪视频。25p/50p 工程中 FCP7 纯音频文件长度仅计完整帧，
 可播放的剪点继续遵循量化规则。FCP7 同一逻辑轨混排单声道和立体声时，已知
 单声道的源通道 1 同时送入输出 L 和 R。容器时长与源指纹照旧用于身份与回执校验。
 

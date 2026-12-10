@@ -328,6 +328,7 @@ def _prepare_single_export(
             audio_sample_rate=48_000,
             rotation_degrees=0,
             video_duration_ticks=600_000,
+            audio_channels=2,
         ),
     )
     if audio_only:
@@ -336,7 +337,7 @@ def _prepare_single_export(
             probe=replace(
                 source.probe, video_codec=None, width=None, height=None,
                 nominal_frame_rate=None, audio_codec="pcm_s16le",
-                video_duration_ticks=None,
+                video_duration_ticks=None, audio_channels=2,
             ),
         )
     ProjectStore(root).save(
@@ -2170,9 +2171,12 @@ def test_sony_rtmd_export_target_isolated_from_legacy_receipts(tmp_path, monkeyp
         assert davinci_xml.findtext(".//file/timecode/frame") == "186197"
 
 
-@pytest.mark.parametrize("source_fps", [25, 50])
+@pytest.mark.parametrize(
+    ("project_fps", "source_fps"),
+    [(25, 25), (25, 50), (50, 25)],
+)
 def test_fcp7_25p_requires_verified_video_frame_extent_and_never_uses_audio_tail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_fps: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_fps: int, source_fps: int
 ) -> None:
     from roughcut.adapters.ffprobe import ProbeError
 
@@ -2189,9 +2193,10 @@ def test_fcp7_25p_requires_verified_video_frame_extent_and_never_uses_audio_tail
         audio_sample_rate=48_000,
         rotation_degrees=0,
         video_duration_ticks=None,
+        audio_channels=2,
     )
     root, edit_version_id, revision = _prepare_single_export(
-        tmp_path, frame_rate=25, source_probe=probe
+        tmp_path, frame_rate=project_fps, source_probe=probe
     )
 
     def fail_probe(_path: Path) -> MediaProbe:
@@ -2202,34 +2207,57 @@ def test_fcp7_25p_requires_verified_video_frame_extent_and_never_uses_audio_tail
         approve_nle_export(
             root,
             run_id="wfr_test",
-            action_id=f"missing_extent_{source_fps}",
+            action_id=f"missing_extent_{project_fps}_{source_fps}",
             edit_version_id=edit_version_id,
             expected_revision=revision,
             route="fcp7_xml",
-            destination=tmp_path / f"missing_{source_fps}.xml",
+            destination=tmp_path / f"missing_{project_fps}_{source_fps}.xml",
             alignment_artifact_id=None,
         )
     assert missing.value.code == "nle_export_source_frame_extent_unknown"
 
-    # Now supply a read-only backfill probe whose video duration (576,000) is shorter
-    # than the container duration (600,000). Export must use 576,000 for <file>/<duration>.
-    backfilled_probe = replace(probe, video_duration_ticks=576_000, audio_channels=2)
-    monkeypatch.setattr(nle_handoff, "probe_media", lambda _path: backfilled_probe)
-    destination = tmp_path / f"backfilled_{source_fps}.xml"
-    outcome = approve_nle_export(
-        root,
-        run_id="wfr_test",
-        action_id=f"backfilled_{source_fps}",
-        edit_version_id=edit_version_id,
+    # Video frame extent present, but audio_channels missing and backfill fails -> fail closed.
+    no_channels_probe = replace(probe, video_duration_ticks=576_000, audio_channels=None)
+    project = ProjectStore(root).load()
+    src = project.sources[0]
+    ProjectStore(root).save(
+        replace(project, sources=(replace(src, probe=no_channels_probe),)),
         expected_revision=revision,
-        route="fcp7_xml",
-        destination=destination,
-        alignment_artifact_id=None,
     )
-    assert outcome.receipt.route == "fcp7_xml"
-    xml = ET.fromstring(destination.read_bytes())
-    expected_frames = str(576_000 // (120_000 // source_fps))
-    assert xml.findtext(".//file/duration") == expected_frames
+    with pytest.raises(NleHandoffError) as missing_ch:
+        approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id=f"missing_ch_{project_fps}_{source_fps}",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcp7_xml",
+            destination=tmp_path / f"missing_ch_{project_fps}_{source_fps}.xml",
+            alignment_artifact_id=None,
+        )
+    assert missing_ch.value.code == "nle_export_source_audio_channels_unknown"
+
+    # Now supply a read-only backfill probe whose video duration (576,000) is shorter
+    # than the container duration (600,000) and audio_channels=2.
+    # Export must use 576,000 for <file>/<duration> (50x25 skips exact-frame export here).
+    if project_fps == 25:
+        backfilled_probe = replace(probe, video_duration_ticks=576_000, audio_channels=2)
+        monkeypatch.setattr(nle_handoff, "probe_media", lambda _path: backfilled_probe)
+        destination = tmp_path / f"backfilled_{project_fps}_{source_fps}.xml"
+        outcome = approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id=f"backfilled_{project_fps}_{source_fps}",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcp7_xml",
+            destination=destination,
+            alignment_artifact_id=None,
+        )
+        assert outcome.receipt.route == "fcp7_xml"
+        xml = ET.fromstring(destination.read_bytes())
+        expected_frames = str(576_000 // (120_000 // source_fps))
+        assert xml.findtext(".//file/duration") == expected_frames
 
 
 def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_tracks(
@@ -2271,8 +2299,33 @@ def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_t
             total_duration_ticks=7_200_000,
         ),
     )
+    from roughcut.domain.edit import NarrationPlaceholderClip
+
+    placeholder_only_decision = replace(
+        decision_base,
+        edit_version_id="edit_placeholder_aux",
+        proposal_snapshot=replace(
+            decision_base.proposal_snapshot,
+            proposal_id="prop_placeholder_aux",
+            clips=(
+                NarrationPlaceholderClip(
+                    clip_id="clip_ph_1",
+                    narration_block_id="blk_nar_1",
+                    media_version=1,
+                    media_id="nar_media_1",
+                    media_frames=50,
+                    source_in_ticks=0,
+                    source_out_ticks=240_000,
+                    reason="narration",
+                    display_text="未录解说占位",
+                ),
+                unpaired_decision.proposal_snapshot.clips[1],
+            ),
+            total_duration_ticks=7_440_000,
+        ),
+    )
     (root / "edits").mkdir(exist_ok=True)
-    for dec in (unpaired_decision, empty_aux_decision):
+    for dec in (unpaired_decision, empty_aux_decision, placeholder_only_decision):
         (root / "edits" / f"{dec.edit_version_id}.json").write_text(
             json.dumps(dec.to_dict()), encoding="utf-8"
         )
@@ -2318,7 +2371,7 @@ def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_t
         }
     ]
 
-    # When Decision contains only unpaired clips, empty_track is True (unlike parallel render prepare).
+    # When Decision contains only unpaired clips, empty_track is True and has_mapped_auxiliary_media is False.
     empty_state = read_alignment(
         root, artifact.alignment_id, edit_version_id=empty_aux_decision.edit_version_id
     )
@@ -2326,8 +2379,22 @@ def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_t
     assert empty_state.decision_coverage["is_active_decision"] is False
     empty_cam = empty_state.decision_coverage["auxiliary_cameras"][0]
     assert empty_cam["empty_track"] is True
+    assert empty_cam["has_mapped_auxiliary_media"] is False
     assert empty_cam["mapped_ticks"] == 0
     assert empty_cam["gap_ticks"] == 7_200_000
+
+    # When Decision has a narration placeholder clip + unpaired clip, NLE emits the placeholder clip on aux track:
+    # empty_track must be False while has_mapped_auxiliary_media is False.
+    ph_state = read_alignment(
+        root, artifact.alignment_id, edit_version_id=placeholder_only_decision.edit_version_id
+    )
+    assert ph_state.decision_coverage is not None
+    ph_cam = ph_state.decision_coverage["auxiliary_cameras"][0]
+    assert ph_cam["mapped_ticks"] == 0
+    assert ph_cam["placeholder_ticks"] == 240_000
+    assert ph_cam["gap_ticks"] == 7_200_000
+    assert ph_cam["empty_track"] is False
+    assert ph_cam["has_mapped_auxiliary_media"] is False
 
     # MCP round-trip
     mcp_resp = handle_request(
@@ -2381,3 +2448,10 @@ def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_t
     with pytest.raises(AlignmentError) as foreign_err:
         read_alignment(root, foreign.alignment_id)
     assert foreign_err.value.code == "alignment_integrity_error"
+    outside = tmp_path / "outside_decision.json"
+    outside.write_text(json.dumps(unpaired_decision.to_dict()), encoding="utf-8")
+    symlink_dec = root / "edits" / "edit_symlink.json"
+    symlink_dec.symlink_to(outside)
+    with pytest.raises(AlignmentError) as symlink_err:
+        read_alignment(root, artifact.alignment_id, edit_version_id="edit_symlink")
+    assert symlink_err.value.code == "alignment_integrity_error"

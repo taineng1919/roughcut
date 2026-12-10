@@ -4805,12 +4805,27 @@ def _decision_alignment_coverage(
     except Exception as error:
         raise AlignmentError("invalid_arguments", "edit_version_id is invalid") from error
 
-    decision_path = project_root / "edits" / f"{edit_version_id}.json"
+    edits_dir = project_root / "edits"
+    decision_path = edits_dir / f"{edit_version_id}.json"
+    if edits_dir.is_symlink() or decision_path.is_symlink():
+        raise AlignmentError(
+            "alignment_integrity_error",
+            "edit decision path must not be a symlink",
+        )
     if not os.path.lexists(decision_path):
         raise AlignmentError(
             "alignment_decision_not_found",
             f"Roughcut edit decision {edit_version_id!r} was not found",
         )
+    try:
+        resolved_edits = edits_dir.resolve(strict=True)
+        resolved_decision = decision_path.resolve(strict=True)
+        resolved_decision.relative_to(resolved_edits)
+    except (OSError, ValueError) as error:
+        raise AlignmentError(
+            "alignment_integrity_error",
+            f"Roughcut edit decision {edit_version_id!r} escapes project edits directory",
+        ) from error
     try:
         decision = _read_decision_artifact(
             project_root,
@@ -4918,7 +4933,8 @@ def _decision_alignment_coverage(
                 "mapped_clip_count": mapped_clip_count,
                 "placeholder_clip_count": placeholder_clip_count,
                 "gap_count": len(merged_gaps),
-                "empty_track": mapped_ticks == 0,
+                "empty_track": (mapped_ticks + placeholder_ticks) == 0,
+                "has_mapped_auxiliary_media": mapped_ticks > 0,
                 "gaps": [
                     {
                         "timeline_in_ticks": g_start,

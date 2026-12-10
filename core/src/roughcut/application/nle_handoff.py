@@ -445,7 +445,8 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
             projected_fcp7_video = (
                 prepared.route == "fcp7_xml"
                 and "video" in clip.media_types
-                and (project_step, source_step) in {(2400, 2400), (4800, 4800), (4800, 2400)}
+                and project_step in {2400, 4800}
+                and source_step in {2400, 4800}
             )
             requires_video_extent = same_50p_video or projected_fcp7_video
             if resolution.origin_ticks is None and (
@@ -480,7 +481,7 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
                         "actual": None, "expected": "verified CFR frame extent",
                     },
                 )
-            if same_50p_video and "audio" in clip.media_types and channels is None:
+            if requires_video_extent and "audio" in clip.media_types and channels is None:
                 raise NleHandoffError(
                     "nle_export_source_audio_channels_unknown",
                     f"Source {clip.source_id!r} has no verified audio channel count",

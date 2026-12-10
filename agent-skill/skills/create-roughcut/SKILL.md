@@ -331,9 +331,9 @@ Gate 阻塞诊断遵循 `roughcut-basics` 总原则。
    - 若为 `pending` / `running`，只用 Core 绑定的 `multicam_alignment.operation_id` 调用 `media_operation_status` 或 `workflow_status` 回读，不启动第二次对轨；
    - 若为 `succeeded` / `partial`，调用只读 `alignment_read(project_path, alignment_ref.alignment_id, edit_version_id=<当前 adopted Decision ID>)`，核对返回的 `alignment_ref` 与 `workflow_status.multicam_alignment.alignment_ref` 精确一致，再将 exact `alignment_ref` 与 Core 投影出的 `decision_coverage`（含各机位覆盖、空档与整轨空档）交给 `render-roughcut`；
    - 若为 `failed` / `interrupted`（含平台 `alignment_runtime_unavailable`）、`alignment_ref` 不一致或授权 stale，立即停止并如实报告 `multicam_alignment.failure`，不把对轨迁移给 `render-roughcut`，不扫描 artifact/staging，也不自动重试或静默降级为仅主轨；本 Skill 不生成平行 MP4。
-   前序 `approve_scope` 声明 `multicam_setup` 时，`main_camera.camera_id` 必须精确使用协议 ID
-   `"main"`，不得用文件夹名、相机型号或用户显示名代替；每个副机位使用唯一且不等于 `"main"` 的 ID。
-   用户已明确给出文件对应关系时，用该副机位组内 closed `source_pairs`
+   前序 `approve_scope` 声明 `input.multicam_setup` 时，`main_camera.camera_id` 必须精确使用协议 ID
+   `"main"`，不得用文件夹名、相机型号或用户显示名代替；每个副机位使用唯一且不等于 `"main"` 的 ID，且 `auxiliary_cameras` 中每个机位对象仅包含 `camera_id` 与 `ordered_source_ids`。
+   用户已明确给出文件对应关系时，通过与 `auxiliary_cameras` 同级的闭合 `input.multicam_setup.source_pairs`
    （每项恰好 `main_source_id` + `auxiliary_source_id`）原样转达，core 只执行列出的 pairs；
    若 `prepare-roughcut` 产出的 `material_index.json` 含 `many_to_many_sync_groups`（多主对多副组池），须按已核实的原盘路径→已导入 `source_id` 映射，在该组池内请用户显式指定精确 `source_pairs` 后再转达；
    未给出 pairs 且组内不是恰好单 main + 单 aux 时停止询问用户，不按下标、数量或文件名猜配对，
