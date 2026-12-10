@@ -527,8 +527,21 @@ jobs:
           $env:PATH = "$bin;$env:PATH"
           python -c "import shutil; assert shutil.which('ffmpeg'); assert shutil.which('ffprobe'); print(shutil.which('ffmpeg')); print(shutil.which('ffprobe'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $w8_audalign_venv = Join-Path $env:RUNNER_TEMP "w8-audalign-venv"
+          $w8_audalign_py = Join-Path $w8_audalign_venv "Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $w8_audalign_py -PathType Leaf)) {
+            python -m venv --copies --without-pip $w8_audalign_venv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -m pip --python $w8_audalign_py install --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: -r core/src/roughcut/component_catalog/audalign/audalign-windows-x64-py311.lock
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $w8_audalign_py -I -c "import audalign, numpy, scipy; print(numpy.__version__, scipy.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ROUGHCUT_TEST_AUDALIGN_PYTHON = $w8_audalign_py
+          $env:ROUGHCUT_W8_REQUIRE_AUDALIGN = "1"
           $w8_temp_a = Join-Path $env:RUNNER_TEMP "w8a"
           $w8_temp_b = Join-Path $env:RUNNER_TEMP "w8b"
+          $w8_temp_c = Join-Path $env:RUNNER_TEMP "w8c"
           python -m pytest --basetemp $w8_temp_a -q `
             core/tests/windows/test_w8_multicam_alignment.py `
             core/tests/test_m2_7_public_capability.py `
@@ -539,4 +552,8 @@ jobs:
           python -m pytest --basetemp $w8_temp_b -q `
             core/tests/application/test_alignment_profile2.py `
             -k "test_mav2_013_windows_native_job_process_evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest --basetemp $w8_temp_c -q `
+            core/tests/application/test_alignment_overlap.py `
+            -k "test_fft_localizes_minute_scale_rolls_without_dropping_bins"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

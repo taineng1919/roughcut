@@ -693,6 +693,8 @@ def _build_chunk_command(
         "medium",
         "-crf",
         "18",
+        "-bf",
+        "0",
         "-pix_fmt",
         "yuv420p",
         "-color_range",

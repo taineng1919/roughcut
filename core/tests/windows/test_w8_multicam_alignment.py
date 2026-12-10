@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -21,6 +22,16 @@ from roughcut.adapters.child_budget import ChildBudget, _WindowsJob
 from roughcut.adapters.ffmpeg import multicam_parallel as mp_adapter
 from roughcut.adapters.media_operation_store import MediaOperationStore
 from roughcut.adapters.project_store import ProjectStore
+from roughcut.adapters.runtime_binding import (
+    AUDALIGN_PROVIDER,
+    AUDALIGN_UPSTREAM_COMMIT,
+    RuntimeAlignmentPython,
+    RuntimeBinding,
+    audalign_distribution_versions_for,
+    audalign_distributions_for,
+    current_platform,
+    publish_runtime_binding,
+)
 from roughcut.adapters.workflow_store import WorkflowStore
 from roughcut.application import alignments as alignments_module
 from roughcut.application import multicam_continuation as continuation_module
@@ -42,6 +53,7 @@ from roughcut.domain.alignment import (
     AUDALIGN_OVERLAP_PROBE_TICKS,
     AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
     AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    AUDALIGN_VERSION,
     AlignmentAlgorithm,
     AlignmentCamera,
     AlignmentCameraGroup,
@@ -438,6 +450,7 @@ def test_w8_windows_media_operation_store_concurrent_read_and_replace(
 
 def test_w8_windows_parallel_chunked_240_slot_long_path_and_subframe_pts(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Windows CreateProcessW >32767-char plan renders via split V/A chunks cleanly."""
     ffmpeg, ffprobe = tool_paths()
@@ -522,6 +535,69 @@ def test_w8_windows_parallel_chunked_240_slot_long_path_and_subframe_pts(
     assert verification.accepted is True
     assert verification.frame_count == frame_cursor == 960
     assert sorted(p.name for p in staging.iterdir()) == ["camera_aux_1.mp4"]
+
+    # Also verify a 1-frame final chunk boundary directly on native Windows FFmpeg.
+    tail_slots = [
+        {
+            "slot_id": "slot_tail_0",
+            "classification": "mapped",
+            "auxiliary_ref": {
+                "source_id": "src_aux",
+                "source_start_ticks": 0,
+                "source_end_ticks": 16_800,
+            },
+            "video_frame_start": 0,
+            "video_frame_end": 7,
+            "video_frame_quota": 7,
+            "audio_sample_start": 0,
+            "audio_sample_end": 6_912,
+            "audio_sample_quota": 6_912,
+        },
+        {
+            "slot_id": "slot_tail_1",
+            "classification": "mapped",
+            "auxiliary_ref": {
+                "source_id": "src_aux",
+                "source_start_ticks": 24_000,
+                "source_end_ticks": 26_400,
+            },
+            "video_frame_start": 7,
+            "video_frame_end": 8,
+            "video_frame_quota": 1,
+            "audio_sample_start": 6_912,
+            "audio_sample_end": 7_680,
+            "audio_sample_quota": 768,
+        },
+    ]
+    tail_out = staging / "camera_aux_tail_1f.mp4"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            mp_adapter,
+            "_needs_chunked_render",
+            lambda _cmd, *, max_cmdline_chars: True,
+        )
+        mp.setattr(
+            mp_adapter,
+            "_partition_slots_for_command_limit",
+            lambda chunk_slots, **_kwargs: [[chunk_slots[0]], [chunk_slots[1]]],
+        )
+        mp_adapter.render_parallel_camera(
+            {"slots": tail_slots},
+            source_paths={"src_aux": src_mp4},
+            sources={"src_aux": source},  # type: ignore[dict-item]
+            output_path=tail_out,
+            settings=settings,
+            ffmpeg=ToolResolution(str(ffmpeg), str(ffmpeg), "ffmpeg"),
+        )
+    tail_check = mp_adapter.verify_parallel_camera(
+        {"slots": tail_slots},
+        output_path=tail_out,
+        settings=settings,
+        ffmpeg=ToolResolution(str(ffmpeg), str(ffmpeg), "ffmpeg"),
+        ffprobe=ToolResolution(str(ffprobe), str(ffprobe), "ffprobe"),
+    )
+    assert tail_check.accepted is True
+    assert tail_check.frame_count == 8
 
 
 def test_w8_windows_multicam_continuation_fcp7_and_parallel_delivery(
@@ -769,13 +845,79 @@ def test_w8_windows_multicam_continuation_fcp7_and_parallel_delivery(
     assert out_mp4.is_file() and out_mp4.stat().st_size > 0
 
 
+def _build_managed_audalign_runtime(root: Path, audalign_py: Path) -> Path:
+    """Publish a self-contained schema-2 RuntimeBinding for any clean Windows runner."""
+    base_path = build_persistent_runtime(root / "base")
+    base_binding = RuntimeBinding.from_dict(
+        json.loads(base_path.read_text(encoding="utf-8"))
+    )
+    resolved_py = audalign_py.resolve()
+    venv_root = resolved_py.parent.parent
+    platform_name = current_platform()
+    catalog_dir = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "roughcut"
+        / "component_catalog"
+        / "audalign"
+    )
+    lock_file = catalog_dir / "audalign-windows-x64-py311.lock"
+    license_file = catalog_dir / "audalign-licenses-windows-x64-py311.json"
+    manifest_file = catalog_dir / "audalign-windows-x64-py311-artifacts.json"
+    versions = audalign_distribution_versions_for(platform_name)
+    alignment_python = RuntimeAlignmentPython(
+        source_type="managed",
+        ownership="roughcut_managed",
+        interpreter=str(resolved_py),
+        python_version="3.11",
+        distributions=tuple(
+            {"name": name, "version": versions[name]}
+            for name in audalign_distributions_for(platform_name)
+        ),
+        dependency_lock_receipt={
+            "algorithm": "sha256",
+            "value": hashlib.sha256(lock_file.read_bytes()).hexdigest(),
+        },
+        license_notice_receipt={
+            "algorithm": "sha256",
+            "value": hashlib.sha256(license_file.read_bytes()).hexdigest(),
+        },
+        component_manifest_receipt={
+            "algorithm": "sha256",
+            "value": hashlib.sha256(manifest_file.read_bytes()).hexdigest(),
+        },
+        provider=AUDALIGN_PROVIDER,
+        provider_version=AUDALIGN_VERSION,
+        upstream_commit=AUDALIGN_UPSTREAM_COMMIT,
+    )
+    binding = replace(
+        base_binding,
+        schema_version=2,
+        evidence=replace(base_binding.evidence, managed_root=str(venv_root)),
+        alignment_python=alignment_python,
+    )
+    publish_runtime_binding(base_path, binding)
+    return base_path
+
+
 def test_w8_windows_real_managed_audalign_and_openblas_job_budget(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real Windows managed Audalign 1.3.1 + Win64 Job BLAS commit-charge gate."""
     audalign_py = os.environ.get("ROUGHCUT_TEST_AUDALIGN_PYTHON")
     if not audalign_py:
+        if (
+            os.environ.get("ROUGHCUT_W8_REQUIRE_AUDALIGN") == "1"
+            or os.environ.get("CI", "").lower() == "true"
+        ):
+            pytest.fail(
+                "W8 CI requires ROUGHCUT_TEST_AUDALIGN_PYTHON pointing at the hash-locked "
+                "Audalign 1.3.1 interpreter"
+            )
         pytest.skip("set ROUGHCUT_TEST_AUDALIGN_PYTHON for real managed Audalign W8 gate")
+    binding_path = _build_managed_audalign_runtime(tmp_path / "rt_aud", Path(audalign_py))
+    monkeypatch.setenv("ROUGHCUT_RUNTIME_BINDING", str(binding_path))
     from roughcut.adapters import child_budget as cb_module
     from roughcut.adapters.child_budget import run_bounded_child
 
