@@ -690,7 +690,7 @@ def _parse_tc_seconds(raw: str) -> Optional[float]:
     return sec if sec >= 0 else None
 
 
-def _ticks_pair_seconds(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+def _ticks_pair_raw(obj: Dict[str, Any]) -> Optional[Tuple[int, int]]:
     raw_s = obj.get("start_ticks") if obj.get("start_ticks") is not None else obj.get("startTicks")
     raw_e = obj.get("end_ticks") if obj.get("end_ticks") is not None else obj.get("endTicks")
     if (
@@ -704,64 +704,141 @@ def _ticks_pair_seconds(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
         return None
     if raw_s < 0 or raw_e <= raw_s:
         return None
-    return round(raw_s / float(TICKS_PER_SECOND), 3), round(raw_e / float(TICKS_PER_SECOND), 3)
+    return raw_s, raw_e
+
+
+def _ticks_pair_seconds(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    raw_pair = _ticks_pair_raw(obj)
+    if raw_pair is None:
+        return None
+    return round(raw_pair[0] / float(TICKS_PER_SECOND), 3), round(raw_pair[1] / float(TICKS_PER_SECOND), 3)
+
+
+def _single_continuous_cover_ticks(
+    tick_pairs: List[Tuple[int, int]],
+    raw_cr: Any,
+) -> bool:
+    if not isinstance(raw_cr, list) or len(raw_cr) != 1 or len(tick_pairs) < 2:
+        return False
+    cr = raw_cr[0]
+    if not isinstance(cr, dict):
+        return False
+    fr = cr.get("first_ref")
+    rc = cr.get("ref_count")
+    if (
+        isinstance(fr, bool)
+        or not isinstance(fr, int)
+        or isinstance(rc, bool)
+        or not isinstance(rc, int)
+        or fr != 0
+        or rc != len(tick_pairs)
+    ):
+        return False
+    cr_ticks = _ticks_pair_raw(cr)
+    return cr_ticks == (tick_pairs[0][0], tick_pairs[-1][1])
+
+
+def _tick_pairs_zero_gap(tick_pairs: List[Tuple[int, int]]) -> bool:
+    if not tick_pairs:
+        return False
+    if len(tick_pairs) == 1:
+        return True
+    running_end = tick_pairs[0][1]
+    for st, et in tick_pairs[1:]:
+        if st < tick_pairs[0][0] or st > running_end:
+            return False
+        if et > running_end:
+            running_end = et
+    return True
 
 
 def _entry_core_seconds(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
-    # 1. Authoritative block/word-level Core ticks take highest precedence
-    direct_ticks = _ticks_pair_seconds(entry)
-    if direct_ticks is not None:
-        return direct_ticks
+    if entry.get("nonContiguousAudio") is True:
+        return None
 
-    # 2. Contiguous refs[] ticks (when present and single-source)
+    # 0. Inspect refs[] first to enforce Core playback_groups() contiguity fail-closed
     raw_refs = entry.get("refs")
-    if isinstance(raw_refs, list) and raw_refs and entry.get("nonContiguousAudio") is not True:
-        ref_pairs: List[Tuple[float, float]] = []
+    refs_bounds: Optional[Tuple[float, float]] = None
+    if isinstance(raw_refs, list) and raw_refs:
+        ref_tick_pairs: List[Tuple[int, int]] = []
         ref_sids: set[str] = set()
         valid_refs = True
-        prev_s = -1.0
+        prev_s = -1
         for r in raw_refs:
             if not isinstance(r, dict):
                 valid_refs = False
                 break
-            rp = _ticks_pair_seconds(r)
+            rp = _ticks_pair_raw(r)
             if rp is None or rp[0] < prev_s:
                 valid_refs = False
                 break
             prev_s = rp[0]
-            ref_pairs.append(rp)
+            ref_tick_pairs.append(rp)
             rsid = str(r.get("source_id") or "").strip()
             if rsid:
                 ref_sids.add(rsid)
-        if valid_refs and ref_pairs and len(ref_sids) <= 1:
-            max_end = max(rp[1] for rp in ref_pairs)
-            if max_end > ref_pairs[0][0]:
-                return ref_pairs[0][0], max_end
+        if valid_refs and ref_tick_pairs:
+            raw_cr = entry.get("continuous_ranges")
+            has_cr = isinstance(raw_cr, list) and len(raw_cr) > 0
+            single_group = (
+                len(ref_sids) <= 1
+                and (
+                    len(ref_tick_pairs) == 1
+                    or _single_continuous_cover_ticks(ref_tick_pairs, raw_cr)
+                    or (not has_cr and _tick_pairs_zero_gap(ref_tick_pairs))
+                )
+            )
+            if not single_group:
+                # Multi-group refs[] card: NEVER collapse unmerged cut gaps into one continuous slice
+                return None
+            max_end = max(rp[1] for rp in ref_tick_pairs)
+            if max_end > ref_tick_pairs[0][0]:
+                refs_bounds = (
+                    round(ref_tick_pairs[0][0] / float(TICKS_PER_SECOND), 3),
+                    round(max_end / float(TICKS_PER_SECOND), 3),
+                )
 
-    # 3. Contiguous audioSegments ticks (wins over coarser startSeconds/endSeconds when present)
+    # 1. Authoritative block/word-level Core ticks take highest precedence on single-group cards
+    direct_ticks = _ticks_pair_seconds(entry)
+    if direct_ticks is not None:
+        return direct_ticks
+
+    # 2. Single-group contiguous refs[] ticks
+    if refs_bounds is not None:
+        return refs_bounds
+
+    # 3. Tick-bearing audioSegments (only when zero-gap contiguous or covered by one continuous_ranges)
     raw_asegs = entry.get("audioSegments")
-    if (
-        isinstance(raw_asegs, list)
-        and raw_asegs
-        and entry.get("nonContiguousAudio") is not True
-    ):
-        seg_pairs: List[Tuple[float, float]] = []
+    if isinstance(raw_asegs, list) and raw_asegs:
+        seg_tick_pairs: List[Tuple[int, int]] = []
         valid_segs = True
-        prev_s = -1.0
+        prev_s = -1
         for seg in raw_asegs:
             if not isinstance(seg, dict):
                 valid_segs = False
                 break
-            sp = _ticks_pair_seconds(seg)
+            sp = _ticks_pair_raw(seg)
             if sp is None or sp[0] < prev_s:
                 valid_segs = False
                 break
             prev_s = sp[0]
-            seg_pairs.append(sp)
-        if valid_segs and seg_pairs:
-            max_end = max(sp[1] for sp in seg_pairs)
-            if max_end > seg_pairs[0][0]:
-                return seg_pairs[0][0], max_end
+            seg_tick_pairs.append(sp)
+        if valid_segs and seg_tick_pairs:
+            raw_cr = entry.get("continuous_ranges")
+            has_cr = isinstance(raw_cr, list) and len(raw_cr) > 0
+            single_seg_group = (
+                len(seg_tick_pairs) == 1
+                or _single_continuous_cover_ticks(seg_tick_pairs, raw_cr)
+                or (not has_cr and _tick_pairs_zero_gap(seg_tick_pairs))
+            )
+            if not single_seg_group:
+                return None
+            max_end = max(sp[1] for sp in seg_tick_pairs)
+            if max_end > seg_tick_pairs[0][0]:
+                return (
+                    round(seg_tick_pairs[0][0] / float(TICKS_PER_SECOND), 3),
+                    round(max_end / float(TICKS_PER_SECOND), 3),
+                )
 
     # 4. Explicit startSeconds / endSeconds
     if entry.get("startSeconds") is not None and entry.get("endSeconds") is not None:
@@ -1136,10 +1213,35 @@ class AudioClipManager:
         info = self.allowlist.get(entry_id)
         if info is None:
             return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Audio entry not in allowlist")
+        padded_info = dict(info)
+        padded_info["audio_mode"] = "padded"
         return self._get_clip_for_info(
             cache_id=entry_id,
             sha_namespace=self.snapshot_sha12,
-            info=info,
+            info=padded_info,
+        )
+
+    def get_exact_clip(
+        self, entry_id: str
+    ) -> Tuple[Optional[Path], str, Dict[str, Any], Optional[Tuple[int, str]]]:
+        """Slice strictly [core_start, core_end] with zero leading/trailing buffer so post-cut words can never bleed."""
+        info = self.allowlist.get(entry_id)
+        if info is None:
+            return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Audio entry not in allowlist")
+        core_start = float(info.get("core_start", info["clip_start"]))
+        core_end = float(info.get("core_end", info["clip_end"]))
+        exact_end = min(core_end, core_start + AUDIO_MAX_CLIP_SECONDS)
+        exact_info = dict(info)
+        exact_info["clip_start"] = round(core_start, 3)
+        exact_info["clip_end"] = round(exact_end, 3)
+        exact_info["core_start"] = round(core_start, 3)
+        exact_info["core_end"] = round(core_end, 3)
+        exact_info["truncated"] = round(exact_end, 3) < round(core_end, 3)
+        exact_info["audio_mode"] = "exact"
+        return self._get_clip_for_info(
+            cache_id=f"{entry_id}__exact",
+            sha_namespace=f"exact:{self.snapshot_sha12}",
+            info=exact_info,
         )
 
     def get_transcript_clip(
@@ -1208,7 +1310,7 @@ class AudioClipManager:
 
         clip_start = float(info["clip_start"])
         clip_end = float(info["clip_end"])
-        dur = max(0.1, round(clip_end - clip_start, 3))
+        dur = max(0.05, round(clip_end - clip_start, 3))
 
         key_material = (
             f"{sha_namespace}|{cache_id}|{resolved_media}|{st.st_size}|{st.st_mtime_ns}|"
@@ -1250,10 +1352,10 @@ class AudioClipManager:
                     "file",
                     "-ss",
                     f"{clip_start:.3f}",
-                    "-t",
-                    f"{dur:.3f}",
                     "-i",
                     str(resolved_media),
+                    "-t",
+                    f"{dur:.3f}",
                     "-vn",
                     "-ac",
                     "1",
@@ -1289,10 +1391,10 @@ class AudioClipManager:
                         "file",
                         "-ss",
                         f"{clip_start:.3f}",
-                        "-t",
-                        f"{dur:.3f}",
                         "-i",
                         str(resolved_media),
+                        "-t",
+                        f"{dur:.3f}",
                         "-vn",
                         "-ac",
                         "1",
@@ -2329,6 +2431,7 @@ def make_handler(
                     clip_path, ctype, info, err = audio_manager.get_transcript_clip(req_src, req_seg_from, req_seg_to)
                 else:
                     req_entry = (qs.get("entry") or [""])[0]
+                    req_mode = (qs.get("mode") or ["padded"])[0].strip().lower()
                     if req_pkg != expected_pkg or not resolved_sha12 or req_ver != resolved_sha12:
                         self._send_json(
                             HTTPStatus.CONFLICT,
@@ -2338,7 +2441,10 @@ def make_handler(
                     if not req_entry or audio_manager is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Audio entry not available"})
                         return
-                    clip_path, ctype, info, err = audio_manager.get_clip(req_entry)
+                    if req_mode == "exact" and hasattr(audio_manager, "get_exact_clip"):
+                        clip_path, ctype, info, err = audio_manager.get_exact_clip(req_entry)
+                    else:
+                        clip_path, ctype, info, err = audio_manager.get_clip(req_entry)
                 if err is not None or clip_path is None:
                     status_code, msg = err if err is not None else (int(HTTPStatus.NOT_FOUND), "Audio clip unavailable")
                     self._send_json(status_code, {"error": msg})
@@ -2360,6 +2466,8 @@ def make_handler(
                     common_headers["X-Core-Start"] = f"{float(info['core_start']):.3f}"
                 if info.get("core_end") is not None:
                     common_headers["X-Core-End"] = f"{float(info['core_end']):.3f}"
+                if info.get("audio_mode"):
+                    common_headers["X-Audio-Mode"] = str(info["audio_mode"])
                 if info.get("truncated"):
                     common_headers["X-Audio-Truncated"] = "1"
 

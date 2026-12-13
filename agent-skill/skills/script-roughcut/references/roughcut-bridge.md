@@ -60,7 +60,7 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 
 1. **`Roughcut / 台本`（`script-roughcut` 默认初稿人机审阅面，兼容“初稿 / 互动审阅页”）**：
    - 使用 `scripts/render_review_page.py --require-roughcut-binding` 渲染（页头醒目呈现 `version_label · 短 draft_id`），由 `scripts/serve_review.py start --project <project_dir>` 以独立后台守护进程托管（脱离 Agent 前台，不卡住对话）：
-     - 传入 `--project <project_dir>`（或 `--media-map`）即可通过白名单只读 `/api/audio` 按需切片，支持段级与划词选区原声试听；优先透传块级与字级 `start_ticks / end_ticks`（高于粗糙 `stamp` 与整段边界），默认严格按精确剪点区间试听（并保留进度条前后 2 秒缓冲与一键切换 `+前后2s` 核听），避免字级裁切后播放器仍播废字（离线单文件 `file://` 自动隐藏试听按钮，零报错）；
+     - 传入 `--project <project_dir>`（或 `--media-map`）即可通过白名单只读 `/api/audio` 按需切片，支持段级与划词选区原声试听；优先透传块级与字级 `start_ticks / end_ticks`（含单组 `refs` / `continuous_ranges` 与连续 `audioSegments` 精确 ticks，多段非连续 `refs` 严格按 Core `playback_groups()` 语义保真禁拼，绝不播回已剪掉的中间停顿）；默认向 `/api/audio` 请求 `&mode=exact` 物理精确切片（音频文件严格止于精确出点，杜绝浏览器事件延迟导致废字外泄），同时保留进度条前后 2 秒缓冲与一键切换 `+前后2s` 核听（离线单文件 `file://` 自动隐藏试听按钮，零报错）；
      - 零草稿态实时自动保存与跨段批注（每条批注可带可选 `endEntryId` / `entryIds` / `rangeLabel` 与可选状态，删除后支持撤销，并在导入/加载历史存档旧 `drafts` 时提供一键转存为正式批注）；
      - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 与 `/download/transcripts` 一键下载脱敏离线 HTML（零令牌、零本机绝对路径、沿用友好文件名）供终稿精剪对照；
      - **独立伴生「全部同期声」页（`/transcripts`）**：通过 `scripts/render_transcripts_page.py` 只读调用官方 CLI（`project-open`、`content-draft-read`、`readable-transcript-read`、`transcript-page`）渲染并随 `--transcripts-html` 托管（强校验 `package_id`、`draft_id` 与 `draft_content_hash` 一致性，热切新版不继承旧伴生页，旧标签页打开返回 HTTP 409 刷新提示）；支持跨素材搜索、采用状态筛选（已采用 / 部分采用 / 未采用）、段/选区级只读试听（`/api/audio?kind=transcript`，仅真实台词被截断时标记 `X-Audio-Truncated: 1`），以及按钮复制与原生 `Cmd/Ctrl+C` 自动附带精确 Core 定位坐标；台本页支持“先粘贴同期声再划选台本句”的纯本地预览附引用流（失焦不丢目标、未点击确认前不提前写盘/POST）。

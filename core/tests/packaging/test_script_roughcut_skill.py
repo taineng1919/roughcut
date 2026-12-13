@@ -2895,8 +2895,21 @@ def test_serve_review_real_ffmpeg_audio_audition_e2e(tmp_path: Path) -> None:
         )
         with urllib.request.urlopen(req, timeout=15) as r_aud:
             assert r_aud.status == 206
+            assert r_aud.headers.get("X-Audio-Mode") == "padded"
             chunk = r_aud.read()
             assert len(chunk) == 32
+
+        # Exact-cut mode (&mode=exact) returns strict [core_start, core_end] with zero trailing pad!
+        req_exact = urllib.request.Request(
+            f"{origin}/api/audio?entry=S01-001&package_id=pkg-ff-e2e&v={sha12}&mode=exact",
+            headers={"Range": "bytes=0-31"},
+        )
+        with urllib.request.urlopen(req_exact, timeout=15) as r_ex:
+            assert r_ex.status == 206
+            assert r_ex.headers.get("X-Audio-Mode") == "exact"
+            assert r_ex.headers.get("X-Clip-Start") == r_ex.headers.get("X-Core-Start")
+            assert r_ex.headers.get("X-Clip-End") == r_ex.headers.get("X-Core-End")
+            assert len(r_ex.read()) == 32
         srv_ff = _load_module("serve_review_ff_e2e_check", SERVE_SCRIPT)
         cache_dir = reg / "audio_cache" / srv_ff._stable_id_slug("sess_ff_e2e", "default")
         cache_files = [f for f in cache_dir.rglob("*") if f.is_file()]
@@ -5251,11 +5264,69 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
     leg_emb = srv_mod._extract_embedded_data_from_bytes(leg_out.read_bytes(), str(leg_out))
     assert "avMode" not in leg_emb["entries"][0]
 
-    # 5. serve_review.py _entry_core_seconds & _build_audio_allowlist prioritize exact ticks & emit core_start/core_end
+    # 5. serve_review.py _entry_core_seconds, Core playback_groups contiguity, & physical exact vs padded audio slicing
     fake_media = tmp_path / "src01.wav"
     fake_media.write_bytes(b"RIFF")
     src_cat = {"by_source_id": {"src_01": {"media_path": fake_media, "is_copied": False, "project_root": None}}, "by_display_name": {}, "by_basename": {}}
-    # Test even raw un-normalized entry with conflicting stale startSeconds vs exact start_ticks
+    # Multi-ref card with an unmerged >0.5s cut gap MUST fail-closed (never play back cut-out gap)
+    gap_refs_entry = {
+        "id": "E_MULTI_GAP",
+        "chapter": "01",
+        "type": "同期声",
+        "draftBlockId": "blk_gap",
+        "source_id": "src_01",
+        "text": "前句后句",
+        "stamp": "00:04.00–00:11.00",
+        "startSeconds": 4.0,
+        "endSeconds": 11.0,
+        "refs": [
+            {"source_id": "src_01", "segment_id": "seg_a", "start_ticks": 480_000, "end_ticks": 720_000},   # 4.0..6.0
+            {"source_id": "src_01", "segment_id": "seg_b", "start_ticks": 1_020_000, "end_ticks": 1_320_000},  # 8.5..11.0 (2.5s cut gap!)
+        ],
+    }
+    # Multi-ref card explicitly merged by Core continuous_ranges IS one continuous playback clip
+    merged_refs_entry = {
+        "id": "E_MULTI_MERGED",
+        "chapter": "01",
+        "type": "同期声",
+        "draftBlockId": "blk_merged",
+        "source_id": "src_01",
+        "text": "连续合并句",
+        "refs": [
+            {"source_id": "src_01", "segment_id": "seg_c", "start_ticks": 480_000, "end_ticks": 600_000},  # 4.0..5.0
+            {"source_id": "src_01", "segment_id": "seg_d", "start_ticks": 648_000, "end_ticks": 780_000},  # 5.4..6.5 (0.4s merged by Core)
+        ],
+        "continuous_ranges": [
+            {"first_ref": 0, "ref_count": 2, "start_ticks": 480_000, "end_ticks": 780_000},
+        ],
+    }
+    # Tick-bearing audioSegments with an unmerged cut gap (no card ticks, no continuous_ranges) MUST also fail-closed
+    gap_aseg_entry = {
+        "id": "E_ASEG_GAP",
+        "chapter": "01",
+        "type": "同期声",
+        "draftBlockId": "blk_aseg_gap",
+        "source_id": "src_01",
+        "text": "拆段句",
+        "stamp": "00:01.00–00:09.00",
+        "audioSegments": [
+            {"start_ticks": 120_000, "end_ticks": 360_000, "text": "拆"},   # 1.0..3.0
+            {"start_ticks": 720_000, "end_ticks": 1_080_000, "text": "段句"},  # 6.0..9.0 (3.0s cut gap!)
+        ],
+    }
+    contiguity_doc = _sample_review_data(package_id="pkg-contig", draft_id="draft_contig", version_label="V2")
+    contiguity_doc["entries"] = [copy.deepcopy(gap_refs_entry), copy.deepcopy(merged_refs_entry), copy.deepcopy(gap_aseg_entry)]
+    norm_contig = ren_mod.normalize_and_validate(contiguity_doc, require_roughcut_binding=True)
+    ne_gap, ne_merged, ne_aseg_gap = norm_contig["entries"]
+    assert ne_gap["nonContiguousAudio"] is True
+    assert "start_ticks" not in ne_gap and "end_ticks" not in ne_gap
+    assert ne_gap["exactSeconds"] == 4.5  # 2.0s + 2.5s (excludes cut-out 2.5s middle gap!)
+    assert ne_merged.get("nonContiguousAudio") is not True
+    assert ne_merged["start_ticks"] == 480_000 and ne_merged["end_ticks"] == 780_000
+    assert ne_merged["exactSeconds"] == 2.5
+    assert ne_aseg_gap["nonContiguousAudio"] is True
+
+    # Test raw un-normalized entries in serve_review.py directly (even when caller forgot nonContiguousAudio!)
     raw_conflict_data = {
         "entries": [
             {
@@ -5275,6 +5346,9 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
                 "start_ticks": 1_200_000,   # 10.0s
                 "end_ticks": 22_500_000,    # 187.5s -> clip [8.0..188.0], core_end 187.5 <= 188.0 -> NOT truncated!
             },
+            copy.deepcopy(gap_refs_entry),
+            copy.deepcopy(merged_refs_entry),
+            copy.deepcopy(gap_aseg_entry),
         ]
     }
     allow = srv_mod._build_audio_allowlist(raw_conflict_data, src_cat)
@@ -5286,11 +5360,176 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
     assert allow["E_PAD_BOUNDARY"]["core_end"] == 187.5
     assert allow["E_PAD_BOUNDARY"]["clip_end"] == 188.0
     assert allow["E_PAD_BOUNDARY"]["truncated"] is False
+    assert "E_MULTI_GAP" not in allow
+    assert "E_ASEG_GAP" not in allow
+    assert allow["E_MULTI_MERGED"]["core_start"] == 4.0 and allow["E_MULTI_MERGED"]["core_end"] == 6.5
 
-    # 6. render_transcripts_page.py fallback coverage honors start_ticks/end_ticks
-    _, _, fb_intervals = tr_mod._build_draft_coverage_index(None, embedded)
-    assert (1_500_000, 1_800_000) in [(a, b) for a, b, _ in fb_intervals["src_01"]]
-    assert (2_640_000, 3_240_000) in [(a, b) for a, b, _ in fb_intervals["src_01"]]
+    # Verify AudioClipManager.get_exact_clip computes strict [core_start, core_end] with zero trailing buffer
+    captured_exact: Dict[str, Any] = {}
+    mgr_probe = srv_mod.AudioClipManager(
+        allowlist=allow,
+        ffmpeg_path="/usr/bin/ffmpeg",
+        cache_dir=tmp_path / "ac_probe",
+        session_cache_dir=tmp_path / "ac_probe",
+        snapshot_sha12="abc123def456",
+        package_id="pkg-exact-probe",
+    )
+    def _fake_extract_exact(*, cache_id, sha_namespace, info):
+        captured_exact["cache_id"] = cache_id
+        captured_exact["info"] = info
+        return fake_media, "audio/mp4", info, None
+    mgr_probe._get_clip_for_info = _fake_extract_exact  # type: ignore[method-assign]
+    _, _, ex_info, ex_err = mgr_probe.get_exact_clip("E_TICKS")
+    assert ex_err is None
+    assert ex_info["audio_mode"] == "exact"
+    assert ex_info["clip_start"] == 12.5 and ex_info["clip_end"] == 17.5
+    assert ex_info["core_start"] == 12.5 and ex_info["core_end"] == 17.5
+    assert ex_info["truncated"] is False
+
+    # 6. render_transcripts_page.py --input --review-data end-to-end adoption accuracy:
+    # Narrowed card-level start_ticks/end_ticks MUST win over stale audioSegments seconds,
+    # and multi-ref cards MUST NOT mark cut-out middle gaps as adopted!
+    tr_input_payload = {
+        "package_id": "pkg-tr-fb",
+        "title": "伴生页精确回退测试",
+        "version": "V2｜全部同期声",
+        "version_label": "V2",
+        "draft_id": "draft_tr_fb",
+        "draft_content_hash": "b" * 64,
+        "view_hash": "c" * 64,
+        "project_revision": 3,
+        "sources": [
+            {
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "display_name": "01_现场",
+                "original_file": "A机/C0001.MP4",
+                "duration_sec": 40.0,
+            }
+        ],
+        "paragraphs": [
+            {
+                "paragraph_id": "p_pre",
+                "display_number": "P001",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "开头废字已被裁掉。",
+                "start_ticks": 1_200_000,
+                "end_ticks": 1_440_000,
+                "segments": [{"segment_id": "seg_pre", "start_ticks": 1_200_000, "end_ticks": 1_440_000, "text": "开头废字已被裁掉。"}],
+            },
+            {
+                "paragraph_id": "p_core",
+                "display_number": "P002",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "精确裁切保留的核心句。",
+                "start_ticks": 1_500_000,
+                "end_ticks": 2_100_000,
+                "segments": [{"segment_id": "seg_core", "start_ticks": 1_500_000, "end_ticks": 2_100_000, "text": "精确裁切保留的核心句。"}],
+            },
+            {
+                "paragraph_id": "p_post",
+                "display_number": "P003",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "尾部废字也已裁掉。",
+                "start_ticks": 2_160_000,
+                "end_ticks": 2_400_000,
+                "segments": [{"segment_id": "seg_post", "start_ticks": 2_160_000, "end_ticks": 2_400_000, "text": "尾部废字也已裁掉。"}],
+            },
+            {
+                "paragraph_id": "p_ref1",
+                "display_number": "P004",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "多引用前句。",
+                "start_ticks": 2_640_000,
+                "end_ticks": 2_880_000,
+                "segments": [{"segment_id": "seg_r1", "start_ticks": 2_640_000, "end_ticks": 2_880_000, "text": "多引用前句。"}],
+            },
+            {
+                "paragraph_id": "p_gap",
+                "display_number": "P005",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "中间被剪掉的停顿废话。",
+                "start_ticks": 3_000_000,
+                "end_ticks": 3_240_000,
+                "segments": [{"segment_id": "seg_gap", "start_ticks": 3_000_000, "end_ticks": 3_240_000, "text": "中间被剪掉的停顿废话。"}],
+            },
+            {
+                "paragraph_id": "p_ref2",
+                "display_number": "P006",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "多引用后句。",
+                "start_ticks": 3_360_000,
+                "end_ticks": 3_600_000,
+                "segments": [{"segment_id": "seg_r2", "start_ticks": 3_360_000, "end_ticks": 3_600_000, "text": "多引用后句。"}],
+            },
+        ],
+    }
+    tr_review_data = _sample_review_data(package_id="pkg-tr-fb", draft_id="draft_tr_fb", version_label="V2")
+    tr_review_data["draft_content_hash"] = "b" * 64
+    tr_review_data["entries"] = [
+        {
+            "id": "S01-001",
+            "chapter": "01",
+            "type": "同期声",
+            "draftBlockId": "blk_narrowed",
+            "source_id": "src_01",
+            "text": "精确裁切保留的核心句。",
+            # Stale coarse seconds on audioSegments (10.0s..20.0s) MUST NOT override narrowed card ticks (12.5s..17.5s)!
+            "audioSegments": [{"startSeconds": 10.0, "endSeconds": 20.0, "text": "旧整段"}],
+            "start_ticks": 1_500_000,
+            "end_ticks": 2_100_000,
+        },
+        {
+            "id": "S01-002",
+            "chapter": "01",
+            "type": "同期声",
+            "draftBlockId": "blk_multiref",
+            "source_id": "src_01",
+            "text": "多引用前句。多引用后句。",
+            "refs": [
+                {"source_id": "src_01", "segment_id": "seg_r1", "start_ticks": 2_640_000, "end_ticks": 2_880_000},
+                {"source_id": "src_01", "segment_id": "seg_r2", "start_ticks": 3_360_000, "end_ticks": 3_600_000},
+            ],
+        },
+    ]
+    tr_in_file = tmp_path / "tr_fb_in.json"
+    tr_rd_file = tmp_path / "tr_fb_rd.json"
+    tr_out_html = tmp_path / "tr_fb_out.html"
+    tr_in_file.write_text(json.dumps(tr_input_payload, ensure_ascii=False), encoding="utf-8")
+    tr_rd_file.write_text(json.dumps(tr_review_data, ensure_ascii=False), encoding="utf-8")
+    tr_res = _run_py(
+        RENDER_TRANSCRIPTS_SCRIPT,
+        "--input", str(tr_in_file),
+        "--review-data", str(tr_rd_file),
+        "--output", str(tr_out_html),
+    )
+    assert tr_res.returncode == 0, tr_res.stderr
+    tr_emb = srv_mod._extract_embedded_data_from_bytes(tr_out_html.read_bytes(), str(tr_out_html))
+    by_pid = {p["paragraph_id"]: p["adoption_status"] for p in tr_emb["paragraphs"]}
+    assert by_pid["p_pre"] == "unadopted"
+    assert by_pid["p_core"] == "adopted"
+    assert by_pid["p_post"] == "unadopted"
+    assert by_pid["p_ref1"] == "adopted"
+    assert by_pid["p_gap"] == "unadopted"
+    assert by_pid["p_ref2"] == "adopted"
 
     # 7. review_app.js Node VM: rhythm bar, avMode filtering, legacy zero-footprint, exact-ticks WYSIWYG player & +前后2s toggle
     node_bin = shutil.which("node")
@@ -5356,7 +5595,7 @@ function createHarness(DATA, { audioEnabled = true } = {}) {
     this.load = () => {};
     this.play = () => { this.paused = false; this.playCalls.push(this.currentTime); return Promise.resolve(); };
     this.pause = () => { this.paused = true; this.pauseCalls += 1; };
-    this.emit = ev => { for (const fn of (this.listeners[ev] || [])) fn(); };
+    this.emit = ev => { if (ev === 'ended') this.paused = true; for (const fn of (this.listeners[ev] || [])) fn(); };
     audioInstances.push(this);
   }
   const fetchMock = async url => {
@@ -5468,12 +5707,37 @@ function createHarness(DATA, { audioEnabled = true } = {}) {
     throw new Error('Toggling active avMode chip off did not restore all entries');
   }
 
-  // Verify resolveEntryClipBounds prioritizes start_ticks/end_ticks (12.5..17.5) over stale startSeconds (10..20)
+  // Verify resolveEntryClipBounds prioritizes start_ticks/end_ticks (12.5..17.5) over stale startSeconds (10..20),
+  // rejects multi-ref cards with unmerged cut gaps, and accepts explicit Core continuous_ranges merges!
   const b = hRich.helper.resolveEntryClipBounds({
     type: '同期声', stamp: '00:10.00–00:20.00', startSeconds: 10, endSeconds: 20, start_ticks: 1500000, end_ticks: 2100000,
   });
-  if (!b || b.coreStart !== 12.5 || b.coreEnd !== 17.5 || b.start !== 10.5 || b.end !== 19.5 || !b.hasPad || !b.fromTicks) {
+  if (!b || b.coreStart !== 12.5 || b.coreEnd !== 17.5 || b.exactEnd !== 17.5 || b.start !== 10.5 || b.end !== 19.5 || !b.hasPad || !b.fromTicks) {
     throw new Error('resolveEntryClipBounds did not prioritize exact ticks: ' + JSON.stringify(b));
+  }
+  const bGap = hRich.helper.resolveEntryClipBounds({
+    type: '同期声',
+    stamp: '00:04.00–00:11.00',
+    startSeconds: 4.0,
+    endSeconds: 11.0,
+    refs: [
+      { source_id: 'src_01', start_ticks: 480000, end_ticks: 720000 },
+      { source_id: 'src_01', start_ticks: 1020000, end_ticks: 1320000 },
+    ],
+  });
+  if (bGap !== null) {
+    throw new Error('resolveEntryClipBounds must refuse multi-ref card with unmerged cut gap, got: ' + JSON.stringify(bGap));
+  }
+  const bMerged = hRich.helper.resolveEntryClipBounds({
+    type: '同期声',
+    refs: [
+      { source_id: 'src_01', start_ticks: 480000, end_ticks: 600000 },
+      { source_id: 'src_01', start_ticks: 648000, end_ticks: 780000 },
+    ],
+    continuous_ranges: [{ first_ref: 0, ref_count: 2, start_ticks: 480000, end_ticks: 780000 }],
+  });
+  if (!bMerged || bMerged.coreStart !== 4.0 || bMerged.coreEnd !== 6.5) {
+    throw new Error('resolveEntryClipBounds must allow Core continuous_ranges single group: ' + JSON.stringify(bMerged));
   }
 
   // Verify resolveSelectionAudioRange prioritizes audioSegments[].start_ticks/end_ticks over stale startSeconds!
@@ -5494,39 +5758,47 @@ function createHarness(DATA, { audioEnabled = true } = {}) {
     throw new Error('resolveSelectionAudioRange did not prioritize segment ticks: ' + JSON.stringify(selRes));
   }
 
-  // Verify WYSIWYG player starts at exact coreStart (offset 2.0s in [10.5..19.5] clip) and pauses at exact coreEnd (offset 7.0s = 17.5s)!
+  // Verify WYSIWYG default player fetches physical exact slice (&mode=exact, mediaOrigin=12.5s -> offset 0.0s)
+  // and stops cleanly on physical EOF (ended), preventing any post-cut audio from bleeding!
   hRich.elements.get('script').dispatch('click', {
     target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
   });
   const aud = hRich.audioInstances[0];
-  if (!aud || aud.playCalls.length !== 1 || Math.abs(aud.playCalls[0] - 2.0) > 0.01) {
-    throw new Error('Player must start at exact coreStart offset 2.0s (skipping leading 2s trimmed junk), got: ' + JSON.stringify(aud && aud.playCalls));
+  if (!aud || !aud.src.includes('&mode=exact')) {
+    throw new Error('Default exact-cut playback must request physical &mode=exact slice, got src: ' + (aud && aud.src));
   }
-  // Simulate timeupdate reaching 17.48s (offset 6.98s, within 0.03s of coreEnd 17.5s) -> MUST auto-pause BEFORE trailing 2s junk!
-  aud.currentTime = 6.98;
-  aud.emit('timeupdate');
-  if (!aud.paused || aud.pauseCalls < 1) {
-    throw new Error('Player did not pause at exact coreEnd 17.5s (would leak trailing trimmed words!)');
+  if (aud.playCalls.length !== 1 || Math.abs(aud.playCalls[0] - 0.0) > 0.01) {
+    throw new Error('Exact-mode slice starts at 0.0s (= coreStart 12.5s), got playCalls: ' + JSON.stringify(aud && aud.playCalls));
+  }
+  // Natural EOF at exact slice end stops playback cleanly
+  aud.currentTime = 5.0;
+  aud.emit('ended');
+  if (!aud.paused) {
+    throw new Error('Exact-mode playback did not stop cleanly on ended');
   }
 
-  // Clicking [data-togglepad] expands playback to full ±2s context [10.5..19.5] -> starts at offset 0.0s!
+  // Clicking [data-togglepad] switches to padded ±2s slice (no mode=exact, mediaOrigin=10.5s) -> plays from 0.0s (10.5s) through 18.5s to 19.5s!
   hRich.elements.get('script').dispatch('click', {
     target: { closest: sel => (sel === '[data-togglepad]' ? { dataset: { togglepad: 'S01-002' } } : null) },
   });
   hRich.elements.get('script').dispatch('click', {
     target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
   });
-  // When in pad mode and pos was at 17.5s (inside [10.5..19.5]), advancing to 18.5s (offset 8.0s) MUST keep playing!
+  if (aud.src.includes('mode=exact')) {
+    throw new Error('Pad mode (+前后2s) must switch away from mode=exact to padded clip URL, got src: ' + aud.src);
+  }
+  if (aud.playCalls.length !== 2 || Math.abs(aud.playCalls[1] - 0.0) > 0.01) {
+    throw new Error('Pad mode (+前后2s) when toggled while paused should start at 0.0s (10.5s leading pad), got: ' + JSON.stringify(aud.playCalls));
+  }
   aud.currentTime = 8.0;
   aud.emit('timeupdate');
   if (aud.paused) {
     throw new Error('Pad mode (+前后2s) should allow playing through 18.5s inside [10.5..19.5]');
   }
-  // Reaching 19.48s (offset 8.98s) pauses at padded end 19.5s
-  aud.currentTime = 8.98;
-  aud.emit('timeupdate');
+  aud.currentTime = 9.0;
+  aud.emit('ended');
   if (!aud.paused) {
-    throw new Error('Pad mode did not stop at padded clip end 19.5s');
+    throw new Error('Pad mode did not stop cleanly on ended');
   }
 
   console.log('TAIBEN_V2_AV_TICKS_OK');

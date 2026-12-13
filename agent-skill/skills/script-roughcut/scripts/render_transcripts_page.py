@@ -566,7 +566,25 @@ def _build_draft_coverage_index(
         seg_intervals = {k: _merge_intervals(v) for k, v in seg_intervals_raw.items()}
         return seg_intervals, seg_users, fallback_src_intervals
 
-    # Fallback ONLY for --input mode without a bound Core Draft
+    # Fallback ONLY for --input mode without a bound Core Draft.
+    # Precedence matches render_review_page.py / serve_review.py so stale audioSegments seconds
+    # NEVER override narrowed card-level exact ticks, and multi-ref cards never collapse cut gaps.
+    def _valid_ticks(obj: Any) -> Optional[Tuple[int, int]]:
+        if not isinstance(obj, dict):
+            return None
+        raw_s = obj.get("start_ticks") if obj.get("start_ticks") is not None else obj.get("startTicks")
+        raw_e = obj.get("end_ticks") if obj.get("end_ticks") is not None else obj.get("endTicks")
+        if (
+            isinstance(raw_s, int)
+            and not isinstance(raw_s, bool)
+            and isinstance(raw_e, int)
+            and not isinstance(raw_e, bool)
+            and raw_s >= 0
+            and raw_e > raw_s
+        ):
+            return raw_s, raw_e
+        return None
+
     for ve in voice_entries:
         raw_e = ve["_raw"]
         sid = str(raw_e.get("source_id") or "").strip()
@@ -577,60 +595,61 @@ def _build_draft_coverage_index(
             "chapterTitle": ve["chapterTitle"],
         }
         refs = raw_e.get("refs")
-        added_from_refs = False
+        ref_intervals: List[Tuple[str, int, int]] = []
         if isinstance(refs, list) and refs:
             for ref in refs:
                 if not isinstance(ref, dict):
                     continue
                 ref_sid = str(ref.get("source_id") or "").strip() or sid
-                if not ref_sid:
-                    continue
-                if (
-                    isinstance(ref.get("start_ticks"), int)
-                    and not isinstance(ref.get("start_ticks"), bool)
-                    and isinstance(ref.get("end_ticks"), int)
-                    and not isinstance(ref.get("end_ticks"), bool)
-                ):
-                    st = int(ref["start_ticks"])
-                    et = int(ref["end_ticks"])
-                    if et > st:
-                        fallback_src_intervals.setdefault(ref_sid, []).append((st, et, meta))
-                        added_from_refs = True
-        if added_from_refs:
+                rt = _valid_ticks(ref)
+                if ref_sid and rt is not None:
+                    ref_intervals.append((ref_sid, rt[0], rt[1]))
+
+        # Priority 1: Multi-ref cards (emit each exact ref interval; never collapse cut-out gaps)
+        if len(ref_intervals) > 1:
+            for ref_sid, st, et in ref_intervals:
+                fallback_src_intervals.setdefault(ref_sid, []).append((st, et, meta))
             continue
+
+        # Priority 2: Authoritative card-level start_ticks/end_ticks (overrides stale audioSegments seconds)
+        card_ticks = _valid_ticks(raw_e)
+        if sid and card_ticks is not None:
+            fallback_src_intervals.setdefault(sid, []).append((card_ticks[0], card_ticks[1], meta))
+            continue
+
+        # Priority 3: Single-ref refs[] ticks
+        if len(ref_intervals) == 1:
+            ref_sid, st, et = ref_intervals[0]
+            fallback_src_intervals.setdefault(ref_sid, []).append((st, et, meta))
+            continue
+
         if not sid:
             continue
+
+        # Priority 4: Tick-bearing audioSegments (only entries carrying integer ticks)
         asegs = raw_e.get("audioSegments")
+        aseg_tick_intervals: List[Tuple[int, int]] = []
         if isinstance(asegs, list) and asegs:
             for aseg in asegs:
-                if not isinstance(aseg, dict):
-                    continue
-                if (
-                    isinstance(aseg.get("start_ticks"), int)
-                    and not isinstance(aseg.get("start_ticks"), bool)
-                    and isinstance(aseg.get("end_ticks"), int)
-                    and not isinstance(aseg.get("end_ticks"), bool)
-                ):
-                    st = int(aseg["start_ticks"])
-                    et = int(aseg["end_ticks"])
-                    if et > st:
-                        fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
-                elif aseg.get("startSeconds") is not None and aseg.get("endSeconds") is not None:
+                at = _valid_ticks(aseg)
+                if at is not None:
+                    aseg_tick_intervals.append(at)
+        if aseg_tick_intervals:
+            for st, et in aseg_tick_intervals:
+                fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
+            continue
+
+        # Priority 5: Legacy seconds-only fallback (only when NO ticks exist anywhere on the card)
+        added_aseg_sec = False
+        if isinstance(asegs, list) and asegs:
+            for aseg in asegs:
+                if isinstance(aseg, dict) and aseg.get("startSeconds") is not None and aseg.get("endSeconds") is not None:
                     st = _sec_to_ticks(float(aseg["startSeconds"]))
                     et = _sec_to_ticks(float(aseg["endSeconds"]))
                     if et > st:
                         fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
-        elif (
-            isinstance(raw_e.get("start_ticks"), int)
-            and not isinstance(raw_e.get("start_ticks"), bool)
-            and isinstance(raw_e.get("end_ticks"), int)
-            and not isinstance(raw_e.get("end_ticks"), bool)
-        ):
-            st = int(raw_e["start_ticks"])
-            et = int(raw_e["end_ticks"])
-            if et > st:
-                fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
-        elif raw_e.get("startSeconds") is not None and raw_e.get("endSeconds") is not None:
+                        added_aseg_sec = True
+        if not added_aseg_sec and raw_e.get("startSeconds") is not None and raw_e.get("endSeconds") is not None:
             st = _sec_to_ticks(float(raw_e["startSeconds"]))
             et = _sec_to_ticks(float(raw_e["endSeconds"]))
             if et > st:
