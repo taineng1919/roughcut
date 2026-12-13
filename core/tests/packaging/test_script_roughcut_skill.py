@@ -5364,7 +5364,22 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
     assert "E_ASEG_GAP" not in allow
     assert allow["E_MULTI_MERGED"]["core_start"] == 4.0 and allow["E_MULTI_MERGED"]["core_end"] == 6.5
 
-    # Verify AudioClipManager.get_exact_clip computes strict [core_start, core_end] with zero trailing buffer
+    # Out-of-order raw refs[] MUST fail-closed (never fall through to coarse startSeconds/stamp)
+    out_of_order_entry = {
+        "id": "E_OUT_OF_ORDER",
+        "type": "同期声",
+        "source_id": "src_01",
+        "startSeconds": 1.0,
+        "endSeconds": 4.0,
+        "refs": [
+            {"source_id": "src_01", "start_ticks": 360_000, "end_ticks": 480_000},  # 3.0..4.0
+            {"source_id": "src_01", "start_ticks": 120_000, "end_ticks": 240_000},  # 1.0..2.0 (reversed!)
+        ],
+    }
+    assert srv_mod._entry_core_seconds(out_of_order_entry) is None
+
+    # Verify AudioClipManager.get_exact_clip computes strict [core_start, core_end] with zero trailing buffer,
+    # AND on real FFmpeg an ultra-short 30ms exact cut (4.000..4.030s) produces exact 30ms PCM (720 frames @ 24kHz), NOT 50ms!
     captured_exact: Dict[str, Any] = {}
     mgr_probe = srv_mod.AudioClipManager(
         allowlist=allow,
@@ -5385,6 +5400,44 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
     assert ex_info["clip_start"] == 12.5 and ex_info["clip_end"] == 17.5
     assert ex_info["core_start"] == 12.5 and ex_info["core_end"] == 17.5
     assert ex_info["truncated"] is False
+
+    real_ffmpeg = shutil.which("ffmpeg")
+    if real_ffmpeg:
+        import wave
+
+        real_wav = tmp_path / "short_src.wav"
+        with wave.open(str(real_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * (24000 * 6))
+        short_allow = {
+            "E_30MS": {
+                "media_path": real_wav,
+                "is_copied": False,
+                "project_root": None,
+                "clip_start": 2.0,
+                "clip_end": 6.03,
+                "core_start": 4.0,
+                "core_end": 4.03,  # exact 30ms!
+                "truncated": False,
+            }
+        }
+        mgr_short = srv_mod.AudioClipManager(
+            allowlist=short_allow,
+            ffmpeg_path=real_ffmpeg,
+            cache_dir=tmp_path / "ac_short",
+            session_cache_dir=tmp_path / "ac_short",
+            snapshot_sha12="short1234567",
+            package_id="pkg-short-30ms",
+        )
+        short_clip, short_ctype, short_info, short_err = mgr_short.get_exact_clip("E_30MS")
+        assert short_err is None and short_clip is not None
+        assert short_ctype == "audio/wav"
+        assert short_info["clip_start"] == 4.0 and short_info["clip_end"] == 4.03
+        with wave.open(str(short_clip), "rb") as out_wf:
+            out_dur = out_wf.getnframes() / float(out_wf.getframerate())
+            assert abs(out_dur - 0.030) <= 0.002, f"Expected exact 30ms WAV, got {out_dur:.4f}s ({out_wf.getnframes()} frames)"
 
     # 6. render_transcripts_page.py --input --review-data end-to-end adoption accuracy:
     # Narrowed card-level start_ticks/end_ticks MUST win over stale audioSegments seconds,
@@ -5480,6 +5533,30 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
                 "end_ticks": 3_600_000,
                 "segments": [{"segment_id": "seg_r2", "start_ticks": 3_360_000, "end_ticks": 3_600_000, "text": "多引用后句。"}],
             },
+            {
+                "paragraph_id": "p_mix_ticks",
+                "display_number": "P007",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "混合段一（ticks）。",
+                "start_ticks": 3_720_000,
+                "end_ticks": 3_960_000,
+                "segments": [{"segment_id": "seg_m1", "start_ticks": 3_720_000, "end_ticks": 3_960_000, "text": "混合段一（ticks）。"}],
+            },
+            {
+                "paragraph_id": "p_mix_sec",
+                "display_number": "P008",
+                "source_id": "src_01",
+                "transcript_version_id": "tv_01",
+                "source_display_name": "01_现场",
+                "speaker": "主人公",
+                "text": "混合段二（旧秒数）。",
+                "start_ticks": 4_080_000,
+                "end_ticks": 4_320_000,
+                "segments": [{"segment_id": "seg_m2", "start_ticks": 4_080_000, "end_ticks": 4_320_000, "text": "混合段二（旧秒数）。"}],
+            },
         ],
     }
     tr_review_data = _sample_review_data(package_id="pkg-tr-fb", draft_id="draft_tr_fb", version_label="V2")
@@ -5509,6 +5586,19 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
                 {"source_id": "src_01", "segment_id": "seg_r2", "start_ticks": 3_360_000, "end_ticks": 3_600_000},
             ],
         },
+        {
+            "id": "S01-003",
+            "chapter": "01",
+            "type": "同期声",
+            "draftBlockId": "blk_mixed_aseg",
+            "source_id": "src_01",
+            "text": "混合段一（ticks）。混合段二（旧秒数）。",
+            # Mixed audioSegments (1st ticks, 2nd legacy seconds) without card-level bounds MUST retain BOTH segments!
+            "audioSegments": [
+                {"start_ticks": 3_720_000, "end_ticks": 3_960_000, "text": "混合段一（ticks）。"},
+                {"startSeconds": 34.0, "endSeconds": 36.0, "text": "混合段二（旧秒数）。"},
+            ],
+        },
     ]
     tr_in_file = tmp_path / "tr_fb_in.json"
     tr_rd_file = tmp_path / "tr_fb_rd.json"
@@ -5530,6 +5620,8 @@ def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_pa
     assert by_pid["p_ref1"] == "adopted"
     assert by_pid["p_gap"] == "unadopted"
     assert by_pid["p_ref2"] == "adopted"
+    assert by_pid["p_mix_ticks"] == "adopted"
+    assert by_pid["p_mix_sec"] == "adopted"
 
     # 7. review_app.js Node VM: rhythm bar, avMode filtering, legacy zero-footprint, exact-ticks WYSIWYG player & +前后2s toggle
     node_bin = shutil.which("node")
@@ -5541,7 +5633,7 @@ const fs = require('fs');
 const vm = require('vm');
 const appSrc = fs.readFileSync(process.argv[1], 'utf8');
 
-function createHarness(DATA, { audioEnabled = true } = {}) {
+function createHarness(DATA, { audioEnabled = true, initialReadyState = 4 } = {}) {
   const elements = new Map();
   const audioInstances = [];
   function makeEl(id) {
@@ -5584,18 +5676,21 @@ function createHarness(DATA, { audioEnabled = true } = {}) {
   function FakeAudio() {
     this.dataset = {};
     this.src = '';
-    this.readyState = 4;
+    this.readyState = initialReadyState;
     this.currentTime = 0;
     this.paused = true;
     this.listeners = {};
     this.playCalls = [];
+    this.playUrls = [];
     this.pauseCalls = 0;
     this.addEventListener = (ev, fn) => { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
-    this.removeEventListener = () => {};
+    this.removeEventListener = (ev, fn) => {
+      if (this.listeners[ev]) this.listeners[ev] = this.listeners[ev].filter(x => x !== fn);
+    };
     this.load = () => {};
-    this.play = () => { this.paused = false; this.playCalls.push(this.currentTime); return Promise.resolve(); };
+    this.play = () => { this.paused = false; this.playCalls.push(this.currentTime); this.playUrls.push(this.src); return Promise.resolve(); };
     this.pause = () => { this.paused = true; this.pauseCalls += 1; };
-    this.emit = ev => { if (ev === 'ended') this.paused = true; for (const fn of (this.listeners[ev] || [])) fn(); };
+    this.emit = ev => { if (ev === 'ended') this.paused = true; for (const fn of [...(this.listeners[ev] || [])]) fn(); };
     audioInstances.push(this);
   }
   const fetchMock = async url => {
@@ -5728,6 +5823,18 @@ function createHarness(DATA, { audioEnabled = true } = {}) {
   if (bGap !== null) {
     throw new Error('resolveEntryClipBounds must refuse multi-ref card with unmerged cut gap, got: ' + JSON.stringify(bGap));
   }
+  const bOutOfOrder = hRich.helper.resolveEntryClipBounds({
+    type: '同期声',
+    startSeconds: 1.0,
+    endSeconds: 4.0,
+    refs: [
+      { source_id: 'src_01', start_ticks: 360000, end_ticks: 480000 },
+      { source_id: 'src_01', start_ticks: 120000, end_ticks: 240000 },
+    ],
+  });
+  if (bOutOfOrder !== null) {
+    throw new Error('resolveEntryClipBounds must refuse out-of-order refs, got: ' + JSON.stringify(bOutOfOrder));
+  }
   const bMerged = hRich.helper.resolveEntryClipBounds({
     type: '同期声',
     refs: [
@@ -5799,6 +5906,49 @@ function createHarness(DATA, { audioEnabled = true } = {}) {
   aud.emit('ended');
   if (!aud.paused) {
     throw new Error('Pad mode did not stop cleanly on ended');
+  }
+
+  // Case 3: Pending loadedmetadata race — Play (exact) followed immediately by +前后2s BEFORE metadata arrives
+  // MUST cancel the old exact stream load and start ONLY the padded stream!
+  const hRace = createHarness({
+    package_id: 'pkg-race-ui',
+    title: '竞态验证',
+    version: 'V2',
+    exact_total_seconds: 5,
+    sections: [{ id: '01', title: '第一章', exactSeconds: 5 }],
+    entries: [
+      {
+        id: 'S01-002', chapter: '01', type: '同期声', avMode: '现场实拍', source_id: 'src_01',
+        start_ticks: 1500000, end_ticks: 2100000, exactSeconds: 5.0,
+        turns: [{ speaker: '主人公', text: '首次加载切缓冲竞态测试。' }],
+      },
+    ],
+  }, { initialReadyState: 0 });
+  await flush();
+  hRace.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
+  });
+  const raceAud = hRace.audioInstances[0];
+  if (!raceAud || !raceAud.src.includes('&mode=exact') || raceAud.playCalls.length !== 0) {
+    throw new Error('Expected pending exact load waiting for loadedmetadata');
+  }
+  const oldMetaListeners = [...(raceAud.listeners.loadedmetadata || [])];
+  // Click +前后2s BEFORE loadedmetadata fires!
+  hRace.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-togglepad]' ? { dataset: { togglepad: 'S01-002' } } : null) },
+  });
+  if (raceAud.src.includes('mode=exact')) {
+    throw new Error('togglePadMode during pending load must switch src to padded URL, got: ' + raceAud.src);
+  }
+  // Even if the stale old callback somehow ran, it MUST be ignored!
+  for (const oldFn of oldMetaListeners) oldFn();
+  if (raceAud.playCalls.length !== 0) {
+    throw new Error('Stale loadedmetadata callback must NOT start playback! playUrls=' + JSON.stringify(raceAud.playUrls));
+  }
+  // Now the new padded stream fires loadedmetadata -> MUST play padded URL ONLY!
+  raceAud.emit('loadedmetadata');
+  if (raceAud.playUrls.length !== 1 || raceAud.playUrls[0].includes('mode=exact')) {
+    throw new Error('Expected ONLY padded stream to start after pending togglePadMode, got: ' + JSON.stringify(raceAud.playUrls));
   }
 
   console.log('TAIBEN_V2_AV_TICKS_OK');

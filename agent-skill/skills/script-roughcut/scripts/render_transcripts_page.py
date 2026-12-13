@@ -626,30 +626,29 @@ def _build_draft_coverage_index(
         if not sid:
             continue
 
-        # Priority 4: Tick-bearing audioSegments (only entries carrying integer ticks)
+        # Priority 4: audioSegments[] (reached only when card has no refs[] ticks and no card-level ticks;
+        # supports mixed segments where some carry start_ticks/end_ticks and others carry legacy startSeconds/endSeconds)
         asegs = raw_e.get("audioSegments")
-        aseg_tick_intervals: List[Tuple[int, int]] = []
+        added_aseg = False
         if isinstance(asegs, list) and asegs:
             for aseg in asegs:
+                if not isinstance(aseg, dict):
+                    continue
                 at = _valid_ticks(aseg)
                 if at is not None:
-                    aseg_tick_intervals.append(at)
-        if aseg_tick_intervals:
-            for st, et in aseg_tick_intervals:
-                fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
-            continue
-
-        # Priority 5: Legacy seconds-only fallback (only when NO ticks exist anywhere on the card)
-        added_aseg_sec = False
-        if isinstance(asegs, list) and asegs:
-            for aseg in asegs:
-                if isinstance(aseg, dict) and aseg.get("startSeconds") is not None and aseg.get("endSeconds") is not None:
+                    fallback_src_intervals.setdefault(sid, []).append((at[0], at[1], meta))
+                    added_aseg = True
+                elif aseg.get("startSeconds") is not None and aseg.get("endSeconds") is not None:
                     st = _sec_to_ticks(float(aseg["startSeconds"]))
                     et = _sec_to_ticks(float(aseg["endSeconds"]))
                     if et > st:
                         fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
-                        added_aseg_sec = True
-        if not added_aseg_sec and raw_e.get("startSeconds") is not None and raw_e.get("endSeconds") is not None:
+                        added_aseg = True
+        if added_aseg:
+            continue
+
+        # Priority 5: Legacy card-level seconds-only fallback
+        if raw_e.get("startSeconds") is not None and raw_e.get("endSeconds") is not None:
             st = _sec_to_ticks(float(raw_e["startSeconds"]))
             et = _sec_to_ticks(float(raw_e["endSeconds"]))
             if et > st:

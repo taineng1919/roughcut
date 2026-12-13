@@ -777,7 +777,10 @@ def _entry_core_seconds(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
             rsid = str(r.get("source_id") or "").strip()
             if rsid:
                 ref_sids.add(rsid)
-        if valid_refs and ref_tick_pairs:
+        if not valid_refs:
+            # Out-of-order or malformed multi-ref entry: fail closed instead of falling through to coarse stamp/startSeconds
+            return None
+        if ref_tick_pairs:
             raw_cr = entry.get("continuous_ranges")
             has_cr = isinstance(raw_cr, list) and len(raw_cr) > 0
             single_group = (
@@ -1310,7 +1313,9 @@ class AudioClipManager:
 
         clip_start = float(info["clip_start"])
         clip_end = float(info["clip_end"])
-        dur = max(0.05, round(clip_end - clip_start, 3))
+        dur = round(clip_end - clip_start, 3)
+        if dur <= 0:
+            return None, "", {}, (int(HTTPStatus.BAD_REQUEST), "Audio clip has non-positive duration")
 
         key_material = (
             f"{sha_namespace}|{cache_id}|{resolved_media}|{st.st_size}|{st.st_mtime_ns}|"
@@ -1323,9 +1328,17 @@ class AudioClipManager:
         if m4a_path.is_symlink() or wav_path.is_symlink():
             return None, "", {}, (int(HTTPStatus.INTERNAL_SERVER_ERROR), "Refusing symlinked audio cache clip")
 
+        # Ultra-short clips (<100ms) use sample-exact WAV directly to avoid AAC's 1024-sample (~42.7ms) frame floor
+        prefer_wav_exact = dur < 0.1
+        cache_candidates = (
+            ((wav_path, "audio/wav"),)
+            if prefer_wav_exact
+            else ((m4a_path, "audio/mp4"), (wav_path, "audio/wav"))
+        )
+
         key_lock = self._get_key_lock(key_hash)
         with key_lock:
-            for existing, ctype in ((m4a_path, "audio/mp4"), (wav_path, "audio/wav")):
+            for existing, ctype in cache_candidates:
                 if existing.is_file() and existing.stat().st_size > 0:
                     try:
                         os.utime(existing, None)
@@ -1335,51 +1348,58 @@ class AudioClipManager:
 
             with self._sem:
                 # Re-check after acquiring semaphore
-                for existing, ctype in ((m4a_path, "audio/mp4"), (wav_path, "audio/wav")):
+                for existing, ctype in cache_candidates:
                     if existing.is_file() and existing.stat().st_size > 0:
                         return existing, ctype, info, None
 
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 nonce = secrets.token_hex(4)
-                tmp_m4a = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}.tmp"
-                cmd_aac = [
-                    self.ffmpeg_path,
-                    "-nostdin",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-protocol_whitelist",
-                    "file",
-                    "-ss",
-                    f"{clip_start:.3f}",
-                    "-i",
-                    str(resolved_media),
-                    "-t",
-                    f"{dur:.3f}",
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "24000",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "64k",
-                    "-movflags",
-                    "+faststart",
-                    "-f",
-                    "mp4",
-                    str(tmp_m4a),
-                ]
-                chosen_tmp = tmp_m4a
-                chosen_dst = m4a_path
+                ok = False
+                chosen_tmp: Optional[Path] = None
+                chosen_dst: Optional[Path] = None
                 chosen_ctype = "audio/mp4"
-                ok = self._run_ffmpeg_cmd(cmd_aac)
-                if not ok or not tmp_m4a.is_file() or tmp_m4a.stat().st_size == 0:
-                    try:
-                        tmp_m4a.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                if not prefer_wav_exact:
+                    tmp_m4a = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}.tmp"
+                    cmd_aac = [
+                        self.ffmpeg_path,
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-protocol_whitelist",
+                        "file",
+                        "-ss",
+                        f"{clip_start:.3f}",
+                        "-i",
+                        str(resolved_media),
+                        "-t",
+                        f"{dur:.3f}",
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "24000",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "64k",
+                        "-movflags",
+                        "+faststart",
+                        "-f",
+                        "mp4",
+                        str(tmp_m4a),
+                    ]
+                    chosen_tmp = tmp_m4a
+                    chosen_dst = m4a_path
+                    chosen_ctype = "audio/mp4"
+                    ok = self._run_ffmpeg_cmd(cmd_aac)
+                    if not ok or not tmp_m4a.is_file() or tmp_m4a.stat().st_size == 0:
+                        ok = False
+                        try:
+                            tmp_m4a.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if not ok:
                     tmp_wav = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}_wav.tmp"
                     cmd_wav = [
                         self.ffmpeg_path,
@@ -1416,6 +1436,7 @@ class AudioClipManager:
                         except OSError:
                             pass
                         return None, "", {}, (int(HTTPStatus.INTERNAL_SERVER_ERROR), "Failed to extract audio clip")
+                assert chosen_tmp is not None and chosen_dst is not None
 
                 if chosen_tmp.stat().st_size > AUDIO_MAX_FILE_BYTES:
                     try:

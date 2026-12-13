@@ -1040,7 +1040,8 @@
         tickPairs.push(rr);
         if (r && r.source_id) sids.add(String(r.source_id));
       }
-      if (ok && tickPairs.length) {
+      if (!ok) return null;
+      if (tickPairs.length) {
         const hasCr = Array.isArray(e.continuous_ranges) && e.continuous_ranges.length > 0;
         const singleGroup = (
           sids.size <= 1
@@ -1790,9 +1791,13 @@
     const p = ensurePlayer(id);
     const b = clipBounds(E(id));
     if (!p || !b) return;
-    clearSubStopTimer();
-    const wasPlaying = !p.paused;
+    const wasActive = !p.paused || Boolean(activeMetaCleanup);
     const prevPadded = p.usePadded;
+    clearSubStopTimer();
+    if (prevPadded || activeMetaCleanup) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+    }
     p.playStart = b.coreStart;
     p.stopAt = b.coreEnd;
     p.subStart = b.coreStart;
@@ -1803,7 +1808,7 @@
     p.mediaOrigin = b.coreStart;
     p.tag = '';
     if (p.pos < p.playStart || p.pos > p.stopAt) p.pos = p.playStart;
-    if (wasPlaying && prevPadded) {
+    if (wasActive && prevPadded) {
       startAudioPlayback();
       return;
     }
@@ -1814,8 +1819,10 @@
     const p = ensurePlayer(id);
     const b = clipBounds(E(id));
     if (!p || !b || !b.hasPad) return;
+    const wasActive = !p.paused || Boolean(activeMetaCleanup);
+    audioSessionSeq += 1;
+    clearPendingAudioMeta();
     clearSubStopTimer();
-    const wasPlaying = !p.paused;
     p.padMode = !p.padMode;
     p.customSub = false;
     p.tag = '';
@@ -1830,7 +1837,7 @@
     } else if (p.pos < p.playStart || p.pos > p.stopAt) {
       p.pos = p.playStart;
     }
-    if (wasPlaying) {
+    if (wasActive) {
       startAudioPlayback();
       return;
     }
@@ -1859,6 +1866,7 @@
       seq !== audioSessionSeq
       || !player
       || player.id !== targetId
+      || url !== audioUrlFor(player.id, Boolean(player.usePadded))
       || (a.dataset && a.dataset.url !== url)
     );
     const seekAndPlay = () => {
@@ -1925,7 +1933,9 @@
     }
     const p = ensurePlayer(id);
     if (!p) return;
-    if (!p.paused) {
+    if (!p.paused || Boolean(activeMetaCleanup)) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
       clearSubStopTimer();
       if (audioEl && typeof audioEl.pause === 'function') audioEl.pause();
       p.paused = true;
@@ -1944,7 +1954,8 @@
     const target = p.start + (p.end - p.start) * clamped;
     const inPadZone = Boolean(b && (target < b.coreStart - 0.01 || target > b.coreEnd + 0.01));
     const prevPadded = p.usePadded;
-    const wasPlaying = !p.paused;
+    const hadPendingLoad = Boolean(activeMetaCleanup);
+    const wasActive = !p.paused || hadPendingLoad;
     clearSubStopTimer();
     if (inPadZone) {
       p.padMode = true;
@@ -1969,14 +1980,18 @@
       }
     }
     p.pos = target;
-    if (wasPlaying && prevPadded !== p.usePadded) {
+    if (prevPadded !== p.usePadded || hadPendingLoad) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+    }
+    if (wasActive && (prevPadded !== p.usePadded || hadPendingLoad)) {
       startAudioPlayback();
       return;
     }
     const curUrl = audioUrlFor(id, Boolean(p.usePadded));
     if (audioEl && audioEl.dataset && audioEl.dataset.url === curUrl) {
       try { audioEl.currentTime = Math.max(0, target - p.mediaOrigin); } catch (_) {}
-      if (wasPlaying && p.customSub) scheduleSubStopTimer(audioSessionSeq);
+      if (!p.paused && p.customSub) scheduleSubStopTimer(audioSessionSeq);
     }
     syncPlayerUI();
     if (autoPlay && p.paused) startAudioPlayback();
@@ -1990,7 +2005,8 @@
     if (!p) return;
     const b = clipBounds(e);
     const prevPadded = p.usePadded;
-    const wasPlaying = !p.paused;
+    const hadPendingLoad = Boolean(activeMetaCleanup);
+    const wasActive = !p.paused || hadPendingLoad;
     clearSubStopTimer();
     p.pos = Math.max(p.start, Math.min(p.end, p.pos + deltaSec));
     if (b && (p.pos < b.coreStart - 0.01 || p.pos > b.coreEnd + 0.01)) {
@@ -2020,14 +2036,18 @@
         p.stopAt = p.end;
       }
     }
-    if (wasPlaying && prevPadded !== p.usePadded) {
+    if (prevPadded !== p.usePadded || hadPendingLoad) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+    }
+    if (wasActive && (prevPadded !== p.usePadded || hadPendingLoad)) {
       startAudioPlayback();
       return;
     }
     const curUrl = audioUrlFor(e.id, Boolean(p.usePadded));
     if (audioEl && audioEl.dataset && audioEl.dataset.url === curUrl) {
       try { audioEl.currentTime = Math.max(0, p.pos - p.mediaOrigin); } catch (_) {}
-      if (wasPlaying && p.customSub) scheduleSubStopTimer(audioSessionSeq);
+      if (!p.paused && p.customSub) scheduleSubStopTimer(audioSessionSeq);
     }
     syncPlayerUI();
   }
