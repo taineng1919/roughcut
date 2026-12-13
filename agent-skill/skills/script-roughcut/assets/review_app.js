@@ -1791,10 +1791,11 @@
     const p = ensurePlayer(id);
     const b = clipBounds(E(id));
     if (!p || !b) return;
-    const wasActive = !p.paused || Boolean(activeMetaCleanup);
+    const hadPendingLoad = Boolean(activeMetaCleanup);
+    const wasActive = !p.paused || hadPendingLoad;
     const prevPadded = p.usePadded;
     clearSubStopTimer();
-    if (prevPadded || activeMetaCleanup) {
+    if (prevPadded || hadPendingLoad) {
       audioSessionSeq += 1;
       clearPendingAudioMeta();
     }
@@ -1808,7 +1809,7 @@
     p.mediaOrigin = b.coreStart;
     p.tag = '';
     if (p.pos < p.playStart || p.pos > p.stopAt) p.pos = p.playStart;
-    if (wasActive && prevPadded) {
+    if (wasActive && (prevPadded || hadPendingLoad)) {
       startAudioPlayback();
       return;
     }
@@ -1884,7 +1885,9 @@
         });
       }
     };
-    if (needLoad && a.readyState < 1 && typeof a.addEventListener === 'function') {
+    if (a.readyState < 1 && typeof a.addEventListener === 'function') {
+      player.paused = true;
+      syncPlayerUI();
       const cleanup = () => {
         if (typeof a.removeEventListener === 'function') {
           a.removeEventListener('loadedmetadata', onMeta);
@@ -1898,7 +1901,9 @@
       };
       activeMetaCleanup = cleanup;
       a.addEventListener('loadedmetadata', onMeta);
-      try { a.load(); } catch (_) {}
+      if (needLoad) {
+        try { a.load(); } catch (_) {}
+      }
     } else {
       seekAndPlay();
     }

@@ -5951,6 +5951,70 @@ function createHarness(DATA, { audioEnabled = true, initialReadyState = 4 } = {}
     throw new Error('Expected ONLY padded stream to start after pending togglePadMode, got: ' + JSON.stringify(raceAud.playUrls));
   }
 
+  // Case 4: Pending loadedmetadata + clear-sub ('×') race:
+  // Playing padded stream -> click in-core sub-selection (triggers exact load, readyState=0) -> click [data-clearsub] BEFORE metadata arrives!
+  // MUST keep pending load alive for exact stream (not silently dropped!) and play full core when metadata arrives!
+  const hClearRace = createHarness({
+    package_id: 'pkg-clear-race',
+    title: '清除选区竞态验证',
+    version: 'V2',
+    exact_total_seconds: 5,
+    sections: [{ id: '01', title: '第一章', exactSeconds: 5 }],
+    entries: [
+      {
+        id: 'S01-002', chapter: '01', type: '同期声', avMode: '现场实拍', source_id: 'src_01',
+        start_ticks: 1500000, end_ticks: 2100000, exactSeconds: 5.0,
+        turns: [{ speaker: '主人公', text: '前半句。后半句。' }],
+        audioSegments: [
+          { start_ticks: 1500000, end_ticks: 1800000, text: '前半句。' },
+          { start_ticks: 1800000, end_ticks: 2100000, text: '后半句。' },
+        ],
+      },
+    ],
+  }, { initialReadyState: 4 });
+  await flush();
+  // Start padded playback first
+  hClearRace.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-togglepad]' ? { dataset: { togglepad: 'S01-002' } } : null) },
+  });
+  hClearRace.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
+  });
+  const crAud = hClearRace.audioInstances[0];
+  if (!crAud || crAud.paused || crAud.src.includes('mode=exact')) {
+    throw new Error('Case 4 setup failed: expected padded playback active');
+  }
+  // Simulate slow network for next URL switch: readyState drops to 0 when src changes to exact
+  crAud.load = () => { crAud.readyState = 0; };
+  crAud.readyState = 0;
+  // Trigger in-core sub-segment play via data-clearsub flow: click Play with live selection or playSegment via togglepad->exact
+  // Directly simulate switching from padded to exact load (readyState=0) via togglePadMode off -> pending exact load -> click [data-clearsub]
+  hClearRace.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-togglepad]' ? { dataset: { togglepad: 'S01-002' } } : null) },
+  });
+  if (!crAud.src.includes('&mode=exact') || crAud.playCalls.length !== 1) {
+    throw new Error('Case 4 expected exact load pending metadata (no immediate play call)');
+  }
+  const crOldListeners = [...(crAud.listeners.loadedmetadata || [])];
+  // Click '×' ([data-clearsub]) while exact stream is still waiting for loadedmetadata!
+  hClearRace.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-clearsub]' ? { dataset: { clearsub: 'S01-002' } } : null) },
+  });
+  // Stale old listener must not start playback
+  for (const fn of crOldListeners) fn();
+  if (crAud.playCalls.length !== 1) {
+    throw new Error('Case 4 stale listener must not fire after resetSubRange');
+  }
+  // New loadedmetadata listener MUST be registered and start exact playback when metadata arrives!
+  if (!(crAud.listeners.loadedmetadata || []).length) {
+    throw new Error('Case 4 resetSubRange dropped pending loadedmetadata listener instead of preserving playback intent!');
+  }
+  crAud.readyState = 4;
+  crAud.emit('loadedmetadata');
+  if (crAud.playCalls.length !== 2 || !crAud.playUrls[1].includes('&mode=exact') || crAud.paused) {
+    throw new Error('Case 4 expected exact playback to resume on loadedmetadata after resetSubRange, got: ' + JSON.stringify(crAud.playUrls));
+  }
+
   console.log('TAIBEN_V2_AV_TICKS_OK');
 })().catch(err => {
   console.error(err && err.stack ? err.stack : err);
