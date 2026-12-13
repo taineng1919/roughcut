@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal, TypeAlias
 
 from roughcut.domain.project import SourceAsset, SourceFingerprint
@@ -23,6 +23,118 @@ MEDIA_TYPES = frozenset({"video", "audio"})
 _TRACK_ROLES = frozenset({"main", "auxiliary"})
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_WIN_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _parse_absolute_rewrite_path(value: object, *, field: str) -> PurePosixPath | PureWindowsPath:
+    if not isinstance(value, str) or not value:
+        raise NleHandoffError(
+            "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must be non-empty"
+        )
+    if any(ch in value for ch in ("\x00", "\r", "\n")):
+        raise NleHandoffError(
+            "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} contains invalid control characters"
+        )
+    if value.lower().startswith("file:"):
+        raise NleHandoffError(
+            "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must be a filesystem path, not a URI"
+        )
+    if value.startswith("\\\\") or _WIN_DRIVE_PREFIX.match(value):
+        if any(seg in {".", ".."} for seg in value.replace("/", "\\").split("\\")):
+            raise NleHandoffError(
+                "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must not contain dot segments"
+            )
+        parsed = PureWindowsPath(value)
+        if not parsed.is_absolute() or not parsed.drive or not parsed.root:
+            raise NleHandoffError(
+                "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must be an absolute Windows drive or UNC path"
+            )
+        return parsed
+    if value.startswith("/") and not value.startswith("//"):
+        if any(seg in {".", ".."} for seg in value.split("/")):
+            raise NleHandoffError(
+                "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must not contain dot segments"
+            )
+        parsed = PurePosixPath(value)
+        if not parsed.is_absolute():
+            raise NleHandoffError(
+                "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must be an absolute POSIX path"
+            )
+        return parsed
+    raise NleHandoffError(
+        "nle_export_invalid_arguments", f"Roughcut NLE path_rewrite {field} must be an absolute POSIX, Windows drive, or UNC path"
+    )
+
+
+@dataclass(frozen=True)
+class NlePathRewrite:
+    """Optional cross-machine prefix rewrite for original SourceAsset media URIs.
+
+    Applies strictly to original ``SourceAsset`` clips (never narration
+    placeholder companion files, whose physical delivery and receipt bindings
+    remain tied to the local export destination).
+    """
+
+    from_prefix: str
+    to_prefix: str
+
+    def __post_init__(self) -> None:
+        from_pure = _parse_absolute_rewrite_path(self.from_prefix, field="from_prefix")
+        to_pure = _parse_absolute_rewrite_path(self.to_prefix, field="to_prefix")
+        object.__setattr__(self, "from_prefix", str(from_pure))
+        object.__setattr__(self, "to_prefix", str(to_pure))
+
+    def to_dict(self) -> dict[str, str]:
+        return {"from_prefix": self.from_prefix, "to_prefix": self.to_prefix}
+
+    @classmethod
+    def from_input(cls, value: object) -> NlePathRewrite | None:
+        if value is None:
+            return None
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict) or set(value) != {"from_prefix", "to_prefix"}:
+            raise NleHandoffError(
+                "nle_export_invalid_arguments",
+                "Roughcut NLE path_rewrite must be an object with from_prefix and to_prefix",
+            )
+        return cls(
+            from_prefix=value["from_prefix"],  # type: ignore[arg-type]
+            to_prefix=value["to_prefix"],  # type: ignore[arg-type]
+        )
+
+
+def rewrite_locator_to_uri(locator: Path, path_rewrite: NlePathRewrite) -> str:
+    """Rewrite a local SourceAsset locator on exact component boundaries to an RFC 8089 file URI."""
+    from_pure = _parse_absolute_rewrite_path(path_rewrite.from_prefix, field="from_prefix")
+    to_pure = _parse_absolute_rewrite_path(path_rewrite.to_prefix, field="to_prefix")
+    raw = str(locator)
+    source_pure: PurePosixPath | PureWindowsPath
+    if isinstance(from_pure, PureWindowsPath):
+        if not (raw.startswith("\\\\") or _WIN_DRIVE_PREFIX.match(raw)):
+            return locator.as_uri()
+        source_pure = PureWindowsPath(raw)
+    else:
+        if not raw.startswith("/") or raw.startswith("//"):
+            return locator.as_uri()
+        source_pure = PurePosixPath(raw)
+    try:
+        relative = source_pure.relative_to(from_pure)
+    except ValueError:
+        return locator.as_uri()
+    target = to_pure.joinpath(*relative.parts)
+    return target.as_uri()
+
+
+def format_clip_media_uri(
+    clip: NleHandoffClip,
+    *,
+    path_rewrite: NlePathRewrite | None = None,
+) -> str:
+    """Format one clip's media URI, rewriting original SourceAssets only."""
+    if path_rewrite is None or clip.is_placeholder:
+        return clip.source_locator.as_uri()
+    return rewrite_locator_to_uri(clip.source_locator, path_rewrite)
 
 
 class NleHandoffError(ValueError):
@@ -54,6 +166,8 @@ def _validate_repeated_source_metadata(tracks: tuple[NleHandoffTrack, ...]) -> N
                 clip.source_is_vfr,
                 clip.source_audio_sample_rate,
                 clip.source_timecode_origin_ticks,
+                clip.source_timecode_is_drop_frame,
+                clip.is_placeholder,
                 clip.source_video_duration_ticks,
                 clip.source_audio_channels,
                 clip.media_types,
@@ -147,6 +261,8 @@ class NleHandoffClip:
     media_types: tuple[str, ...]
     av_link_id: str
     source_timecode_origin_ticks: int = 0
+    source_timecode_is_drop_frame: bool = False
+    is_placeholder: bool = False
     source_video_duration_ticks: int | None = None
     source_audio_channels: int | None = None
     alignment_residual_ticks: int = 0
@@ -169,6 +285,10 @@ class NleHandoffClip:
             minimum=1,
         )
         _integer(self.source_timecode_origin_ticks, field="clip source_timecode_origin_ticks")
+        if not isinstance(self.source_timecode_is_drop_frame, bool):
+            raise _error("nle_export_integrity_error", "rejected an invalid clip source_timecode_is_drop_frame")
+        if not isinstance(self.is_placeholder, bool):
+            raise _error("nle_export_integrity_error", "rejected an invalid clip is_placeholder")
         _integer(self.alignment_residual_ticks, field="clip alignment_residual_ticks")
         _string(self.source_display_name, field="clip source_display_name")
         for name, value in (

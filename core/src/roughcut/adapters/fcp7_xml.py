@@ -22,13 +22,19 @@ from roughcut.domain.nle_handoff import (
     NleHandoffError,
     NleHandoffTimeline,
     NleHandoffTrack,
+    NlePathRewrite,
+    format_clip_media_uri,
 )
 from roughcut.domain.time import RationalRate
 
 FCP7_XML_VERSION = "5"
 
 
-def write_fcp7_xml(timeline: NleHandoffTimeline) -> bytes:
+def write_fcp7_xml(
+    timeline: NleHandoffTimeline,
+    *,
+    path_rewrite: NlePathRewrite | None = None,
+) -> bytes:
     """Return deterministic xmeml v5 bytes without reading project state."""
 
     if FCP7_XML_EXPORT_PROFILE != "roughcut_fcp7_xml_xmeml_v5":
@@ -96,7 +102,7 @@ def write_fcp7_xml(timeline: NleHandoffTimeline) -> bytes:
                 rate_timebase=rate.timebase, rate_ntsc=rate.ntsc,
                 timeline=timeline, sources=sources, source_definitions=source_definitions,
                 group_indexes=group_indexes, clip_links=clip_links, clip_members=clip_members,
-                timings=timings,
+                timings=timings, path_rewrite=path_rewrite,
             )
             if media_type == "audio":
                 _text(output_track, "outputchannelindex", channel)
@@ -121,6 +127,7 @@ def _add_track_items(
     clip_links: dict[str, list[tuple[str, int, int, int]]],
     clip_members: dict[str, tuple[str, ...]],
     timings: dict[str, Fcp7FrameRange],
+    path_rewrite: NlePathRewrite | None = None,
 ) -> None:
     for clip in _channel_clips(track, media_type, channel):
         frame_range = timings[clip.logical_clip_id]
@@ -146,6 +153,7 @@ def _add_track_items(
                 item,
                 sources[clip.source_id],
                 timeline,
+                path_rewrite=path_rewrite,
             )
             source_definitions.add(clip.source_id)
         else:
@@ -181,6 +189,8 @@ def _add_file_definition(
     parent: ET.Element,
     clip: NleHandoffClip,
     timeline: NleHandoffTimeline,
+    *,
+    path_rewrite: NlePathRewrite | None = None,
 ) -> None:
     file_element = ET.SubElement(parent, "file", {"id": f"file-{clip.source_id}"})
     _text(file_element, "name", clip.source_display_name)
@@ -191,7 +201,7 @@ def _add_file_definition(
         fcp7_source_duration_ticks(clip, source_rate), source_rate, field="source duration",
     )
     _text(file_element, "duration", duration_frames)
-    _text(file_element, "pathurl", clip.source_locator.as_uri())
+    _text(file_element, "pathurl", format_clip_media_uri(clip, path_rewrite=path_rewrite))
     if clip.source_timecode_origin_ticks and not source_fcp7_rate.ntsc:
         frame = ticks_to_exact_frame(
             clip.source_timecode_origin_ticks, source_rate, field="source timecode origin"

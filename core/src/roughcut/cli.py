@@ -481,6 +481,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--destination")
     parser.add_argument("--alignment-artifact-id")
     parser.add_argument("--target-nle", choices=("final_cut", "davinci_resolve"), default="final_cut")
+    parser.add_argument("--path-rewrite-from")
+    parser.add_argument("--path-rewrite-to")
     args = parser.parse_args(argument_tokens)
 
     if args.command == "review":
@@ -589,6 +591,13 @@ def main(argv: list[str] | None = None) -> None:
             or args.destination is None
         ):
             _json_error("invalid_arguments")
+        if (args.path_rewrite_from is None) != (args.path_rewrite_to is None):
+            _json_error("nle_export_invalid_arguments")
+        path_rewrite = (
+            {"from_prefix": args.path_rewrite_from, "to_prefix": args.path_rewrite_to}
+            if args.path_rewrite_from is not None and args.path_rewrite_to is not None
+            else None
+        )
         try:
             outcome = approve_nle_export(
                 Path(args.project),
@@ -600,6 +609,7 @@ def main(argv: list[str] | None = None) -> None:
                 destination=args.destination,
                 alignment_artifact_id=args.alignment_artifact_id,
                 target_nle=args.target_nle,
+                **({"path_rewrite": path_rewrite} if path_rewrite is not None else {}),
             )
             payload = health()
             payload.update(outcome.to_dict())
@@ -1805,6 +1815,8 @@ def _validate_nle_export_cli_options(arguments: list[str]) -> None:
         "--destination",
         "--alignment-artifact-id",
         "--target-nle",
+        "--path-rewrite-from",
+        "--path-rewrite-to",
         "--json",
     }
     supplied = {

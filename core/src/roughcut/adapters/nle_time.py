@@ -233,12 +233,103 @@ def _serialize_source_start(
     return serialized, serialized - desired, source_rate
 
 
+def _round_half_up_signed(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("rounding denominator must be positive")
+    if numerator >= 0:
+        return _round_half_up(numerator, denominator)
+    return -_round_half_up(-numerator, denominator)
+
+
+def _solve_mixed_rate_source_start(
+    clip: NleHandoffClip,
+    *,
+    desired_start_ticks: int,
+    duration_ticks: int,
+    project_rate: RationalRate,
+    audio_grid: RationalRate | None,
+    is_child: bool,
+    parent_rate: RationalRate | None = None,
+) -> tuple[int, int, RationalRate | None]:
+    """Jointly solve source frame grid, playable range, and sync error for mixed-rate FCPXML 1.10."""
+    if isinstance(desired_start_ticks, bool) or not isinstance(desired_start_ticks, int):
+        raise _clip_error(
+            clip, "source_in_ticks", desired_start_ticks, "integer ticks",
+            message="desired serialized source start must be an integer tick value",
+        )
+    source_rate = _source_rate_for_fcpxml(clip) or audio_grid
+    if source_rate is None:
+        if desired_start_ticks < 0:
+            sync_error = -desired_start_ticks
+            if not is_child or sync_error > project_rate.ticks_per_frame // 2:
+                raise _clip_error(
+                    clip, "source_in_ticks", desired_start_ticks, "non-negative integer ticks",
+                    message="desired serialized source start must be a non-negative integer tick value",
+                )
+            serialized = 0
+        else:
+            serialized = desired_start_ticks
+        if serialized + duration_ticks > clip.playable_source_duration_ticks:
+            raise _clip_error(
+                clip, "source_out_ticks", serialized + duration_ticks,
+                clip.playable_source_duration_ticks, code="nle_export_integrity_error",
+                message="serialized range exceeds original Source duration",
+            )
+        return serialized, serialized - desired_start_ticks, None
+
+    step = source_rate.ticks_per_frame
+    nearest = _round_half_up_signed(desired_start_ticks, step)
+    candidates = sorted(
+        {frame for frame in (nearest, nearest - 1, nearest + 1, 0) if frame >= 0},
+        key=lambda frame: (abs(frame * step - desired_start_ticks), 0 if frame == nearest else 1, frame),
+    )
+    overrun_error: NleHandoffError | None = None
+    budget_error: NleHandoffError | None = None
+    for frame in candidates:
+        serialized = frame * step
+        delta = serialized - desired_start_ticks
+        if is_child:
+            try:
+                _validate_sync(
+                    clip,
+                    delta,
+                    project_rate=project_rate,
+                    source_rate=source_rate,
+                    parent_rate=parent_rate,
+                )
+            except NleHandoffError as error:
+                if budget_error is None:
+                    budget_error = error
+                continue
+        elif abs(delta) > step:
+            if budget_error is None:
+                budget_error = _clip_error(
+                    clip, "source_in_ticks", serialized, f"{desired_start_ticks} ± {step} ticks",
+                )
+            continue
+        if serialized + duration_ticks > clip.playable_source_duration_ticks:
+            if overrun_error is None:
+                overrun_error = _clip_error(
+                    clip, "source_out_ticks", serialized + duration_ticks,
+                    clip.playable_source_duration_ticks, code="nle_export_integrity_error",
+                    message="serialized range exceeds original Source duration",
+                )
+            continue
+        return serialized, delta, source_rate
+    if overrun_error is not None:
+        raise overrun_error
+    assert budget_error is not None
+    raise budget_error
+
+
 def _validate_serialized_source_range(
     clip: NleHandoffClip,
     *,
     source_start_ticks: int,
     duration_ticks: int,
     source_rate: RationalRate | None,
+    mixed_rate_mode: bool = False,
+    project_rate: RationalRate | None = None,
 ) -> None:
     if source_start_ticks < 0:
         raise _integrity_error("serialized source start is negative")
@@ -249,7 +340,12 @@ def _validate_serialized_source_range(
             clip.playable_source_duration_ticks, code="nle_export_integrity_error",
             message="serialized range exceeds original Source duration",
         )
-    if source_rate is not None:
+    if mixed_rate_mode:
+        if project_rate is not None and duration_ticks % project_rate.ticks_per_frame:
+            raise _error("serialized timeline clip duration is not aligned to the project frame grid")
+        if source_rate is not None and source_start_ticks % source_rate.ticks_per_frame:
+            raise _error("serialized video source start is not aligned to its source frame grid")
+    elif source_rate is not None:
         ticks_per_frame = source_rate.ticks_per_frame
         if source_start_ticks % ticks_per_frame or source_end_ticks % ticks_per_frame:
             raise _error("serialized video source range is not aligned to its source frame grid")
@@ -266,6 +362,8 @@ def _make_fcpxml_clip_timing(
     serialized_alignment_delta_ticks: int | None = None,
     sync_error_ticks: int | None = None,
     enforce_50p_source_budget: bool = False,
+    mixed_rate_mode: bool = False,
+    project_rate: RationalRate | None = None,
 ) -> FcpxmlClipTiming:
     duration_ticks = timeline_out_ticks - timeline_in_ticks
     if duration_ticks <= 0:
@@ -278,6 +376,8 @@ def _make_fcpxml_clip_timing(
         source_start_ticks=source_start_ticks,
         duration_ticks=duration_ticks,
         source_rate=source_rate,
+        mixed_rate_mode=mixed_rate_mode,
+        project_rate=project_rate,
     )
     if enforce_50p_source_budget and source_rate is not None and source_rate.ticks_per_frame == 2400:
         for field, actual, selected in (
@@ -301,7 +401,11 @@ def _make_fcpxml_clip_timing(
     )
 
 
-def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjection:
+def project_fcpxml_timing(
+    timeline: NleHandoffTimeline,
+    *,
+    mixed_rate_mode: bool = False,
+) -> FcpxmlTimingProjection:
     """Project canonical timing onto FCPXML's legal target frame grids.
 
     Main timeline boundaries are quantized once as an absolute vector. Every
@@ -349,13 +453,28 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
     timings: list[FcpxmlClipTiming] = []
     main_timing_by_key: dict[tuple[str, str], FcpxmlClipTiming] = {}
     for index, clip in enumerate(main_clips):
+        tl_in = projected_boundaries[index]
+        tl_out = projected_boundaries[index + 1]
+        if mixed_rate_mode:
+            serialized = _solve_mixed_rate_source_start(
+                clip,
+                desired_start_ticks=clip.source_in_ticks,
+                duration_ticks=tl_out - tl_in,
+                project_rate=timeline.frame_rate,
+                audio_grid=audio_grid,
+                is_child=False,
+            )
+        else:
+            serialized = _serialize_source_start(clip, audio_grid=audio_grid)
         timing = _make_fcpxml_clip_timing(
             clip,
-            timeline_in_ticks=projected_boundaries[index],
-            timeline_out_ticks=projected_boundaries[index + 1],
-            offset_ticks=projected_boundaries[index],
-            enforce_50p_source_budget=timeline.frame_rate.ticks_per_frame == 2400,
-            serialized_source=_serialize_source_start(clip, audio_grid=audio_grid),
+            timeline_in_ticks=tl_in,
+            timeline_out_ticks=tl_out,
+            offset_ticks=tl_in,
+            enforce_50p_source_budget=(not mixed_rate_mode and timeline.frame_rate.ticks_per_frame == 2400),
+            serialized_source=serialized,
+            mixed_rate_mode=mixed_rate_mode,
+            project_rate=timeline.frame_rate,
         )
         timings.append(timing)
         main_timing_by_key[(clip.track_id, clip.logical_clip_id)] = timing
@@ -403,18 +522,21 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
                 parent_timing.start_ticks + item_start - parent_timing.timeline_in_ticks
             )
             parent_origin_ticks = parent.source_timecode_origin_ticks
-            absolute_offset_ticks = frame_boundary_ticks(
-                parent_origin_ticks + raw_offset_ticks,
-                timeline.frame_rate,
-            )
-            if absolute_offset_ticks < parent_origin_ticks + parent_timing.start_ticks:
-                absolute_offset_ticks += timeline.frame_rate.ticks_per_frame
-            ticks_to_exact_frame(
-                absolute_offset_ticks,
-                timeline.frame_rate,
-                field="connected child offset",
-            )
-            offset_ticks = absolute_offset_ticks - parent_origin_ticks
+            if mixed_rate_mode:
+                offset_ticks = raw_offset_ticks
+            else:
+                absolute_offset_ticks = frame_boundary_ticks(
+                    parent_origin_ticks + raw_offset_ticks,
+                    timeline.frame_rate,
+                )
+                if absolute_offset_ticks < parent_origin_ticks + parent_timing.start_ticks:
+                    absolute_offset_ticks += timeline.frame_rate.ticks_per_frame
+                ticks_to_exact_frame(
+                    absolute_offset_ticks,
+                    timeline.frame_rate,
+                    field="connected child offset",
+                )
+                offset_ticks = absolute_offset_ticks - parent_origin_ticks
             if (
                 offset_ticks < parent_timing.start_ticks
                 or offset_ticks >= parent_timing.start_ticks + parent_timing.duration_ticks
@@ -422,7 +544,7 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
                 raise _clip_error(
                     item,
                     "connected child offset",
-                    absolute_offset_ticks,
+                    parent_origin_ticks + offset_ticks,
                     f"[{parent_origin_ticks + parent_timing.start_ticks}, "
                     f"{parent_origin_ticks + parent_timing.start_ticks + parent_timing.duration_ticks})",
                 )
@@ -434,18 +556,31 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
             # Keep the exact Alignment delta while solving the two serialized
             # coordinates together; rounding offset alone would move the child.
             desired_child_start = offset_ticks + canonical_delta
-            serialized_source = _serialize_source_start(
-                item,
-                desired_start_ticks=desired_child_start,
-                audio_grid=audio_grid,
-            )
-            serialized_delta = serialized_source[0] - offset_ticks
-            sync_error = serialized_delta - canonical_delta
-            source_rate = serialized_source[2]
-            _validate_sync(
-                item, sync_error, project_rate=timeline.frame_rate, source_rate=source_rate,
-                parent_rate=parent.source_nominal_frame_rate,
-            )
+            if mixed_rate_mode:
+                serialized_source = _solve_mixed_rate_source_start(
+                    item,
+                    desired_start_ticks=desired_child_start,
+                    duration_ticks=item_end - item_start,
+                    project_rate=timeline.frame_rate,
+                    audio_grid=audio_grid,
+                    is_child=True,
+                    parent_rate=parent.source_nominal_frame_rate,
+                )
+                serialized_delta = serialized_source[0] - offset_ticks
+                sync_error = serialized_delta - canonical_delta
+            else:
+                serialized_source = _serialize_source_start(
+                    item,
+                    desired_start_ticks=desired_child_start,
+                    audio_grid=audio_grid,
+                )
+                serialized_delta = serialized_source[0] - offset_ticks
+                sync_error = serialized_delta - canonical_delta
+                source_rate = serialized_source[2]
+                _validate_sync(
+                    item, sync_error, project_rate=timeline.frame_rate, source_rate=source_rate,
+                    parent_rate=parent.source_nominal_frame_rate,
+                )
             timing = _make_fcpxml_clip_timing(
                 item,
                 timeline_in_ticks=item_start,
@@ -455,7 +590,9 @@ def project_fcpxml_timing(timeline: NleHandoffTimeline) -> FcpxmlTimingProjectio
                 canonical_alignment_delta_ticks=canonical_delta,
                 serialized_alignment_delta_ticks=serialized_delta,
                 sync_error_ticks=sync_error,
-                enforce_50p_source_budget=timeline.frame_rate.ticks_per_frame == 2400,
+                enforce_50p_source_budget=(not mixed_rate_mode and timeline.frame_rate.ticks_per_frame == 2400),
+                mixed_rate_mode=mixed_rate_mode,
+                project_rate=timeline.frame_rate,
             )
             timings.append(timing)
 

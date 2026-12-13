@@ -36,6 +36,7 @@ from roughcut.domain.readable_transcript import (
     ContinuousSelectionResolution,
     ExactRefTransform,
     ExactSequenceCaret,
+    FineUnitTextSpan,
     MarkdownExportResult,
     ReadableParagraph,
     ReadableSegmentRef,
@@ -878,38 +879,166 @@ def _whole_paragraph_refs(
     ]
 
 
+def _parse_partial_bounds(
+    paragraph: ReadableParagraph,
+    selection: dict[str, object],
+) -> tuple[int, int]:
+    has_start = "start_offset" in selection
+    has_end = "end_offset" in selection
+    has_quote = "quote" in selection
+    occurrence = selection.get("occurrence")
+
+    if has_start != has_end:
+        raise ProjectError("selection start_offset and end_offset must be provided together")
+    if not has_start and not has_quote:
+        raise ProjectError("selection requires offsets or quote")
+    if occurrence is not None and not has_quote:
+        raise ProjectError("selection occurrence requires quote")
+
+    start: int | None = None
+    end: int | None = None
+    quote: str | None = None
+
+    if has_start:
+        raw_start = selection.get("start_offset")
+        raw_end = selection.get("end_offset")
+        if (
+            isinstance(raw_start, bool)
+            or not isinstance(raw_start, int)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_end, int)
+            or raw_start < 0
+            or raw_end <= raw_start
+            or raw_end > len(paragraph.text)
+        ):
+            raise ProjectError("selection offsets and quote do not match the paragraph")
+        start, end = raw_start, raw_end
+
+    if has_quote:
+        raw_quote = selection.get("quote")
+        if not isinstance(raw_quote, str) or not raw_quote:
+            raise ProjectError("selection offsets and quote do not match the paragraph")
+        quote = raw_quote
+        occurrences = _occurrences(paragraph.text, quote)
+        if not occurrences:
+            raise ProjectError("selection quote was not found in the paragraph")
+        if len(occurrences) > 1 and occurrence is None:
+            raise ProjectError("selection occurrence is required for repeated text")
+        if occurrence is not None and (
+            isinstance(occurrence, bool)
+            or not isinstance(occurrence, int)
+            or occurrence < 0
+            or occurrence >= len(occurrences)
+        ):
+            raise ProjectError("selection occurrence does not match its offset")
+        if start is not None and end is not None:
+            if paragraph.text[start:end] != quote:
+                raise ProjectError("selection offsets and quote do not match the paragraph")
+            if occurrence is not None and occurrences[occurrence] != start:
+                raise ProjectError("selection occurrence does not match its offset")
+        else:
+            matched_index = occurrence if occurrence is not None else 0
+            start = occurrences[matched_index]
+            end = start + len(quote)
+
+    assert start is not None and end is not None
+    return start, end
+
+
+def _span_spoken_bounds(segment_text: str, span: FineUnitTextSpan) -> tuple[int, int] | None:
+    first: int | None = None
+    last: int | None = None
+    for index in range(span.start_offset, span.end_offset):
+        if not _display_only(segment_text[index]):
+            if first is None:
+                first = index
+            last = index + 1
+    if first is None or last is None:
+        return None
+    return first, last
+
+
+def _match_fine_unit_bounds(
+    spans: tuple[FineUnitTextSpan, ...],
+    segment_text: str,
+    local_start: int,
+    local_end: int,
+    *,
+    allow_exact_punctuation: bool,
+    fine_unit_count: int,
+) -> tuple[int, int] | None:
+    start_span: FineUnitTextSpan | None = None
+    end_span: FineUnitTextSpan | None = None
+
+    if allow_exact_punctuation:
+        start_span = next((span for span in spans if span.start_offset == local_start), None)
+        end_span = next((span for span in spans if span.end_offset == local_end), None)
+        if start_span is None:
+            for span in spans:
+                spoken = _span_spoken_bounds(segment_text, span)
+                if spoken is not None and spoken[0] == local_start:
+                    start_span = span
+                    break
+        if end_span is None:
+            for span in spans:
+                spoken = _span_spoken_bounds(segment_text, span)
+                if spoken is not None and spoken[1] == local_end:
+                    end_span = span
+                    break
+    else:
+        for pos, span in enumerate(spans):
+            spoken = _span_spoken_bounds(segment_text, span)
+            if spoken is None:
+                continue
+            if spoken[0] == local_start:
+                start_span = span
+                break
+            if span.start_offset == local_start:
+                # Leading display-only characters absorbed into span 0 are only exact
+                # when no standalone punctuation fine units were dropped before it.
+                if local_start < spoken[0] and span.fine_unit_index > 0:
+                    return None
+                start_span = span
+                break
+
+        for pos, span in enumerate(spans):
+            spoken = _span_spoken_bounds(segment_text, span)
+            if spoken is None:
+                continue
+            if spoken[1] == local_end:
+                end_span = span
+                break
+            if span.end_offset == local_end:
+                # Trailing display-only characters absorbed into this spoken span are only exact
+                # when no standalone punctuation fine units were dropped right after it.
+                next_fine_index = (
+                    spans[pos + 1].fine_unit_index
+                    if pos + 1 < len(spans)
+                    else fine_unit_count
+                )
+                if local_end > spoken[1] and next_fine_index > span.fine_unit_index + 1:
+                    return None
+                end_span = span
+                break
+
+    if (
+        start_span is None
+        or end_span is None
+        or start_span.start_offset > local_start
+        or end_span.end_offset < local_end
+        or end_span.end_offset <= start_span.start_offset
+        or end_span.unit.end_ticks <= start_span.unit.start_ticks
+    ):
+        return None
+    return start_span.unit.start_ticks, end_span.unit.end_ticks
+
+
 def _resolve_partial(
     state: _ViewState,
     paragraph: ReadableParagraph,
     selection: dict[str, object],
 ) -> tuple[list[ResolvedSelectionRef], bool]:
-    start = selection.get("start_offset")
-    end = selection.get("end_offset")
-    quote = selection.get("quote")
-    occurrence = selection.get("occurrence")
-    if (
-        isinstance(start, bool)
-        or not isinstance(start, int)
-        or isinstance(end, bool)
-        or not isinstance(end, int)
-        or not isinstance(quote, str)
-        or start < 0
-        or end <= start
-        or end > len(paragraph.text)
-        or paragraph.text[start:end] != quote
-    ):
-        raise ProjectError("selection offsets and quote do not match the paragraph")
-    occurrences = _occurrences(paragraph.text, quote)
-    if len(occurrences) > 1 and occurrence is None:
-        raise ProjectError("selection occurrence is required for repeated text")
-    if occurrence is not None and (
-        isinstance(occurrence, bool)
-        or not isinstance(occurrence, int)
-        or occurrence < 0
-        or occurrence >= len(occurrences)
-        or occurrences[occurrence] != start
-    ):
-        raise ProjectError("selection occurrence does not match its offset")
+    start, end = _parse_partial_bounds(paragraph, selection)
 
     segments = _paragraph_segments(state, paragraph)
     spans: list[tuple[TranscriptSegment, int, int]] = []
@@ -934,23 +1063,43 @@ def _resolve_partial(
         range_end = segment.end_ticks
         canonical = segment_text
         if local_start != 0 or local_end != len(segment_text):
-            fine_spans = exact_fine_unit_spans(segment) or trusted_fine_unit_spans(segment)
-            start_span = next(
-                (span for span in fine_spans or () if span.start_offset == local_start), None
-            )
-            end_span = next(
-                (span for span in fine_spans or () if span.end_offset == local_end), None
-            )
-            if (
-                start_span is None
-                or end_span is None
-                or end_span.end_offset <= start_span.start_offset
+            # Guard spoken content BEFORE checking exact or trusted fine units so
+            # punctuation-only selections with independent ticks never create cuts.
+            if not any(
+                not _display_only(character)
+                for character in segment_text[local_start:local_end]
             ):
                 expanded = True
             else:
-                range_start = start_span.unit.start_ticks
-                range_end = end_span.unit.end_ticks
-                canonical = canonical_text_for_range(segment, range_start, range_end)
+                exact_spans = exact_fine_unit_spans(segment)
+                if exact_spans is not None:
+                    matched = _match_fine_unit_bounds(
+                        exact_spans,
+                        segment_text,
+                        local_start,
+                        local_end,
+                        allow_exact_punctuation=True,
+                        fine_unit_count=len(segment.fine_units),
+                    )
+                else:
+                    trusted_spans = trusted_fine_unit_spans(segment)
+                    matched = (
+                        _match_fine_unit_bounds(
+                            trusted_spans,
+                            segment_text,
+                            local_start,
+                            local_end,
+                            allow_exact_punctuation=False,
+                            fine_unit_count=len(segment.fine_units),
+                        )
+                        if trusted_spans is not None
+                        else None
+                    )
+                if matched is None:
+                    expanded = True
+                else:
+                    range_start, range_end = matched
+                    canonical = canonical_text_for_range(segment, range_start, range_end)
         resolved.append(
             ResolvedSelectionRef(
                 paragraph.source_id,

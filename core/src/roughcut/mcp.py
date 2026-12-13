@@ -1060,6 +1060,20 @@ TOOLS = (
                 "alignment_artifact_id": {
                     "oneOf": [{"type": "string", "minLength": 1}, {"type": "null"}]
                 },
+                "path_rewrite": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "from_prefix": {"type": "string", "minLength": 1},
+                                "to_prefix": {"type": "string", "minLength": 1},
+                            },
+                            "required": ["from_prefix", "to_prefix"],
+                            "additionalProperties": False,
+                        },
+                        {"type": "null"},
+                    ]
+                },
             },
             "required": [
                 "project_path", "run_id", "action_id", "edit_version_id",
@@ -2119,13 +2133,17 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
             _reject_unexpected_arguments(
                 arguments,
                 "project_path", "run_id", "action_id", "edit_version_id",
-                "expected_revision", "route", "destination", "alignment_artifact_id", "target_nle",
+                "expected_revision", "route", "destination", "alignment_artifact_id",
+                "target_nle", "path_rewrite",
             )
             if "alignment_artifact_id" not in arguments:
                 raise ValueError("alignment_artifact_id is required")
             alignment_artifact_id = arguments.get("alignment_artifact_id")
             if alignment_artifact_id is not None and not isinstance(alignment_artifact_id, str):
                 raise ValueError("alignment_artifact_id must be a string or null")
+            raw_path_rewrite = arguments.get("path_rewrite")
+            if raw_path_rewrite is not None and not isinstance(raw_path_rewrite, dict):
+                raise ValueError("path_rewrite must be an object or null")
             outcome = approve_nle_export(
                 Path(_string_argument(arguments, "project_path")),
                 run_id=_string_argument(arguments, "run_id"),
@@ -2139,6 +2157,7 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
                     _string_argument(arguments, "target_nle")
                     if "target_nle" in arguments else "final_cut"
                 ),
+                **({"path_rewrite": raw_path_rewrite} if raw_path_rewrite is not None else {}),
             )
             payload = health()
             payload.update(outcome.to_dict())

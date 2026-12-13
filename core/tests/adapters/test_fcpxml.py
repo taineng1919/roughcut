@@ -642,7 +642,6 @@ def test_fcpxml_paired_connected_start_overflow_fails_closed(tmp_path: Path) -> 
     with pytest.raises(NleHandoffError, match="exceeds original Source"):
         write_fcpxml(constrained)
 
-
 def test_fcpxml_rejects_project_duration_not_on_source_grid(tmp_path: Path) -> None:
     base = build_mixed_rate_timeline(
         tmp_path,
@@ -681,3 +680,331 @@ def test_fcpxml_source_range_overrun_fails_closed(tmp_path: Path) -> None:
 
     with pytest.raises(NleHandoffError, match="exceeds original Source"):
         write_fcpxml(constrained)
+
+
+def test_fcpxml_1_10_mixed_rate_25p_with_ntsc_2997_df_sony_50p_and_qwen_10ms_ticks(
+    tmp_path: Path,
+) -> None:
+    import xml.etree.ElementTree as ET
+    from roughcut.adapters.fcpxml import FCPXML_DAVINCI_VERSION
+    from roughcut.adapters.nle_clip_organization import coalesce_nle_clips
+    from roughcut.domain.nle_handoff import (
+        NleHandoffClip,
+        NleHandoffTimeline,
+        NleHandoffTrack,
+        NlePathRewrite,
+    )
+    from roughcut.domain.time import TICKS_PER_SECOND, RationalRate
+
+    dji_rate = RationalRate(30_000, 1_001)  # 4004 ticks/frame
+    sony_rate = RationalRate(50, 1)  # 2400 ticks/frame
+    proj_rate = RationalRate(25, 1)  # 4800 ticks/frame
+    dji_origin = 2_502_325 * dji_rate.ticks_per_frame
+    sony_origin = 500_000 * sony_rate.ticks_per_frame
+
+    dji_path = tmp_path / "mount" / "朱子涵素材" / "DJI_0001.MP4"
+    sony_path = tmp_path / "mount" / "朱子涵素材" / "C5887.MP4"
+    placeholder_path = tmp_path / "mount" / "exports" / "out_placeholder_media" / "phm_1.mp4"
+
+    # Two contiguous 10ms Qwen-aligned DJI 29.97p DF clips + synced Sony 50p aux clips + placeholder
+    # Clip 1 starts at 1200 ticks (10ms) -> quantizes to frame 0 (0 ticks),
+    # while synced Sony 50p child starts at 0 ticks -> desired_child_start = -1200 ticks (R1 P1 #6!)
+    clip1_dur = 2 * TICKS_PER_SECOND + 1_200  # 2.01s -> quantizes to 2.00s (50 proj frames)
+    clip2_dur = 3 * TICKS_PER_SECOND - 1_200  # 2.99s -> timeline end 5.00s (75 proj frames)
+    main_1 = NleHandoffClip(
+        logical_clip_id="clip_dji_1",
+        source_id="src_dji",
+        source_locator=dji_path,
+        source_duration_ticks=60 * TICKS_PER_SECOND,
+        source_display_name="01_主轨_DJI",
+        source_width=3840,
+        source_height=2160,
+        source_nominal_frame_rate=dji_rate,
+        source_is_vfr=False,
+        source_audio_sample_rate=48_000,
+        source_in_ticks=1_200,
+        source_out_ticks=1_200 + clip1_dur,
+        timeline_in_ticks=0,
+        timeline_out_ticks=clip1_dur,
+        camera_id="main",
+        track_id="main",
+        media_types=("video", "audio"),
+        av_link_id="link_1",
+        source_timecode_origin_ticks=dji_origin,
+        source_timecode_is_drop_frame=True,
+        source_video_duration_ticks=1_500 * dji_rate.ticks_per_frame,
+        source_audio_channels=2,
+    )
+    main_2 = NleHandoffClip(
+        logical_clip_id="clip_dji_2",
+        source_id="src_dji",
+        source_locator=dji_path,
+        source_duration_ticks=60 * TICKS_PER_SECOND,
+        source_display_name="01_主轨_DJI",
+        source_width=3840,
+        source_height=2160,
+        source_nominal_frame_rate=dji_rate,
+        source_is_vfr=False,
+        source_audio_sample_rate=48_000,
+        source_in_ticks=1_200 + clip1_dur,
+        source_out_ticks=1_200 + clip1_dur + clip2_dur,
+        timeline_in_ticks=clip1_dur,
+        timeline_out_ticks=clip1_dur + clip2_dur,
+        camera_id="main",
+        track_id="main",
+        media_types=("video", "audio"),
+        av_link_id="link_2",
+        source_timecode_origin_ticks=dji_origin,
+        source_timecode_is_drop_frame=True,
+        source_video_duration_ticks=1_500 * dji_rate.ticks_per_frame,
+        source_audio_channels=2,
+    )
+    placeholder_dur = 2 * TICKS_PER_SECOND
+    main_ph = NleHandoffClip(
+        logical_clip_id="clip_ph",
+        source_id="phm_1",
+        source_locator=placeholder_path,
+        source_duration_ticks=placeholder_dur,
+        source_display_name="解说占位",
+        source_width=1920,
+        source_height=1080,
+        source_nominal_frame_rate=proj_rate,
+        source_is_vfr=False,
+        source_audio_sample_rate=48_000,
+        source_in_ticks=0,
+        source_out_ticks=placeholder_dur,
+        timeline_in_ticks=5 * TICKS_PER_SECOND,
+        timeline_out_ticks=7 * TICKS_PER_SECOND,
+        camera_id="main",
+        track_id="main",
+        media_types=("video", "audio"),
+        av_link_id="link_ph",
+        is_placeholder=True,
+        source_video_duration_ticks=placeholder_dur,
+        source_audio_channels=2,
+    )
+    aux_1 = NleHandoffClip(
+        logical_clip_id="aux_sony_1",
+        source_id="src_sony",
+        source_locator=sony_path,
+        source_duration_ticks=60 * TICKS_PER_SECOND,
+        source_display_name="副_Sony_50p",
+        source_width=1920,
+        source_height=1080,
+        source_nominal_frame_rate=sony_rate,
+        source_is_vfr=False,
+        source_audio_sample_rate=48_000,
+        source_in_ticks=0,
+        source_out_ticks=clip1_dur,
+        timeline_in_ticks=0,
+        timeline_out_ticks=clip1_dur,
+        camera_id="aux_tele",
+        track_id="aux_tele",
+        media_types=("video", "audio"),
+        av_link_id="link_aux_1",
+        source_timecode_origin_ticks=sony_origin,
+        source_timecode_is_drop_frame=False,
+        source_video_duration_ticks=3_000 * sony_rate.ticks_per_frame,
+        source_audio_channels=2,
+    )
+    aux_2 = replace(
+        aux_1,
+        logical_clip_id="aux_sony_2",
+        source_in_ticks=clip1_dur,
+        source_out_ticks=clip1_dur + clip2_dur,
+        timeline_in_ticks=clip1_dur,
+        timeline_out_ticks=clip1_dur + clip2_dur,
+        av_link_id="link_aux_2",
+    )
+    aux_ph = replace(
+        main_ph,
+        logical_clip_id="aux_ph",
+        camera_id="aux_tele",
+        track_id="aux_tele",
+        av_link_id="link_aux_ph",
+    )
+    timeline = NleHandoffTimeline(
+        project_id="proj_mixed",
+        timebase=TICKS_PER_SECOND,
+        frame_rate=proj_rate,
+        video_width=1920,
+        video_height=1080,
+        audio_sample_rate=48_000,
+        duration_ticks=7 * TICKS_PER_SECOND,
+        tracks=(
+            NleHandoffTrack("main", "main", "main", ("video", "audio"), (main_1, main_2, main_ph)),
+            NleHandoffTrack("aux_tele", "aux_tele", "auxiliary", ("video", "audio"), (aux_1, aux_2, aux_ph)),
+        ),
+    )
+
+    # Default Final Cut 1.14 mode MUST still fail closed on mixed 25p x 29.97p (zero regression!)
+    with pytest.raises(NleHandoffError, match="source frame grid"):
+        write_fcpxml(timeline)
+
+    # DaVinci Resolve FCPXML 1.10 mixed-rate mode + broad path_rewrite covering tmp_path/mount
+    rewrite = NlePathRewrite(str(tmp_path / "mount"), "/Volumes/wWDSSD1T")
+    xml_bytes = write_fcpxml(
+        timeline,
+        fcpxml_version=FCPXML_DAVINCI_VERSION,
+        mixed_rate_mode=True,
+        path_rewrite=rewrite,
+    )
+    root = ET.fromstring(xml_bytes)
+    assert root.attrib["version"] == "1.10"
+    formats = {el.attrib["id"]: el.attrib for el in root.findall("./resources/format")}
+    assert any(fmt.get("frameDuration") == "1001/30000s" for fmt in formats.values())
+    assert any(fmt.get("frameDuration") == "1/50s" for fmt in formats.values())
+    assert any(fmt.get("frameDuration") == "1/25s" for fmt in formats.values())
+
+    # Original SourceAssets are rewritten; placeholder companion is NOT rewritten (R1 P1 #7!)
+    assets = {el.attrib["uid"]: el.find("media-rep").attrib["src"] for el in root.findall("./resources/asset")}  # type: ignore[union-attr]
+    assert assets["src_dji"].startswith("file:///Volumes/wWDSSD1T/")
+    assert assets["src_sony"].startswith("file:///Volumes/wWDSSD1T/")
+    assert assets["phm_1"] == placeholder_path.as_uri()
+
+    # tcFormat DF on DJI 29.97 DF clips and NDF on Sony 50p clips
+    spine_clips = root.findall("./library/event/project/sequence/spine/asset-clip")
+    assert spine_clips[0].attrib["tcFormat"] == "DF"
+    connected_children = spine_clips[0].findall("./asset-clip")
+    assert connected_children and connected_children[0].attrib["tcFormat"] == "NDF"
+
+    # Coalesce in mixed_rate_mode preserves playback invariants cleanly
+    coalesced, _members = coalesce_nle_clips(timeline, route="fcpxml", mixed_rate_mode=True)
+    assert len(coalesced.main_track.clips) >= 2
+
+
+def test_fcpxml_mixed_rate_eof_stepback_and_negative_child_sync_limits(tmp_path: Path) -> None:
+    from roughcut.adapters.nle_time import project_fcpxml_timing
+    from roughcut.domain.nle_handoff import NleHandoffClip, NleHandoffTimeline, NleHandoffTrack
+    from roughcut.domain.time import TICKS_PER_SECOND, RationalRate
+
+    dji_rate = RationalRate(30_000, 1_001)  # 4004
+    sony_rate = RationalRate(50, 1)  # 2400
+    proj_rate = RationalRate(25, 1)  # 4800
+
+    def make_pair(*, main_in: int, main_dur_playable: int, child_in: int, child_dur_playable: int, dur: int):
+        main = NleHandoffClip(
+            logical_clip_id="m1",
+            source_id="src_m",
+            source_locator=tmp_path / "m.mp4",
+            source_duration_ticks=max(main_dur_playable, main_in + dur),
+            source_display_name="main",
+            source_width=3840,
+            source_height=2160,
+            source_nominal_frame_rate=dji_rate,
+            source_is_vfr=False,
+            source_audio_sample_rate=48_000,
+            source_in_ticks=main_in,
+            source_out_ticks=main_in + dur,
+            timeline_in_ticks=0,
+            timeline_out_ticks=dur,
+            camera_id="main",
+            track_id="main",
+            media_types=("video", "audio"),
+            av_link_id="l_m",
+            source_video_duration_ticks=main_dur_playable,
+            source_audio_channels=2,
+        )
+        aux = NleHandoffClip(
+            logical_clip_id="a1",
+            source_id="src_a",
+            source_locator=tmp_path / "a.mp4",
+            source_duration_ticks=max(child_dur_playable, child_in + dur),
+            source_display_name="aux",
+            source_width=1920,
+            source_height=1080,
+            source_nominal_frame_rate=sony_rate,
+            source_is_vfr=False,
+            source_audio_sample_rate=48_000,
+            source_in_ticks=child_in,
+            source_out_ticks=child_in + dur,
+            timeline_in_ticks=0,
+            timeline_out_ticks=dur,
+            camera_id="aux",
+            track_id="aux",
+            media_types=("video", "audio"),
+            av_link_id="l_a",
+            source_video_duration_ticks=child_dur_playable,
+            source_audio_channels=2,
+        )
+        return NleHandoffTimeline(
+            project_id="proj_edge",
+            timebase=TICKS_PER_SECOND,
+            frame_rate=proj_rate,
+            video_width=1920,
+            video_height=1080,
+            audio_sample_rate=48_000,
+            duration_ticks=dur,
+            tracks=(
+                NleHandoffTrack("main", "main", "main", ("video", "audio"), (main,)),
+                NleHandoffTrack("aux", "aux", "auxiliary", ("video", "audio"), (aux,)),
+            ),
+        )
+
+    # 1) Child desired start = -2000 exceeds 50p half-frame (1200) -> MUST fail closed
+    tl_neg_over = make_pair(
+        main_in=2_000, main_dur_playable=10 * TICKS_PER_SECOND,
+        child_in=0, child_dur_playable=10 * TICKS_PER_SECOND,
+        dur=TICKS_PER_SECOND,
+    )
+    with pytest.raises(NleHandoffError, match="quantization_sync_error_ticks"):
+        project_fcpxml_timing(tl_neg_over, mixed_rate_mode=True)
+
+    # 2) Child EOF step-back on exact half-frame boundary (desired = 1200 -> frame 1 = 2400 overruns,
+    #    frame 0 = 0 fits playable AND sync_error = -1200 == 50p half-frame) -> succeeds!
+    tl_eof_ok = make_pair(
+        main_in=0, main_dur_playable=10 * TICKS_PER_SECOND,
+        child_in=1_200, child_dur_playable=TICKS_PER_SECOND + 1_200,
+        dur=TICKS_PER_SECOND,
+    )
+    proj_ok = project_fcpxml_timing(tl_eof_ok, mixed_rate_mode=True)
+    assert proj_ok.for_clip(tl_eof_ok.auxiliary_tracks[0].clips[0]).start_ticks == 0
+    assert proj_ok.for_clip(tl_eof_ok.auxiliary_tracks[0].clips[0]).sync_error_ticks == -1_200
+
+    # 3) Child EOF step-back exceeding sync budget (desired = 1600 -> frame 1 = 2400 overruns,
+    #    frame 0 = 0 has sync_error = -1600 > 1200) -> MUST fail closed!
+    tl_eof_bad = make_pair(
+        main_in=0, main_dur_playable=10 * TICKS_PER_SECOND,
+        child_in=1_600, child_dur_playable=TICKS_PER_SECOND + 1_600,
+        dur=TICKS_PER_SECOND,
+    )
+    with pytest.raises(NleHandoffError, match="exceeds original Source"):
+        project_fcpxml_timing(tl_eof_bad, mixed_rate_mode=True)
+
+
+def test_nle_path_rewrite_cross_os_component_matching_and_validation() -> None:
+    from roughcut.domain.nle_handoff import NlePathRewrite, rewrite_locator_to_uri
+
+    # POSIX -> POSIX (CJK, spaces, #)
+    rw_posix = NlePathRewrite("/Users/wfstation/NetworkShares/", "/Volumes/wWDSSD1T/")
+    assert (
+        rewrite_locator_to_uri(Path("/Users/wfstation/NetworkShares/朱子涵/a b#1.MP4"), rw_posix)
+        == "file:///Volumes/wWDSSD1T/%E6%9C%B1%E5%AD%90%E6%B6%B5/a%20b%231.MP4"
+    )
+    # Component boundary: /Users/wfstation/NetworkShares2 must NOT match /Users/wfstation/NetworkShares
+    unmatched = Path("/Users/wfstation/NetworkShares2/clip.mp4")
+    assert rewrite_locator_to_uri(unmatched, rw_posix) == unmatched.as_uri()
+
+    # POSIX -> Windows drive & Windows UNC
+    rw_win = NlePathRewrite("/mnt/media", r"D:\Projects")
+    assert (
+        rewrite_locator_to_uri(Path("/mnt/media/sub/clip 1.mp4"), rw_win)
+        == "file:///D:/Projects/sub/clip%201.mp4"
+    )
+    rw_unc = NlePathRewrite("/mnt/media", r"\\NAS\Share")
+    assert (
+        rewrite_locator_to_uri(Path("/mnt/media/朱子涵/c.mp4"), rw_unc)
+        == "file://NAS/Share/%E6%9C%B1%E5%AD%90%E6%B6%B5/c.mp4"
+    )
+
+    # Invalid prefixes fail closed
+    for bad_from, bad_to in (
+        ("relative/path", "/Volumes/out"),
+        ("/mnt/../etc", "/Volumes/out"),
+        ("file:///mnt/media", "/Volumes/out"),
+        ("/mnt/media", r"\\NAS"),
+        ("/mnt/media", "D:relative"),
+    ):
+        with pytest.raises(NleHandoffError) as caught:
+            NlePathRewrite(bad_from, bad_to)
+        assert caught.value.code == "nle_export_invalid_arguments"

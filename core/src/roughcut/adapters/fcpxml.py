@@ -18,24 +18,37 @@ from roughcut.domain.nle_handoff import (
     NleHandoffClip,
     NleHandoffError,
     NleHandoffTimeline,
+    NlePathRewrite,
+    format_clip_media_uri,
 )
 from roughcut.domain.time import RationalRate
 
 FCPXML_VERSION = "1.14"
+FCPXML_DAVINCI_VERSION = "1.10"
 FCPXML_AUDIO_ONLY_FORMAT_ID = "format-audio-only"
 
 
-def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
-    """Return deterministic FCPXML 1.14 bytes without reading project state."""
+def write_fcpxml(
+    timeline: NleHandoffTimeline,
+    *,
+    fcpxml_version: str = FCPXML_VERSION,
+    mixed_rate_mode: bool = False,
+    path_rewrite: NlePathRewrite | None = None,
+) -> bytes:
+    """Return deterministic FCPXML bytes without reading project state."""
 
     if FCPXML_EXPORT_PROFILE != "roughcut_fcpxml_1_14":
         raise ValueError("FCPXML export profile identity changed")
-    timeline, clip_members = coalesce_nle_clips(timeline, route="fcpxml")
+    if fcpxml_version not in {FCPXML_VERSION, FCPXML_DAVINCI_VERSION}:
+        raise _error(f"unsupported FCPXML version {fcpxml_version!r}")
+    timeline, clip_members = coalesce_nle_clips(
+        timeline, route="fcpxml", mixed_rate_mode=mixed_rate_mode,
+    )
     sources = _source_catalog(timeline)
-    timing = project_fcpxml_timing(timeline)
+    timing = project_fcpxml_timing(timeline, mixed_rate_mode=mixed_rate_mode)
     project_format_id = _project_format_id(timeline)
     source_formats = _source_format_catalog(sources)
-    root = ET.Element("fcpxml", {"version": FCPXML_VERSION})
+    root = ET.Element("fcpxml", {"version": fcpxml_version})
     resources = ET.SubElement(root, "resources")
     ET.SubElement(
         resources,
@@ -98,7 +111,7 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
             "media-rep",
             {
                 "kind": "original-media",
-                "src": clip.source_locator.as_uri(),
+                "src": format_clip_media_uri(clip, path_rewrite=path_rewrite),
             },
         )
 
@@ -117,6 +130,7 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
     )
     spine = ET.SubElement(sequence, "spine")
     main_clips = timeline.main_track.clips
+    include_tc_format = fcpxml_version == FCPXML_DAVINCI_VERSION
     for main_clip in main_clips:
         main_element = _asset_clip(
             main_clip,
@@ -124,6 +138,7 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
             format_id=_clip_format_id(main_clip, source_formats),
             include_lane=False,
             logical_clip_ids=clip_members[main_clip.logical_clip_id],
+            include_tc_format=include_tc_format,
         )
         spine.append(main_element)
         for lane, track in enumerate(timeline.auxiliary_tracks, start=1):
@@ -138,6 +153,7 @@ def write_fcpxml(timeline: NleHandoffTimeline) -> bytes:
                             lane=lane,
                             parent_origin_ticks=main_clip.source_timecode_origin_ticks,
                             logical_clip_ids=clip_members[auxiliary_clip.logical_clip_id],
+                            include_tc_format=include_tc_format,
                         )
                     )
         _add_audio_channels(main_element, main_clip, mute=False)
@@ -158,6 +174,7 @@ def _asset_clip(
     logical_clip_ids: tuple[str, ...],
     lane: int | None = None,
     parent_origin_ticks: int = 0,
+    include_tc_format: bool = False,
 ) -> ET.Element:
     attributes = {
         "name": clip.source_display_name,
@@ -167,6 +184,8 @@ def _asset_clip(
         "start": fcpxml_time(timing.start_ticks + clip.source_timecode_origin_ticks),
         "duration": fcpxml_time(timing.duration_ticks),
     }
+    if include_tc_format:
+        attributes["tcFormat"] = "DF" if clip.source_timecode_is_drop_frame else "NDF"
     if include_lane:
         if lane is None or lane < 1:
             raise ValueError("connected FCPXML clip requires a positive lane")

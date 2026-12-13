@@ -655,22 +655,27 @@ def _build_multicam_alignment_artifact(
         ticks_per_second=120_000,
         verification_profile=profile,
     )
-    from roughcut.application.alignments import _overlap_evidence
+    from roughcut.application.alignments import _overlap_evidence_v6
 
-    mapped_evidence = _overlap_evidence(
+    mapped_evidence = _overlap_evidence_v6(
         "fixed_offset_verified",
         records=[
             {
-                "percentage": percentage, "main_start_ticks": start - 30_000,
+                "percentage": percentage,
+                "main_start_ticks": start - 60_000,
                 "auxiliary_start_ticks": start,
                 "auxiliary_end_ticks": start + AUDALIGN_OVERLAP_PROBE_TICKS,
-                "native_offset_seconds": "0.25", "derived_b_ticks": 0,
+                "native_offset_seconds": "0.5",
+                "derived_b_ticks": 0,
+                "status": "verified",
+                "peak_score": "0.650000",
+                "peak_z": "30.0000",
+                "peak_ratio": "8.0000",
             }
             for percentage, start in ((20, 2_880_000), (50, 7_200_000), (80, 11_520_000))
         ],
-        offsets=[0, 0, 0],
     )
-    empty_evidence = _overlap_evidence("no_candidate")
+    empty_evidence = _overlap_evidence_v6("no_candidate")
     intervals: list[AlignmentInterval] = []
     mapped_ticks = 0
     uncertain_ticks = 0
@@ -1806,7 +1811,7 @@ def fake_source_timecode_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         nle_handoff,
         "inspect_source_timecode",
-        lambda *_: SourceTimecodeResolution("confirmed_absent", 0, "fixture"),
+        lambda *_, **__: SourceTimecodeResolution("confirmed_absent", 0, "fixture"),
     )
 
 
@@ -2455,3 +2460,332 @@ def test_alignment_read_exposes_decision_coverage_including_unpaired_and_empty_t
     with pytest.raises(AlignmentError) as symlink_err:
         read_alignment(root, artifact.alignment_id, edit_version_id="edit_symlink")
     assert symlink_err.value.code == "alignment_integrity_error"
+
+
+def test_davinci_legacy_v4_fcpxml_receipt_reads_back_and_rejects_added_path_rewrite(
+    tmp_path: Path,
+) -> None:
+    import json
+    import xml.etree.ElementTree as ET
+    from roughcut.adapters.nle_export_store import NleExportStore
+    from roughcut.application.nle_handoff import (
+        NLE_EXPORT_TIMING_POLICY,
+        NLE_EXPORT_TIMING_POLICY_V5,
+        prepare_nle_export,
+    )
+    from roughcut.domain.nle_handoff import nle_export_request_hash
+
+    verified_probe = MediaProbe(
+        duration_ticks=600_000,
+        container_start_ticks=0,
+        first_content_ticks=0,
+        video_codec="h264",
+        width=1920,
+        height=1080,
+        nominal_frame_rate={"numerator": 25, "denominator": 1},
+        is_vfr=False,
+        audio_codec="aac",
+        audio_sample_rate=48_000,
+        rotation_degrees=0,
+        video_duration_ticks=600_000,
+        audio_channels=2,
+    )
+    root, edit_version_id, revision = _prepare_single_export(tmp_path, source_probe=verified_probe)
+    dest = tmp_path / "davinci_legacy.fcpxml"
+    outcome = approve_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_davinci_v4_legacy",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    assert outcome.readback is False
+    parsed = ET.fromstring(dest.read_bytes())
+    assert parsed.attrib["version"] == "1.10"
+
+    # Rewrite the persisted receipt's request_hash to simulate an existing v4 DaVinci FCPXML receipt
+    # (export_timing_policy="frame_projection_and_audio_v4", no "fcpxml_version" key).
+    prepared = prepare_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_davinci_v4_legacy",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    assert prepared.request["export_timing_policy"] == NLE_EXPORT_TIMING_POLICY_V5
+    assert prepared.request["fcpxml_version"] == "1.10"
+    legacy_v4_req = dict(prepared.request)
+    legacy_v4_req.pop("fcpxml_version")
+    legacy_v4_req["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY
+    legacy_v4_hash = nle_export_request_hash(legacy_v4_req)
+
+    from roughcut.domain.workflow import canonical_json_v1
+
+    receipt_path = root / "exports" / "handoffs" / "receipts" / "nle_davinci_v4_legacy.json"
+    receipt_payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt_payload["request_hash"] = legacy_v4_hash
+    receipt_path.write_bytes(canonical_json_v1(receipt_payload) + b"\n")
+
+    # Idempotent retry without path_rewrite MUST succeed!
+    replay = approve_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_davinci_v4_legacy",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    assert replay.readback is True
+    assert replay.receipt.request_hash == legacy_v4_hash
+
+    # Retrying the same action_id WITH path_rewrite MUST fail closed with nle_export_action_conflict!
+    with pytest.raises(NleHandoffError) as conflict:
+        approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id="nle_davinci_v4_legacy",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcpxml",
+            destination=dest,
+            alignment_artifact_id=None,
+            target_nle="davinci_resolve",
+            path_rewrite={"from_prefix": str(tmp_path), "to_prefix": "/Volumes/EditSSD"},
+        )
+    assert conflict.value.code == "nle_export_action_conflict"
+
+
+def test_approve_nle_export_path_rewrite_preserves_placeholder_companion_uri(
+    tmp_path: Path,
+) -> None:
+    import xml.etree.ElementTree as ET
+    from roughcut.adapters.fcp7_xml import write_fcp7_xml
+    from roughcut.adapters.fcpxml import FCPXML_DAVINCI_VERSION, write_fcpxml
+    from roughcut.application.nle_handoff import NlePlaceholderDelivery
+    from roughcut.domain.edit import NarrationPlaceholderClip
+    from roughcut.domain.narration_placeholder import (
+        NARRATION_PLACEHOLDER_GENERATOR,
+        NARRATION_PLACEHOLDER_LABEL,
+        NarrationPlaceholderMedia,
+        placeholder_source_asset,
+    )
+    from roughcut.domain.nle_handoff import NlePathRewrite
+
+    root = _workflow_project(tmp_path)
+    media = tmp_path / "export source.mp4"
+    media.write_bytes(b"source")
+    project = ProjectStore(root).load()
+    source = replace(
+        project.sources[0],
+        kind="video",
+        locator={"absolute_path": str(media)},
+        fingerprint=fingerprint_file(media),
+        probe=MediaProbe(
+            duration_ticks=600_000,
+            container_start_ticks=0,
+            first_content_ticks=0,
+            video_codec="h264",
+            width=1920,
+            height=1080,
+            nominal_frame_rate={"numerator": 25, "denominator": 1},
+            is_vfr=False,
+            audio_codec="aac",
+            audio_sample_rate=48_000,
+            rotation_degrees=0,
+            video_duration_ticks=600_000,
+            audio_channels=2,
+        ),
+    )
+    decision, _ = _decision(project.project_id)
+    ph_media = NarrationPlaceholderMedia(
+        media_id="phm_test_01",
+        media_version=1,
+        label=NARRATION_PLACEHOLDER_LABEL,
+        generator=NARRATION_PLACEHOLDER_GENERATOR,
+        video_frames=25,
+        font_path="/System/Library/Fonts/PingFang.ttc",
+        content_sha256="b" * 64,
+        fingerprint=SourceFingerprint(128, 1, "b" * 64),
+        probe=MediaProbe(
+            duration_ticks=120_000,
+            container_start_ticks=0,
+            first_content_ticks=0,
+            video_codec="h264",
+            width=1920,
+            height=1080,
+            nominal_frame_rate={"numerator": 25, "denominator": 1},
+            is_vfr=False,
+            audio_codec="aac",
+            audio_sample_rate=48_000,
+            rotation_degrees=0,
+            video_duration_ticks=120_000,
+            audio_channels=2,
+        ),
+        created_at="2026-10-16T00:00:00.000000Z",
+    )
+    delivered_ph = tmp_path / "out_placeholder_media" / "phm_test_01.mp4"
+    delivery = NlePlaceholderDelivery(
+        media=ph_media,
+        source=placeholder_source_asset(ph_media),
+        source_path=tmp_path / "ph_src.mp4",
+        delivered_path=delivered_ph,
+    )
+    mixed_decision = replace(
+        decision,
+        proposal_snapshot=replace(
+            decision.proposal_snapshot,
+            clips=(
+                EditClip("clip_1", source.source_id, "tr_a", "seg_1", 0, 120_000, "保留", "原声"),
+                NarrationPlaceholderClip(
+                    clip_id="clip_ph_1",
+                    narration_block_id="blk_narr_1",
+                    media_version=ph_media.media_version,
+                    media_id=ph_media.media_id,
+                    media_frames=ph_media.video_frames,
+                    source_in_ticks=0,
+                    source_out_ticks=120_000,
+                    reason="解说待配音",
+                    display_text="解说占位",
+                ),
+            ),
+            total_duration_ticks=240_000,
+        ),
+    )
+    project = replace(
+        project,
+        sources=(source,),
+        active_edit_version_id=mixed_decision.edit_version_id,
+    )
+    timeline = project_handoff_timeline(
+        project,
+        mixed_decision,
+        {source.source_id: media},
+        alignment=None,
+        placeholder_deliveries=(delivery,),
+    )
+    assert timeline.main_track.clips[0].is_placeholder is False
+    assert timeline.main_track.clips[1].is_placeholder is True
+
+    # Broad prefix covering BOTH source media and companion directory
+    rewrite = NlePathRewrite(str(tmp_path), "/Volumes/EditSSD")
+    fcpxml_root = ET.fromstring(
+        write_fcpxml(
+            timeline,
+            fcpxml_version=FCPXML_DAVINCI_VERSION,
+            mixed_rate_mode=True,
+            path_rewrite=rewrite,
+        )
+    )
+    assets = {
+        el.attrib["uid"]: el.find("media-rep").attrib["src"]  # type: ignore[union-attr]
+        for el in fcpxml_root.findall("./resources/asset")
+    }
+    assert assets[source.source_id].startswith("file:///Volumes/EditSSD/")
+    assert assets[ph_media.media_id] == delivered_ph.as_uri()
+
+    # Same SourceAsset-only companion isolation in FCP7 XML
+    fcp7_root = ET.fromstring(write_fcp7_xml(timeline, path_rewrite=rewrite))
+    pathurls = {
+        file_el.attrib["id"]: file_el.findtext("pathurl")
+        for file_el in fcp7_root.findall(".//file")
+        if file_el.find("pathurl") is not None
+    }
+    assert (pathurls[f"file-{source.source_id}"] or "").startswith("file:///Volumes/EditSSD/")
+    assert pathurls[f"file-{ph_media.media_id}"] == delivered_ph.as_uri()
+
+
+def test_davinci_fcpxml_110_backfills_and_enforces_video_eof_on_legacy_same_rate_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy 25p source lacking video_duration_ticks must probe and enforce true video EOF, never silently fall back to container duration."""
+    import json
+    from roughcut.adapters.ffprobe import ProbeError
+
+    legacy_probe = MediaProbe(
+        duration_ticks=600_000,
+        container_start_ticks=0,
+        first_content_ticks=0,
+        video_codec="h264",
+        width=1920,
+        height=1080,
+        nominal_frame_rate={"numerator": 25, "denominator": 1},
+        is_vfr=False,
+        audio_codec="aac",
+        audio_sample_rate=48_000,
+        rotation_degrees=0,
+        video_duration_ticks=None,
+        audio_channels=2,
+    )
+    root, edit_version_id, revision = _prepare_single_export(tmp_path, source_probe=legacy_probe)
+
+    # Case 1: probe_media fails -> MUST fail closed with nle_export_source_frame_extent_unknown
+    monkeypatch.setattr(nle_handoff, "probe_media", lambda _path: (_ for _ in ()).throw(ProbeError("unreadable")))
+    with pytest.raises(NleHandoffError) as missing_extent:
+        approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id="nle_legacy_eof_unknown",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcpxml",
+            destination=tmp_path / "eof_unknown.fcpxml",
+            alignment_artifact_id=None,
+            target_nle="davinci_resolve",
+        )
+    assert missing_extent.value.code == "nle_export_source_frame_extent_unknown"
+
+    # Case 2: probe_media returns real video EOF 576_000 (< 600_000 container) -> in-bounds clip emits 24/5s asset duration
+    probed = replace(legacy_probe, video_duration_ticks=576_000)
+    monkeypatch.setattr(nle_handoff, "probe_media", lambda _path: probed)
+    ok_dest = tmp_path / "eof_backfilled.fcpxml"
+    ok_outcome = approve_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_legacy_eof_backfilled",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=ok_dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    assert ok_outcome.receipt.route == "fcpxml"
+    xml_ok = ET.fromstring(ok_dest.read_bytes())
+    assert xml_ok.find(".//resources/asset").attrib["duration"] == fcpxml_time(576_000)  # type: ignore[union-attr]
+
+    # Case 3: probed video EOF is shorter than the adopted clip's source_out_ticks -> MUST reject past EOF!
+    edit_data = json.loads((root / "edits" / f"{edit_version_id}.json").read_text(encoding="utf-8"))
+    max_clip_out = max(clip["source_out_ticks"] for clip in edit_data["proposal_snapshot"]["clips"])
+    shorter_video_eof = max_clip_out - 24_000
+    assert shorter_video_eof > 0
+    monkeypatch.setattr(
+        nle_handoff,
+        "probe_media",
+        lambda _path: replace(legacy_probe, video_duration_ticks=shorter_video_eof),
+    )
+    with pytest.raises(NleHandoffError) as past_eof:
+        approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id="nle_legacy_eof_exceeded",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcpxml",
+            destination=tmp_path / "eof_exceeded.fcpxml",
+            alignment_artifact_id=None,
+            target_nle="davinci_resolve",
+        )
+    assert past_eof.value.code == "nle_export_integrity_error"
+    assert not (tmp_path / "eof_exceeded.fcpxml").exists()

@@ -148,3 +148,96 @@ def test_mcp_requires_explicit_null_or_exact_alignment_id() -> None:
         },
     )
     assert unexpected["error"]["code"] == "invalid_arguments"  # type: ignore[index]
+
+
+def test_cli_and_mcp_route_optional_path_rewrite_and_reject_partial_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake(_project_path: Path, **kwargs: object) -> _FakeOutcome:
+        calls.append(kwargs)
+        return _FakeOutcome()
+
+    monkeypatch.setattr(roughcut.cli, "approve_nle_export", fake)
+    roughcut.cli.main(
+        [
+            "approve-nle-export",
+            "--project",
+            str(tmp_path),
+            "--run-id",
+            "run_nle",
+            "--action-id",
+            "act_nle_rw",
+            "--edit-version-id",
+            "edit_nle",
+            "--expected-revision",
+            "7",
+            "--route",
+            "fcpxml",
+            "--target-nle",
+            "davinci_resolve",
+            "--destination",
+            str(tmp_path / "handoff.fcpxml"),
+            "--path-rewrite-from",
+            "/mnt/source",
+            "--path-rewrite-to",
+            "/Volumes/EditSSD",
+            "--json",
+        ]
+    )
+    capsys.readouterr()
+    assert calls[-1]["path_rewrite"] == {
+        "from_prefix": "/mnt/source",
+        "to_prefix": "/Volumes/EditSSD",
+    }
+
+    with pytest.raises(SystemExit):
+        roughcut.cli.main(
+            [
+                "approve-nle-export",
+                "--project",
+                str(tmp_path),
+                "--run-id",
+                "run_nle",
+                "--action-id",
+                "act_nle_half",
+                "--edit-version-id",
+                "edit_nle",
+                "--expected-revision",
+                "7",
+                "--route",
+                "fcpxml",
+                "--destination",
+                str(tmp_path / "handoff.fcpxml"),
+                "--path-rewrite-from",
+                "/mnt/source",
+                "--json",
+            ]
+        )
+    half_err = json.loads(capsys.readouterr().out)
+    assert half_err["error"]["code"] == "nle_export_invalid_arguments"
+
+    monkeypatch.setattr(roughcut.mcp, "approve_nle_export", fake)
+    mcp_payload = _mcp(
+        "approve_nle_export",
+        {
+            "project_path": str(tmp_path),
+            "run_id": "run_nle",
+            "action_id": "act_nle_rw",
+            "edit_version_id": "edit_nle",
+            "expected_revision": 7,
+            "route": "fcpxml",
+            "target_nle": "davinci_resolve",
+            "destination": str(tmp_path / "handoff.fcpxml"),
+            "alignment_artifact_id": None,
+            "path_rewrite": {"from_prefix": "/mnt/source", "to_prefix": "/Volumes/EditSSD"},
+        },
+    )
+    assert mcp_payload["nle_export"]["route"] == "fcpxml"
+    assert calls[-1]["path_rewrite"] == {
+        "from_prefix": "/mnt/source",
+        "to_prefix": "/Volumes/EditSSD",
+    }

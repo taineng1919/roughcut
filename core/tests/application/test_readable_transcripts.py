@@ -1343,7 +1343,6 @@ def test_markdown_publish_failure_leaves_no_half_files(
     assert not output.with_suffix(".map.json").exists()
     assert not list(tmp_path.glob(".*.tmp"))
 
-
 def test_markdown_second_temp_failure_cleans_first_temp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1374,3 +1373,326 @@ def test_markdown_second_temp_failure_cleans_first_temp(
     assert not output.exists()
     assert not output.with_suffix(".map.json").exists()
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_partial_selection_quote_only_offsets_only_qwen_words_and_punctuation_guard(
+    tmp_path: Path,
+) -> None:
+    from roughcut.application.agent_context import (
+        calculate_agent_context_hash,
+        create_edit_brief,
+    )
+    from roughcut.application.content_drafts import create_content_draft
+    from roughcut.domain.readable_transcript import canonical_text_for_range
+
+    # 1) Qwen-style word fine_units with attached trailing/leading punctuation
+    state = _fixture(tmp_path)
+    root = Path(state["root"])
+    qwen_transcript = TimedTranscript(
+        schema_version=1,
+        transcript_version_id="tr_a",
+        source_id="src_a",
+        parent_version_id=None,
+        provenance=_provenance("src_a"),
+        language="zh-CN",
+        segments=(
+            _segment(
+                "seg_qwen",
+                0,
+                120_000,
+                "其实，这孩子才跟我们讲。再说一次讲。",
+                "spk_0",
+                fine_units=(
+                    FineUnit("word", "其实，", 0, 20_000, None),
+                    FineUnit("word", "这孩子", 20_000, 45_000, None),
+                    FineUnit("word", "才跟我们", 45_000, 70_000, None),
+                    FineUnit("word", "讲。", 70_000, 85_000, None),
+                    FineUnit("word", "再说一次", 85_000, 105_000, None),
+                    FineUnit("word", "讲。", 105_000, 120_000, None),
+                ),
+            ),
+            _segment(
+                "seg_lead_quote",
+                120_000,
+                180_000,
+                "“我们出发吧。",
+                "spk_0",
+                fine_units=(
+                    FineUnit("word", "“我们", 120_000, 150_000, None),
+                    FineUnit("word", "出发吧。", 150_000, 180_000, None),
+                ),
+            ),
+        ),
+    )
+    (root / "transcripts" / "src_a" / "tr_a.json").write_text(
+        json.dumps(qwen_transcript.to_dict(), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    page = read_readable_transcript(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=1,
+        offset=0,
+        limit=20,
+    )
+    para = page.paragraphs[0]
+
+    # Quote-only trimming filler prefix "其实，" and omitting trailing "。" inside Qwen word "讲。"
+    res_quote = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=1,
+        view_hash=page.view_hash,
+        selections=[{"paragraph_id": para.paragraph_id, "quote": "这孩子才跟我们讲"}],
+    )
+    assert res_quote.mode == "exact"
+    assert len(res_quote.refs) == 1
+    assert res_quote.refs[0].start_ticks == 20_000
+    assert res_quote.refs[0].end_ticks == 85_000
+    assert res_quote.refs[0].canonical_text == canonical_text_for_range(
+        qwen_transcript.segments[0], 20_000, 85_000
+    )
+
+    # Round-trip resolved ref into content_draft_create to prove canonical_text parity
+    brief_state = create_edit_brief(
+        root,
+        theme="选段验证",
+        target_duration_ticks=600_000,
+        focus=["字级选段"],
+        allow_reorder=True,
+        expected_revision=1,
+    )
+    project_loaded = ProjectStore(root).load()
+    binding_objs = tuple(
+        SourceTranscriptBinding(item["source_id"], item["transcript_version_id"])
+        for item in state["bindings"]  # type: ignore[index]
+    )
+    context_hash = calculate_agent_context_hash(
+        root,
+        project=project_loaded,
+        bindings=binding_objs,
+        brief=brief_state.brief,
+    )
+    draft_mutation = create_content_draft(
+        root,
+        parent_draft_id=None,
+        display_title="选段验证",
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        brief_id=brief_state.brief.brief_id,
+        context_hash=context_hash,
+        expected_revision=brief_state.project_revision,
+        blocks=[
+            {
+                "block_id": "blk_1",
+                "kind": "source_excerpt",
+                "refs": [res_quote.refs[0].to_dict()],
+                "canonical_text": res_quote.refs[0].canonical_text,
+            }
+        ],
+    )
+    assert draft_mutation.content_draft.blocks[0].canonical_text == res_quote.refs[0].canonical_text
+
+    rev = draft_mutation.project_revision
+    page = read_readable_transcript(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        offset=0,
+        limit=20,
+    )
+    para = page.paragraphs[0]
+
+    # Leading attached punctuation ("“我们" selected as "我们", 2nd occurrence after "才跟我们")
+    res_lead = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page.view_hash,
+        selections=[{"paragraph_id": para.paragraph_id, "quote": "我们", "occurrence": 1}],
+    )
+    assert res_lead.mode == "exact"
+    assert (res_lead.refs[0].start_ticks, res_lead.refs[0].end_ticks) == (120_000, 150_000)
+
+    # Offsets-only (unambiguous without quote)
+    idx_start = para.text.index("这孩子")
+    idx_end = idx_start + len("这孩子才跟我们讲")
+    res_offsets = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page.view_hash,
+        selections=[
+            {
+                "paragraph_id": para.paragraph_id,
+                "start_offset": idx_start,
+                "end_offset": idx_end,
+            }
+        ],
+    )
+    assert res_offsets.mode == "exact"
+    assert (res_offsets.refs[0].start_ticks, res_offsets.refs[0].end_ticks) == (20_000, 85_000)
+
+    # Repeated quote-only without occurrence fails closed; with occurrence=1 resolves second occurrence
+    with pytest.raises(ProjectError, match="occurrence"):
+        resolve_transcript_selection(
+            root,
+            source_bindings=state["bindings"],  # type: ignore[arg-type]
+            expected_revision=rev,
+            view_hash=page.view_hash,
+            selections=[{"paragraph_id": para.paragraph_id, "quote": "讲"}],
+        )
+    res_occ = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page.view_hash,
+        selections=[{"paragraph_id": para.paragraph_id, "quote": "讲", "occurrence": 1}],
+    )
+    assert res_occ.mode == "exact"
+    assert (res_occ.refs[0].start_ticks, res_occ.refs[0].end_ticks) == (105_000, 120_000)
+
+    # Mid-word split ("这孩" inside "这孩子") MUST expand to complete segment
+    res_mid = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page.view_hash,
+        selections=[{"paragraph_id": para.paragraph_id, "quote": "这孩"}],
+    )
+    assert res_mid.mode == "expanded_to_segments"
+    assert (res_mid.refs[0].start_ticks, res_mid.refs[0].end_ticks) == (0, 120_000)
+
+    # Half-offset and occurrence-without-quote fail closed
+    with pytest.raises(ProjectError, match="together"):
+        resolve_transcript_selection(
+            root,
+            source_bindings=state["bindings"],  # type: ignore[arg-type]
+            expected_revision=rev,
+            view_hash=page.view_hash,
+            selections=[{"paragraph_id": para.paragraph_id, "start_offset": 0}],
+        )
+    with pytest.raises(ProjectError, match="occurrence requires quote"):
+        resolve_transcript_selection(
+            root,
+            source_bindings=state["bindings"],  # type: ignore[arg-type]
+            expected_revision=rev,
+            view_hash=page.view_hash,
+            selections=[
+                {
+                    "paragraph_id": para.paragraph_id,
+                    "start_offset": 0,
+                    "end_offset": 2,
+                    "occurrence": 0,
+                }
+            ],
+        )
+
+    # 2) Advisor R1 P1 #8: punctuation-only selection with independent ticks ("：‘") MUST NOT create cut!
+    _install_punctuation_gap_transcript(root)
+    page_gap = read_readable_transcript(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        offset=0,
+        limit=20,
+    )
+    gap_para = page_gap.paragraphs[0]
+    punc_only = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page_gap.view_hash,
+        selections=[{"paragraph_id": gap_para.paragraph_id, "quote": "：‘"}],
+    )
+    assert punc_only.mode == "expanded_to_segments"
+    assert (punc_only.refs[0].start_ticks, punc_only.refs[0].end_ticks) == (0, 80_000)
+
+    # Explicitly included standalone punctuation adjacent to spoken text is preserved
+    with_colon = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page_gap.view_hash,
+        selections=[{"paragraph_id": gap_para.paragraph_id, "quote": "主持人说："}],
+    )
+    assert with_colon.mode == "exact"
+    assert (with_colon.refs[0].start_ticks, with_colon.refs[0].end_ticks) == (0, 16_000)
+
+    lead_punc = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page_gap.view_hash,
+        selections=[{"paragraph_id": gap_para.paragraph_id, "quote": "：‘请"}],
+    )
+    assert lead_punc.mode == "exact"
+    assert (lead_punc.refs[0].start_ticks, lead_punc.refs[0].end_ticks) == (12_800, 22_400)
+
+    # 3) Trusted spans (corrected text with inserted punctuation not in fine_units)
+    _install_w4_e2_transcript(root)
+    page_e2 = read_readable_transcript(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        offset=0,
+        limit=20,
+    )
+    e2_para = page_e2.paragraphs[0]
+    trusted_res = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page_e2.view_hash,
+        selections=[{"paragraph_id": e2_para.paragraph_id, "quote": "好 A"}],
+    )
+    assert trusted_res.mode == "exact"
+    assert (trusted_res.refs[0].start_ticks, trusted_res.refs[0].end_ticks) == (50_000, 150_000)
+
+    # 4) Advisor VERIFY R1 P1 #4: correcting sentence-end punctuation on a segment with
+    # independent punctuation fine units ("：‘") MUST NOT silently drop explicitly selected "：‘" as "exact"!
+    _install_punctuation_gap_transcript(root)
+    gap_data = json.loads((root / "transcripts" / "src_a" / "tr_a.json").read_text(encoding="utf-8"))
+    gap_data["segments"][0]["corrected_text"] = "主持人说：‘请大家。"
+    (root / "transcripts" / "src_a" / "tr_a.json").write_text(
+        json.dumps(gap_data, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    page_gap_corr = read_readable_transcript(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        offset=0,
+        limit=20,
+    )
+    corr_para = page_gap_corr.paragraphs[0]
+    for dropped_punc_quote in ("：‘请", "主持人说：", "主持人说：‘"):
+        res_corr = resolve_transcript_selection(
+            root,
+            source_bindings=state["bindings"],  # type: ignore[arg-type]
+            expected_revision=rev,
+            view_hash=page_gap_corr.view_hash,
+            selections=[{"paragraph_id": corr_para.paragraph_id, "quote": dropped_punc_quote}],
+        )
+        assert res_corr.mode == "expanded_to_segments", dropped_punc_quote
+        assert (res_corr.refs[0].start_ticks, res_corr.refs[0].end_ticks) == (0, 80_000)
+
+    # Selecting spoken spans without dropped punctuation fine units still resolves cleanly as exact
+    res_corr_spoken = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page_gap_corr.view_hash,
+        selections=[{"paragraph_id": corr_para.paragraph_id, "quote": "请大家"}],
+    )
+    assert res_corr_spoken.mode == "exact"
+    assert (res_corr_spoken.refs[0].start_ticks, res_corr_spoken.refs[0].end_ticks) == (19_200, 28_800)
+
+    res_corr_end_punc = resolve_transcript_selection(
+        root,
+        source_bindings=state["bindings"],  # type: ignore[arg-type]
+        expected_revision=rev,
+        view_hash=page_gap_corr.view_hash,
+        selections=[{"paragraph_id": corr_para.paragraph_id, "quote": "请大家。"}],
+    )
+    assert res_corr_end_punc.mode == "exact"
+    assert (res_corr_end_punc.refs[0].start_ticks, res_corr_end_punc.refs[0].end_ticks) == (19_200, 28_800)
