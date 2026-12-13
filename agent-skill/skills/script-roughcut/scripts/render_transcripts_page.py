@@ -570,22 +570,66 @@ def _build_draft_coverage_index(
     for ve in voice_entries:
         raw_e = ve["_raw"]
         sid = str(raw_e.get("source_id") or "").strip()
-        if not sid:
-            continue
         meta = {
             "entryId": ve["entryId"],
             "no": ve["no"],
             "chapter": ve["chapter"],
             "chapterTitle": ve["chapterTitle"],
         }
+        refs = raw_e.get("refs")
+        added_from_refs = False
+        if isinstance(refs, list) and refs:
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    continue
+                ref_sid = str(ref.get("source_id") or "").strip() or sid
+                if not ref_sid:
+                    continue
+                if (
+                    isinstance(ref.get("start_ticks"), int)
+                    and not isinstance(ref.get("start_ticks"), bool)
+                    and isinstance(ref.get("end_ticks"), int)
+                    and not isinstance(ref.get("end_ticks"), bool)
+                ):
+                    st = int(ref["start_ticks"])
+                    et = int(ref["end_ticks"])
+                    if et > st:
+                        fallback_src_intervals.setdefault(ref_sid, []).append((st, et, meta))
+                        added_from_refs = True
+        if added_from_refs:
+            continue
+        if not sid:
+            continue
         asegs = raw_e.get("audioSegments")
         if isinstance(asegs, list) and asegs:
             for aseg in asegs:
-                if isinstance(aseg, dict) and aseg.get("startSeconds") is not None and aseg.get("endSeconds") is not None:
+                if not isinstance(aseg, dict):
+                    continue
+                if (
+                    isinstance(aseg.get("start_ticks"), int)
+                    and not isinstance(aseg.get("start_ticks"), bool)
+                    and isinstance(aseg.get("end_ticks"), int)
+                    and not isinstance(aseg.get("end_ticks"), bool)
+                ):
+                    st = int(aseg["start_ticks"])
+                    et = int(aseg["end_ticks"])
+                    if et > st:
+                        fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
+                elif aseg.get("startSeconds") is not None and aseg.get("endSeconds") is not None:
                     st = _sec_to_ticks(float(aseg["startSeconds"]))
                     et = _sec_to_ticks(float(aseg["endSeconds"]))
                     if et > st:
                         fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
+        elif (
+            isinstance(raw_e.get("start_ticks"), int)
+            and not isinstance(raw_e.get("start_ticks"), bool)
+            and isinstance(raw_e.get("end_ticks"), int)
+            and not isinstance(raw_e.get("end_ticks"), bool)
+        ):
+            st = int(raw_e["start_ticks"])
+            et = int(raw_e["end_ticks"])
+            if et > st:
+                fallback_src_intervals.setdefault(sid, []).append((st, et, meta))
         elif raw_e.get("startSeconds") is not None and raw_e.get("endSeconds") is not None:
             st = _sec_to_ticks(float(raw_e["startSeconds"]))
             et = _sec_to_ticks(float(raw_e["endSeconds"]))

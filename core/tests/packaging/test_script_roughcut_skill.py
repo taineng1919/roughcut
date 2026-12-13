@@ -50,7 +50,7 @@ CANONICAL_CONTRACT = ROOT / "docs" / "agent-tool-contract.md"
 
 PRIVATE_OR_MODEL_RE = re.compile(
     r"/Users/|/Volumes/|C:\\Users\\|@gmail\.com|Google Drive|"
-    r"\b(?:Gemini|Claude|GPT-[0-9]|OpenAI|Anthropic)\b",
+    r"\b(?:Gemini|Claude|GPT-[0-9]|OpenAI|Anthropic|Google|Carbon|Neon|Sol|Opus)\b",
     re.IGNORECASE,
 )
 HOST_SPECIFIC_RE = re.compile(
@@ -5004,6 +5004,547 @@ function makeCardRange(id) {
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert proc.stdout.strip() == "ORDER_B_VM_OK"
+
+
+def test_editorial_workflow_v2_contracts_and_strict_model_neutrality() -> None:
+    """Verify Branch 1 Deliverables 1-5 across all public skills with zero model/vendor names."""
+    skills_root = ROOT / "agent-skill" / "skills"
+    strict_model_re = re.compile(
+        r"\b(?:GPT-[0-9]|Gemini|Claude|OpenAI|Anthropic|Google|Codex|Carbon|Neon|Sol|Opus)\b",
+        re.IGNORECASE,
+    )
+    # Audit every Markdown skill/reference file in agent-skill/ (excluding tool-contract.md which is Core-synced)
+    for md_path in sorted(skills_root.rglob("*.md")):
+        if md_path.name == "tool-contract.md":
+            continue
+        text = md_path.read_text(encoding="utf-8")
+        assert not strict_model_re.search(text), f"Hardcoded model/vendor term leaked in {md_path}"
+        assert "朱子涵" not in text, f"Case-specific project name leaked in {md_path}"
+
+    # Deliverable 1: Emotion/atmosphere-first perception, pre-placed frame check, full relative path disambiguation
+    perception = (SKILL_DIR / "references" / "scene-perception.md").read_text(encoding="utf-8")
+    for phrase in (
+        "主观情绪与现场氛围主标签",
+        "客观音频能量（dB）",
+        "低音量哽咽",
+        "后拍现场素材前置",
+        "完整相对目录＋文件名",
+    ):
+        assert phrase in perception, f"Missing Deliverable 1 phrase in scene-perception.md: {phrase}"
+
+    # Deliverable 2: Narration trigger calibration (never auto-trigger by topic complexity)
+    create_md = (skills_root / "create-roughcut" / "SKILL.md").read_text(encoding="utf-8")
+    editorial = (SKILL_DIR / "references" / "editorial-principles.md").read_text(encoding="utf-8")
+    checklist = (SKILL_DIR / "references" / "review-checklist.md").read_text(encoding="utf-8")
+    script_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    for label, text in (
+        ("create-roughcut", create_md),
+        ("editorial-principles", editorial),
+        ("script-roughcut", script_md),
+    ):
+        for phrase in (
+            "严禁按题材复杂度自动触发微解说",
+            "平实人话",
+            "反俯视",
+            "锁准下段主语",
+            "与导视",
+            "导演授权依据",
+        ):
+            assert phrase in text, f"Missing Deliverable 2 phrase in {label}: {phrase}"
+    assert "导演授权依据" in checklist
+
+    # Deliverable 3: Exactly 2 universal editorial hard gates + 5 non-blocking lightweight reminders + dual-ledger duration
+    for phrase in (
+        "仅保留 2 条高泛用组稿硬门禁",
+        "陌生观众因果连读",
+        "不得只留结果砍掉前因",
+        "替受访者",
+        "拐杖字幕卡",
+        "采访与有声现场节奏平衡",
+        "60s",
+        "4s",
+        "全时间线总账",
+        "不重复扣减",
+        "轻量编导提示（非阻塞提醒",
+        "同空间多事件视觉转场",
+        "公开荣誉",
+        "情绪蒙太奇",
+        "公共传播观感争议",
+        "终剪精剪备选包",
+    ):
+        assert phrase in editorial, f"Missing Deliverable 3 phrase in editorial-principles.md: {phrase}"
+    revise_md = (skills_root / "revise-roughcut" / "SKILL.md").read_text(encoding="utf-8")
+    assert "陌生观众因果连读" in revise_md and "采访与有声现场节奏平衡" in revise_md
+
+    # Deliverable 4: Three-channel supplement alignment protocol (never hardcoded as family-photo-only list)
+    for phrase in (
+        "三渠道补料对齐协议",
+        "主人公/受访方提供",
+        "公开报道或官方影像引用",
+        "AI 生成意境画面辅助叙事",
+        "《待补素材清单》",
+        "粗剪期现有实拍兜底画",
+    ):
+        assert phrase in editorial, f"Missing Deliverable 4 phrase in editorial-principles.md: {phrase}"
+    assert "三渠道补料对齐协议" in script_md and "《待补素材清单》" in script_md
+    assert "三渠道补料对齐协议" in create_md and "《待补素材清单》" in create_md
+
+    # Deliverable 5: Decoupled review checklist reinforcement (no veto escalation, zero model hardcoding)
+    for phrase in (
+        "绝对模型中立、绝不升格一票否决",
+        "跳接挖空前情导致严重答非所问",
+        "半截残词未收口",
+        "现场忘词反问场外或场外乱麻直出",
+        "拍摄时序/昼夜/背景人物穿帮",
+        "变相留存",
+        "精剪再压",
+        "全时间线总账",
+    ):
+        assert phrase in checklist, f"Missing Deliverable 5 phrase in review-checklist.md: {phrase}"
+
+
+def test_taiben_av_mode_badges_rhythm_summary_and_exact_ticks_passthrough(tmp_path: Path) -> None:
+    """Verify Deliverable 6: avMode badges, rhythm summary, full_timeline_seconds, exact start_ticks/end_ticks
+    passthrough across render_review_page.py, serve_review.py, render_transcripts_page.py, and review_app.js."""
+    ren_mod = _load_module("render_review_v2_test", RENDER_SCRIPT)
+    srv_mod = _load_module("serve_review_v2_test", SERVE_SCRIPT)
+    tr_mod = _load_module("render_transcripts_v2_test", RENDER_TRANSCRIPTS_SCRIPT)
+
+    # 1. --schema example itself passes strict binding validation cleanly
+    schema_norm = ren_mod.normalize_and_validate(copy.deepcopy(ren_mod.SCHEMA_EXAMPLE), require_roughcut_binding=True)
+    assert schema_norm["full_timeline_seconds"] == 648.0
+    assert schema_norm["entries"][0]["avMode"] == "有声气口"
+    assert schema_norm["entries"][1]["avMode"] == "现场实拍"
+    assert schema_norm["entries"][1]["start_ticks"] == 1_488_000
+    assert schema_norm["entries"][1]["end_ticks"] == 2_184_000
+
+    # 2. Word-trimmed start_ticks/end_ticks win over stale untrimmed startSeconds/endSeconds and coarse stamp!
+    trimmed_data = _sample_review_data(package_id="pkg-ticks-av", draft_id="draft_ticks_01", version_label="V2")
+    trimmed_data["full_timeline_seconds"] = 24.5
+    trimmed_data["sections"] = [{"id": "01", "title": "第一章｜节奏测试", "desc": "声画与精确剪点"}]
+    trimmed_data["entries"] = [
+        {
+            "id": "S01-001",
+            "chapter": "01",
+            "subId": "1.1",
+            "subTitle": "1.1 呼吸起势",
+            "type": "画面",
+            "av_mode": "breath",  # snake_case + alias -> normalized to 有声气口
+            "exactSeconds": 4.5,
+            "text": "推门进场自然声效气口 4.5s。",
+        },
+        {
+            "id": "S01-002",
+            "chapter": "01",
+            "subId": "1.1",
+            "subTitle": "1.1 呼吸起势",
+            "type": "同期声",
+            "avMode": "live",  # alias -> 现场实拍
+            "draftBlockId": "blk_live_trim",
+            "source_id": "src_01",
+            "turns": [{"speaker": "主人公", "text": "其实我觉得应该坚持下去。"}],
+            "source": "01_现场",
+            "stamp": "00:10.00–00:20.00",  # coarse untrimmed segment stamp!
+            "startSeconds": 10.0,  # stale untrimmed startSeconds!
+            "endSeconds": 20.0,    # stale untrimmed endSeconds!
+            "start_ticks": 1_500_000,  # 12.500s exact word-trimmed in-point
+            "end_ticks": 2_100_000,    # 17.500s exact word-trimmed out-point
+            "audioSegments": [
+                {
+                    "start_ticks": 1_500_000,
+                    "end_ticks": 1_800_000,
+                    "text": "其实我觉得",
+                },
+                {
+                    "start_ticks": 1_800_000,
+                    "end_ticks": 2_100_000,
+                    "text": "应该坚持下去。",
+                },
+            ],
+        },
+        {
+            "id": "S01-003",
+            "chapter": "01",
+            "subId": "1.2",
+            "subTitle": "1.2 画外音与采访",
+            "type": "同期声",
+            "avMode": "画外音",
+            "draftBlockId": "blk_vo_refs",
+            "source_id": "src_01",
+            "turns": [{"speaker": "主人公", "text": "后来我们换了方法。"}],
+            "source": "01_现场",
+            "stamp": "00:20.00–00:30.00",
+            "refs": [
+                {"source_id": "src_01", "segment_id": "seg_2", "start_ticks": 2_640_000, "end_ticks": 3_240_000},
+            ],
+        },
+        {
+            "id": "S01-004",
+            "chapter": "01",
+            "subId": "1.2",
+            "subTitle": "1.2 画外音与采访",
+            "type": "同期声",
+            "avMode": "坐姿采访",
+            "draftBlockId": "blk_iv_aseg",
+            "source_id": "src_01",
+            "turns": [{"speaker": "受访者", "text": "那一年很关键。"}],
+            "source": "02_采访",
+            "stamp": "00:30.00–00:45.00",
+            "startSeconds": 30.0,
+            "endSeconds": 45.0,
+            "audioSegments": [
+                {"start_ticks": 3_960_000, "end_ticks": 4_560_000, "text": "那一年很关键。"},
+            ],
+        },
+    ]
+
+    in_json = tmp_path / "trimmed.json"
+    out_html = tmp_path / "trimmed.html"
+    in_json.write_text(json.dumps(trimmed_data, ensure_ascii=False), encoding="utf-8")
+    res = _run_py(RENDER_SCRIPT, "--input", str(in_json), "--output", str(out_html), "--require-roughcut-binding")
+    assert res.returncode == 0, res.stderr
+    summary = json.loads(res.stdout)
+    assert summary["full_timeline_seconds"] == 24.5
+    assert summary["av_mode_counts"] == {"有声气口": 1, "现场实拍": 1, "画外音": 1, "坐姿采访": 1}
+    # 5.0s + 5.0s + 5.0s auto-derived from exact ticks on the 3 voice entries!
+    assert summary["exact_total_seconds"] == 15.0
+
+    embedded = srv_mod._extract_embedded_data_from_bytes(out_html.read_bytes(), str(out_html))
+    e0, e1, e2, e3 = embedded["entries"]
+    assert e0["avMode"] == "有声气口" and "av_mode" not in e0
+    assert e1["avMode"] == "现场实拍"
+    assert e1["start_ticks"] == 1_500_000 and e1["end_ticks"] == 2_100_000
+    assert e1["startSeconds"] == 12.5 and e1["endSeconds"] == 17.5 and e1["exactSeconds"] == 5.0
+    assert e1["audioSegments"][0]["start_ticks"] == 1_500_000 and e1["audioSegments"][0]["endSeconds"] == 15.0
+    # refs[] propagated exact ticks (22.0s .. 27.0s) over coarse stamp (20..30)
+    assert e2["start_ticks"] == 2_640_000 and e2["end_ticks"] == 3_240_000
+    assert e2["startSeconds"] == 22.0 and e2["endSeconds"] == 27.0
+    # audioSegments[] ticks propagated (33.0s .. 38.0s) over stale startSeconds/endSeconds (30..45)
+    assert e3["start_ticks"] == 3_960_000 and e3["end_ticks"] == 4_560_000
+    assert e3["startSeconds"] == 33.0 and e3["endSeconds"] == 38.0
+
+    # 3. Fail-closed validation for malformed ticks / avMode / full_timeline_seconds
+    for bad_mut in (
+        lambda d: d["entries"][1].pop("end_ticks"),
+        lambda d: d["entries"][1].update({"start_ticks": True}),
+        lambda d: d["entries"][1].update({"start_ticks": 2_200_000, "end_ticks": 2_100_000}),
+        lambda d: d["entries"][1].update({"startTicks": 1_000_000}),
+        lambda d: d["entries"][0].update({"avMode": "现场实拍", "av_mode": "坐姿采访"}),
+        lambda d: d["entries"][0].update({"avMode": ["bad"]}),
+        lambda d: d.update({"full_timeline_seconds": -1}),
+    ):
+        bad_doc = copy.deepcopy(trimmed_data)
+        bad_mut(bad_doc)
+        with pytest.raises(ValueError):
+            ren_mod.normalize_and_validate(bad_doc, require_roughcut_binding=True)
+
+    # 4. Backward compatibility: legacy review_data without avMode / ticks / full_timeline_seconds
+    legacy_data = _sample_review_data(package_id="pkg-legacy-compat", draft_id="draft_leg", version_label="V1")
+    leg_in = tmp_path / "leg.json"
+    leg_out = tmp_path / "leg.html"
+    leg_in.write_text(json.dumps(legacy_data, ensure_ascii=False), encoding="utf-8")
+    leg_res = _run_py(RENDER_SCRIPT, "--input", str(leg_in), "--output", str(leg_out), "--require-roughcut-binding")
+    assert leg_res.returncode == 0, leg_res.stderr
+    leg_sum = json.loads(leg_res.stdout)
+    assert "av_mode_counts" not in leg_sum
+    assert "full_timeline_seconds" not in leg_sum
+    leg_emb = srv_mod._extract_embedded_data_from_bytes(leg_out.read_bytes(), str(leg_out))
+    assert "avMode" not in leg_emb["entries"][0]
+
+    # 5. serve_review.py _entry_core_seconds & _build_audio_allowlist prioritize exact ticks & emit core_start/core_end
+    fake_media = tmp_path / "src01.wav"
+    fake_media.write_bytes(b"RIFF")
+    src_cat = {"by_source_id": {"src_01": {"media_path": fake_media, "is_copied": False, "project_root": None}}, "by_display_name": {}, "by_basename": {}}
+    # Test even raw un-normalized entry with conflicting stale startSeconds vs exact start_ticks
+    raw_conflict_data = {
+        "entries": [
+            {
+                "id": "E_TICKS",
+                "type": "同期声",
+                "source_id": "src_01",
+                "stamp": "00:10.00–00:20.00",
+                "startSeconds": 10.0,
+                "endSeconds": 20.0,
+                "start_ticks": 1_500_000,
+                "end_ticks": 2_100_000,
+            },
+            {
+                "id": "E_PAD_BOUNDARY",
+                "type": "同期声",
+                "source_id": "src_01",
+                "start_ticks": 1_200_000,   # 10.0s
+                "end_ticks": 22_500_000,    # 187.5s -> clip [8.0..188.0], core_end 187.5 <= 188.0 -> NOT truncated!
+            },
+        ]
+    }
+    allow = srv_mod._build_audio_allowlist(raw_conflict_data, src_cat)
+    assert allow["E_TICKS"]["core_start"] == 12.5
+    assert allow["E_TICKS"]["core_end"] == 17.5
+    assert allow["E_TICKS"]["clip_start"] == 10.5
+    assert allow["E_TICKS"]["clip_end"] == 19.5
+    assert allow["E_TICKS"]["truncated"] is False
+    assert allow["E_PAD_BOUNDARY"]["core_end"] == 187.5
+    assert allow["E_PAD_BOUNDARY"]["clip_end"] == 188.0
+    assert allow["E_PAD_BOUNDARY"]["truncated"] is False
+
+    # 6. render_transcripts_page.py fallback coverage honors start_ticks/end_ticks
+    _, _, fb_intervals = tr_mod._build_draft_coverage_index(None, embedded)
+    assert (1_500_000, 1_800_000) in [(a, b) for a, b, _ in fb_intervals["src_01"]]
+    assert (2_640_000, 3_240_000) in [(a, b) for a, b, _ in fb_intervals["src_01"]]
+
+    # 7. review_app.js Node VM: rhythm bar, avMode filtering, legacy zero-footprint, exact-ticks WYSIWYG player & +前后2s toggle
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+function createHarness(DATA, { audioEnabled = true } = {}) {
+  const elements = new Map();
+  const audioInstances = [];
+  function makeEl(id) {
+    const listeners = {};
+    const cls = new Set();
+    const el = {
+      id, value: '', innerHTML: '', textContent: '', hidden: false,
+      style: {}, dataset: {},
+      classList: {
+        add: (...a) => a.forEach(x => cls.add(x)),
+        remove: (...a) => a.forEach(x => cls.delete(x)),
+        toggle: (x, f) => { if (f === undefined ? !cls.has(x) : f) cls.add(x); else cls.delete(x); },
+        contains: x => cls.has(x),
+      },
+      addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+      dispatch: (ev, eObj = {}) => { for (const fn of (listeners[ev] || [])) fn(Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, eObj)); },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      contains: () => false,
+    };
+    return el;
+  }
+  const getEl = id => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+  const doc = {
+    activeElement: null,
+    getElementById: getEl,
+    querySelector: sel => (sel === 'meta[name="roughcut-snapshot-sha"]' ? { getAttribute: () => 'sha123456789' } : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    body: { appendChild() {} },
+  };
+  const storage = new Map();
+  const localStorage = {
+    get length() { return storage.size; },
+    key: i => Array.from(storage.keys())[i] ?? null,
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  };
+  function FakeAudio() {
+    this.dataset = {};
+    this.src = '';
+    this.readyState = 4;
+    this.currentTime = 0;
+    this.paused = true;
+    this.listeners = {};
+    this.playCalls = [];
+    this.pauseCalls = 0;
+    this.addEventListener = (ev, fn) => { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+    this.removeEventListener = () => {};
+    this.load = () => {};
+    this.play = () => { this.paused = false; this.playCalls.push(this.currentTime); return Promise.resolve(); };
+    this.pause = () => { this.paused = true; this.pauseCalls += 1; };
+    this.emit = ev => { for (const fn of (this.listeners[ev] || [])) fn(); };
+    audioInstances.push(this);
+  }
+  const fetchMock = async url => {
+    if (url === '/api/health') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, mode: 'local', package_id: DATA.package_id, snapshot_sha12: 'sha123456789', audio_enabled: audioEnabled, transcripts_enabled: false }) };
+    }
+    if (url === '/api/state') {
+      return { ok: true, status: 200, json: async () => ({ package_id: DATA.package_id, state_revision: 1, comments: [], drafts: {}, deletedIds: [], draftClearedRev: {} }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const win = {
+    self: null, top: null, innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', href: 'http://127.0.0.1:8765/' },
+    addEventListener: () => {},
+  };
+  win.self = win; win.top = win;
+  const ctx = vm.createContext({
+    window: win, document: doc, location: win.location, localStorage, navigator: {},
+    fetch: fetchMock, DATA, URLSearchParams, getSelection: () => null,
+    innerWidth: 1280, innerHeight: 800,
+    setTimeout: fn => { fn(); return 1; }, clearTimeout: () => {},
+    setInterval: () => 1, clearInterval: () => {}, requestAnimationFrame: fn => { fn(); return 1; },
+    Audio: FakeAudio, console,
+  });
+  vm.runInContext(appSrc, ctx);
+  return { elements, win, audioInstances, helper: win.__ROUGHCUT_REVIEW_SYNC_HELPER__ };
+}
+
+(async () => {
+  const flush = () => new Promise(r => setImmediate(r));
+
+  // Case 1: Legacy data without avMode or full_timeline_seconds -> rhythmBar stays hidden, zero .p-av badges
+  const hLeg = createHarness({
+    package_id: 'pkg-leg-ui',
+    title: '旧版',
+    version: 'V1',
+    exact_total_seconds: 10,
+    sections: [{ id: '01', title: '第一章', exactSeconds: 10 }],
+    entries: [{ id: 'S01-001', chapter: '01', type: '同期声', text: '旧段落', exactSeconds: 10, startSeconds: 0, endSeconds: 10 }],
+  });
+  await flush();
+  if (hLeg.elements.get('rhythmBar').hidden !== true || hLeg.elements.get('rhythmBar').innerHTML !== '') {
+    throw new Error('Legacy data without avMode must hide rhythmBar');
+  }
+  if (hLeg.elements.get('script').innerHTML.includes('p-av')) {
+    throw new Error('Legacy data without avMode must not render .p-av badge');
+  }
+  if (hLeg.elements.get('hmetaSummary').textContent.includes('全线')) {
+    throw new Error('Legacy data without full_timeline_seconds must not show 全线');
+  }
+
+  // Case 2: Rich avMode + full_timeline_seconds + word-trimmed start_ticks/end_ticks WYSIWYG player
+  const hRich = createHarness({
+    package_id: 'pkg-rich-ui',
+    title: '新版',
+    version: 'V2',
+    exact_total_seconds: 15,
+    full_timeline_seconds: 24.5,
+    sections: [{ id: '01', title: '第一章', exactSeconds: 15 }],
+    entries: [
+      { id: 'S01-001', chapter: '01', type: '画面', avMode: '有声气口', exactSeconds: 4.5, text: '自然推门气口' },
+      {
+        id: 'S01-002', chapter: '01', type: '同期声', avMode: '现场实拍', source_id: 'src_01',
+        stamp: '00:10.00–00:20.00', startSeconds: 10.0, endSeconds: 20.0,
+        start_ticks: 1500000, end_ticks: 2100000, exactSeconds: 5.0,
+        turns: [{ speaker: '主人公', text: '精确裁切后的核心台词。' }],
+        audioSegments: [
+          { start_ticks: 1500000, end_ticks: 1800000, startSeconds: 10.0, endSeconds: 15.0, text: '精确裁切后的' },
+          { start_ticks: 1800000, end_ticks: 2100000, startSeconds: 15.0, endSeconds: 20.0, text: '核心台词。' },
+        ],
+      },
+      { id: 'S01-003', chapter: '01', type: '同期声', avMode: '坐姿采访', exactSeconds: 10.0, text: '坐姿采访台词' },
+    ],
+  });
+  await flush();
+
+  // Verify header dual-ledger & rhythmBar
+  if (!hRich.elements.get('hmetaSummary').textContent.includes('全线 0:24.5')) {
+    throw new Error('Expected 全线 0:24.5 in hmetaSummary, got: ' + hRich.elements.get('hmetaSummary').textContent);
+  }
+  const rBar = hRich.elements.get('rhythmBar');
+  if (rBar.hidden !== false || !rBar.innerHTML.includes('现场实拍') || !rBar.innerHTML.includes('有声气口') || !rBar.innerHTML.includes('坐姿采访')) {
+    throw new Error('rhythmBar did not render expected avMode chips: ' + rBar.innerHTML);
+  }
+  // Partial-tagging honesty check via computeAvModeSummary: 10s tagged out of 100s total => 10.0%, NOT 100%!
+  const partialSum = hRich.helper.computeAvModeSummary([{ avMode: '有声气口', exactSeconds: 10 }], 100);
+  if (!partialSum || partialSum.items[0].pct !== 10.0) {
+    throw new Error('Partial avMode summary must use max(taggedSec, baseTotalSec) denominator, got: ' + JSON.stringify(partialSum));
+  }
+
+  // Verify card badges & avMode filtering
+  const scriptHtmlAll = hRich.elements.get('script').innerHTML;
+  if (!scriptHtmlAll.includes('p-av av-live') || !scriptHtmlAll.includes('p-av av-breath') || !scriptHtmlAll.includes('p-av av-interview')) {
+    throw new Error('Expected .p-av badges in rendered script HTML');
+  }
+  rBar.dispatch('click', {
+    target: { closest: sel => (sel === '[data-av-filter]' ? { dataset: { avFilter: '坐姿采访' } } : null) },
+  });
+  const filteredHtml = hRich.elements.get('script').innerHTML;
+  if (!filteredHtml.includes('S01-003') || filteredHtml.includes('S01-002') || filteredHtml.includes('S01-001')) {
+    throw new Error('avMode chip filter failed: ' + filteredHtml);
+  }
+  // Clicking same chip again resets filter
+  rBar.dispatch('click', {
+    target: { closest: sel => (sel === '[data-av-filter]' ? { dataset: { avFilter: '坐姿采访' } } : null) },
+  });
+  if (!hRich.elements.get('script').innerHTML.includes('S01-002')) {
+    throw new Error('Toggling active avMode chip off did not restore all entries');
+  }
+
+  // Verify resolveEntryClipBounds prioritizes start_ticks/end_ticks (12.5..17.5) over stale startSeconds (10..20)
+  const b = hRich.helper.resolveEntryClipBounds({
+    type: '同期声', stamp: '00:10.00–00:20.00', startSeconds: 10, endSeconds: 20, start_ticks: 1500000, end_ticks: 2100000,
+  });
+  if (!b || b.coreStart !== 12.5 || b.coreEnd !== 17.5 || b.start !== 10.5 || b.end !== 19.5 || !b.hasPad || !b.fromTicks) {
+    throw new Error('resolveEntryClipBounds did not prioritize exact ticks: ' + JSON.stringify(b));
+  }
+
+  // Verify resolveSelectionAudioRange prioritizes audioSegments[].start_ticks/end_ticks over stale startSeconds!
+  const mockCard = { nodeType: 1, dataset: { id: 'S01-002' }, closest: s => (s.includes('.entry-card') ? mockCard : null), querySelectorAll: () => [] };
+  const mockSeg0 = { nodeType: 1, dataset: { segIdx: '0' }, closest: s => (s.includes('data-seg-idx') ? mockSeg0 : (s.includes('.turn-txt') ? mockSeg0 : mockCard.closest(s))) };
+  const mockTxt = { nodeType: 3, parentElement: mockSeg0 };
+  const selRes = hRich.helper.resolveSelectionAudioRange({
+    rangeCount: 1,
+    toString: () => '精确裁切后的',
+    getRangeAt: () => ({ collapsed: false, startContainer: mockTxt, endContainer: mockTxt, intersectsNode: () => true }),
+  }, {
+    'S01-002': {
+      id: 'S01-002',
+      audioSegments: [{ start_ticks: 1500000, end_ticks: 1800000, startSeconds: 10.0, endSeconds: 15.0 }],
+    },
+  });
+  if (!selRes || !selRes.audioRange || selRes.audioRange[0] !== 12.5 || selRes.audioRange[1] !== 15.0) {
+    throw new Error('resolveSelectionAudioRange did not prioritize segment ticks: ' + JSON.stringify(selRes));
+  }
+
+  // Verify WYSIWYG player starts at exact coreStart (offset 2.0s in [10.5..19.5] clip) and pauses at exact coreEnd (offset 7.0s = 17.5s)!
+  hRich.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
+  });
+  const aud = hRich.audioInstances[0];
+  if (!aud || aud.playCalls.length !== 1 || Math.abs(aud.playCalls[0] - 2.0) > 0.01) {
+    throw new Error('Player must start at exact coreStart offset 2.0s (skipping leading 2s trimmed junk), got: ' + JSON.stringify(aud && aud.playCalls));
+  }
+  // Simulate timeupdate reaching 17.48s (offset 6.98s, within 0.03s of coreEnd 17.5s) -> MUST auto-pause BEFORE trailing 2s junk!
+  aud.currentTime = 6.98;
+  aud.emit('timeupdate');
+  if (!aud.paused || aud.pauseCalls < 1) {
+    throw new Error('Player did not pause at exact coreEnd 17.5s (would leak trailing trimmed words!)');
+  }
+
+  // Clicking [data-togglepad] expands playback to full ±2s context [10.5..19.5] -> starts at offset 0.0s!
+  hRich.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-togglepad]' ? { dataset: { togglepad: 'S01-002' } } : null) },
+  });
+  hRich.elements.get('script').dispatch('click', {
+    target: { closest: sel => (sel === '[data-toggle]' ? { dataset: { toggle: 'S01-002' } } : null) },
+  });
+  // When in pad mode and pos was at 17.5s (inside [10.5..19.5]), advancing to 18.5s (offset 8.0s) MUST keep playing!
+  aud.currentTime = 8.0;
+  aud.emit('timeupdate');
+  if (aud.paused) {
+    throw new Error('Pad mode (+前后2s) should allow playing through 18.5s inside [10.5..19.5]');
+  }
+  // Reaching 19.48s (offset 8.98s) pauses at padded end 19.5s
+  aud.currentTime = 8.98;
+  aud.emit('timeupdate');
+  if (!aud.paused) {
+    throw new Error('Pad mode did not stop at padded clip end 19.5s');
+  }
+
+  console.log('TAIBEN_V2_AV_TICKS_OK');
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", probe, str(APP_JS)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "TAIBEN_V2_AV_TICKS_OK"
+
 
 
 

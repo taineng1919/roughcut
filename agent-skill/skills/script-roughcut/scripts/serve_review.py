@@ -68,6 +68,7 @@ AUDIO_SESSION_CACHE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB per session LRU
 AUDIO_FFMPEG_TIMEOUT_SECONDS = 15.0
 AUDIO_MAX_CLIP_SECONDS = 180.0
 AUDIO_PAD_SECONDS = 2.0
+TICKS_PER_SECOND = 120_000
 
 
 class StatePackageMismatchError(ValueError):
@@ -689,15 +690,90 @@ def _parse_tc_seconds(raw: str) -> Optional[float]:
     return sec if sec >= 0 else None
 
 
+def _ticks_pair_seconds(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    raw_s = obj.get("start_ticks") if obj.get("start_ticks") is not None else obj.get("startTicks")
+    raw_e = obj.get("end_ticks") if obj.get("end_ticks") is not None else obj.get("endTicks")
+    if (
+        raw_s is None
+        or raw_e is None
+        or isinstance(raw_s, bool)
+        or isinstance(raw_e, bool)
+        or not isinstance(raw_s, int)
+        or not isinstance(raw_e, int)
+    ):
+        return None
+    if raw_s < 0 or raw_e <= raw_s:
+        return None
+    return round(raw_s / float(TICKS_PER_SECOND), 3), round(raw_e / float(TICKS_PER_SECOND), 3)
+
+
 def _entry_core_seconds(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    # 1. Authoritative block/word-level Core ticks take highest precedence
+    direct_ticks = _ticks_pair_seconds(entry)
+    if direct_ticks is not None:
+        return direct_ticks
+
+    # 2. Contiguous refs[] ticks (when present and single-source)
+    raw_refs = entry.get("refs")
+    if isinstance(raw_refs, list) and raw_refs and entry.get("nonContiguousAudio") is not True:
+        ref_pairs: List[Tuple[float, float]] = []
+        ref_sids: set[str] = set()
+        valid_refs = True
+        prev_s = -1.0
+        for r in raw_refs:
+            if not isinstance(r, dict):
+                valid_refs = False
+                break
+            rp = _ticks_pair_seconds(r)
+            if rp is None or rp[0] < prev_s:
+                valid_refs = False
+                break
+            prev_s = rp[0]
+            ref_pairs.append(rp)
+            rsid = str(r.get("source_id") or "").strip()
+            if rsid:
+                ref_sids.add(rsid)
+        if valid_refs and ref_pairs and len(ref_sids) <= 1:
+            max_end = max(rp[1] for rp in ref_pairs)
+            if max_end > ref_pairs[0][0]:
+                return ref_pairs[0][0], max_end
+
+    # 3. Contiguous audioSegments ticks (wins over coarser startSeconds/endSeconds when present)
+    raw_asegs = entry.get("audioSegments")
+    if (
+        isinstance(raw_asegs, list)
+        and raw_asegs
+        and entry.get("nonContiguousAudio") is not True
+    ):
+        seg_pairs: List[Tuple[float, float]] = []
+        valid_segs = True
+        prev_s = -1.0
+        for seg in raw_asegs:
+            if not isinstance(seg, dict):
+                valid_segs = False
+                break
+            sp = _ticks_pair_seconds(seg)
+            if sp is None or sp[0] < prev_s:
+                valid_segs = False
+                break
+            prev_s = sp[0]
+            seg_pairs.append(sp)
+        if valid_segs and seg_pairs:
+            max_end = max(sp[1] for sp in seg_pairs)
+            if max_end > seg_pairs[0][0]:
+                return seg_pairs[0][0], max_end
+
+    # 4. Explicit startSeconds / endSeconds
     if entry.get("startSeconds") is not None and entry.get("endSeconds") is not None:
         try:
             s = float(entry["startSeconds"])
             e = float(entry["endSeconds"])
             if s >= 0 and e > s:
-                return s, e
+                return round(s, 3), round(e, 3)
         except (TypeError, ValueError):
             pass
+
+    # 5. Coarse stamp fallback
     stamp = str(entry.get("stamp") or "").strip()
     if stamp:
         parts = STAMP_SPLIT_RE.split(stamp)
@@ -705,7 +781,7 @@ def _entry_core_seconds(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
             s = _parse_tc_seconds(parts[0])
             e = _parse_tc_seconds(parts[1])
             if s is not None and e is not None and e > s:
-                return s, e
+                return round(s, 3), round(e, 3)
     return None
 
 
@@ -861,7 +937,9 @@ def _build_audio_allowlist(data: Dict[str, Any], source_catalog: Dict[str, Any])
             "project_root": matched.get("project_root"),
             "clip_start": round(clip_start, 3),
             "clip_end": round(clip_end, 3),
-            "truncated": raw_end > clip_end,
+            "core_start": round(core_start, 3),
+            "core_end": round(core_end, 3),
+            "truncated": round(clip_end, 3) < round(core_end, 3),
         }
     return allowlist
 
