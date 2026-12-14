@@ -263,6 +263,8 @@ def test_prepare_roughcut_open_source_sanitization_and_html_contract() -> None:
     assert "aborted_no_changes" in skill_md
     assert "in_progress" in skill_md
     assert "--confirm-no-external-refs" in skill_md
+    assert "主观情绪与现场氛围主标签" in skill_md
+    assert "完整相对目录＋文件名" in skill_md
 
 
 def test_inspect_path_containment_sidecars_and_external_project_guard(tmp_path: Path) -> None:

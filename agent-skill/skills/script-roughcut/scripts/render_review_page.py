@@ -20,6 +20,28 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 ALLOWED_ENTRY_TYPES = {"同期声", "画面", "字幕", "解说"}
 ALLOWED_MODES = {"review", "reference"}
+TICKS_PER_SECOND = 120_000
+AV_MODE_CANONICAL = ("现场实拍", "有声气口", "画外音", "坐姿采访")
+AV_MODE_ALIASES: Dict[str, str] = {
+    "现场实拍": "现场实拍",
+    "现场": "现场实拍",
+    "live": "现场实拍",
+    "live_action": "现场实拍",
+    "live_sync": "现场实拍",
+    "有声气口": "有声气口",
+    "气口": "有声气口",
+    "breath": "有声气口",
+    "breathing": "有声气口",
+    "ambient_breath": "有声气口",
+    "画外音": "画外音",
+    "vo": "画外音",
+    "voiceover": "画外音",
+    "over_broll": "画外音",
+    "坐姿采访": "坐姿采访",
+    "采访": "坐姿采访",
+    "interview": "坐姿采访",
+    "seated_interview": "坐姿采访",
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 STAMP_SPLIT_RE = re.compile(r"\s*[–—-]\s*")
@@ -38,6 +60,7 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
     "target_range_seconds": [600, 660],
     "duration_status": "within_target",
     "exact_total_seconds": 625.4,
+    "full_timeline_seconds": 648.0,
     "intro_summary": [
         "本版按已确认大纲编排，已完成动态现场画面感知与零历史独立终审。",
     ],
@@ -58,7 +81,9 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
             "subId": "1.1",
             "subTitle": "1.1 现场引子",
             "type": "画面",
-            "text": "【L1 画面感知建议】副机位 00:03–00:07 推门入画 4 秒定场，剥离前方杂声。",
+            "avMode": "有声气口",
+            "exactSeconds": 4.0,
+            "text": "【L1 画面感知建议】副机位 B机-特写/C0011.MP4 00:03–00:07 推门入画 4 秒定场，保留自然推门声效气口。",
             "evidence": "现场感知报告 · 双机位核验",
         },
         {
@@ -67,6 +92,7 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
             "subId": "1.1",
             "subTitle": "1.1 现场引子",
             "type": "同期声",
+            "avMode": "现场实拍",
             "draftBlockId": "blk_01_01",
             "source_id": "src_01",
             "original_file": "A机-广角/C0011.MP4",
@@ -81,11 +107,15 @@ SCHEMA_EXAMPLE: Dict[str, Any] = {
             "source": "01_现场介绍_主收声",
             "paragraph": "素材01 · seg_000010..seg_000012",
             "stamp": "00:12.40–00:18.20",
+            "start_ticks": 1_488_000,
+            "end_ticks": 2_184_000,
             "startSeconds": 12.4,
             "endSeconds": 18.2,
             "exactSeconds": 5.8,
             "audioSegments": [
                 {
+                    "start_ticks": 1_488_000,
+                    "end_ticks": 2_184_000,
                     "startSeconds": 12.4,
                     "endSeconds": 18.2,
                     "text": "大家好，这里就是我每天工作的地方。",
@@ -267,6 +297,143 @@ def _parse_stamp_range(stamp: Any) -> Optional[Tuple[float, float]]:
     return start, end
 
 
+def _ticks_to_seconds(ticks: int) -> float:
+    return round(float(ticks) / float(TICKS_PER_SECOND), 3)
+
+
+def _parse_ticks_pair(obj: Dict[str, Any], label: str) -> Optional[Tuple[int, int]]:
+    """Parse exact integer Core ticks (start_ticks/end_ticks or startTicks/endTicks)."""
+    raw_st_snake = obj.get("start_ticks")
+    raw_st_camel = obj.get("startTicks")
+    raw_et_snake = obj.get("end_ticks")
+    raw_et_camel = obj.get("endTicks")
+
+    if raw_st_snake is not None and raw_st_camel is not None and raw_st_snake != raw_st_camel:
+        raise ValueError(f"{label}: conflicting 'start_ticks' and 'startTicks' values.")
+    if raw_et_snake is not None and raw_et_camel is not None and raw_et_snake != raw_et_camel:
+        raise ValueError(f"{label}: conflicting 'end_ticks' and 'endTicks' values.")
+
+    raw_s = raw_st_snake if raw_st_snake is not None else raw_st_camel
+    raw_e = raw_et_snake if raw_et_snake is not None else raw_et_camel
+    if raw_s is None and raw_e is None:
+        return None
+    if raw_s is None or raw_e is None:
+        raise ValueError(f"{label}: 'start_ticks' and 'end_ticks' must both be provided.")
+    if isinstance(raw_s, bool) or not isinstance(raw_s, int) or isinstance(raw_e, bool) or not isinstance(raw_e, int):
+        raise ValueError(f"{label}: 'start_ticks' and 'end_ticks' must be integers.")
+    if raw_s < 0 or raw_e < raw_s:
+        raise ValueError(f"{label}: invalid start_ticks/end_ticks range ({raw_s}, {raw_e}).")
+    return raw_s, raw_e
+
+
+def _normalize_continuous_ranges(
+    raw_ranges: Any,
+    ref_count: int,
+    label: str,
+) -> List[Dict[str, int]]:
+    """Validate optional Core SourceExcerptBlock.continuous_ranges metadata."""
+    if raw_ranges is None:
+        return []
+    if not isinstance(raw_ranges, list):
+        raise ValueError(f"{label}: 'continuous_ranges' must be a list.")
+    norm: List[Dict[str, int]] = []
+    prev_end_idx = 0
+    for idx, item in enumerate(raw_ranges):
+        if not isinstance(item, dict):
+            raise ValueError(f"{label}: continuous_ranges[{idx}] must be an object.")
+        fr = item.get("first_ref")
+        rc = item.get("ref_count")
+        if (
+            isinstance(fr, bool)
+            or not isinstance(fr, int)
+            or isinstance(rc, bool)
+            or not isinstance(rc, int)
+            or fr < prev_end_idx
+            or rc < 2
+            or (ref_count > 0 and fr + rc > ref_count)
+        ):
+            raise ValueError(f"{label}: continuous_ranges[{idx}] has invalid first_ref/ref_count.")
+        ticks = _parse_ticks_pair(item, f"{label}: continuous_ranges[{idx}]")
+        if ticks is None:
+            raise ValueError(f"{label}: continuous_ranges[{idx}] requires start_ticks and end_ticks.")
+        prev_end_idx = fr + rc
+        norm.append(
+            {
+                "first_ref": fr,
+                "ref_count": rc,
+                "start_ticks": ticks[0],
+                "end_ticks": ticks[1],
+            }
+        )
+    return norm
+
+
+def _single_continuous_cover(
+    items: List[Dict[str, Any]],
+    continuous_ranges: List[Dict[str, int]],
+) -> bool:
+    """Return True iff continuous_ranges explicitly merges all items into one Core playback group."""
+    if len(continuous_ranges) != 1 or len(items) < 2:
+        return False
+    cr = continuous_ranges[0]
+    if cr["first_ref"] != 0 or cr["ref_count"] != len(items):
+        return False
+    return cr["start_ticks"] == items[0]["start_ticks"] and cr["end_ticks"] == items[-1]["end_ticks"]
+
+
+def _items_are_zero_gap_contiguous(items: List[Dict[str, Any]]) -> bool:
+    """Return True iff consecutive tick-bearing items have no cut gap between them."""
+    if len(items) <= 1:
+        return bool(items)
+    running_end = items[0]["end_ticks"]
+    for nxt in items[1:]:
+        if nxt["start_ticks"] < items[0]["start_ticks"]:
+            return False
+        if nxt["start_ticks"] > running_end:
+            return False
+        if nxt["end_ticks"] > running_end:
+            running_end = nxt["end_ticks"]
+    return True
+
+
+def _refs_playback_duration_ticks(
+    norm_refs: List[Dict[str, Any]],
+    continuous_ranges: List[Dict[str, int]],
+) -> int:
+    """Compute exact Core playback duration ticks across playback_groups() without counting cut gaps."""
+    total = 0
+    cursor = 0
+    for cr in continuous_ranges:
+        for r in norm_refs[cursor : cr["first_ref"]]:
+            total += max(0, r["end_ticks"] - r["start_ticks"])
+        total += max(0, cr["end_ticks"] - cr["start_ticks"])
+        cursor = cr["first_ref"] + cr["ref_count"]
+    for r in norm_refs[cursor:]:
+        total += max(0, r["end_ticks"] - r["start_ticks"])
+    return total
+
+
+def _normalize_av_mode(obj: Dict[str, Any], eid: str) -> Optional[str]:
+    """Normalize optional entry audiovisual mode badge (avMode / av_mode) with zero-impact omission."""
+    raw_camel = obj.get("avMode")
+    raw_snake = obj.get("av_mode")
+    if raw_camel is not None and not isinstance(raw_camel, str):
+        raise ValueError(f"Entry {eid!r}: 'avMode' must be a string.")
+    if raw_snake is not None and not isinstance(raw_snake, str):
+        raise ValueError(f"Entry {eid!r}: 'av_mode' must be a string.")
+    c_str = raw_camel.strip() if isinstance(raw_camel, str) else ""
+    s_str = raw_snake.strip() if isinstance(raw_snake, str) else ""
+    if c_str and s_str:
+        c_norm = AV_MODE_ALIASES.get(c_str.lower(), AV_MODE_ALIASES.get(c_str, c_str))
+        s_norm = AV_MODE_ALIASES.get(s_str.lower(), AV_MODE_ALIASES.get(s_str, s_str))
+        if c_norm != s_norm:
+            raise ValueError(f"Entry {eid!r}: conflicting 'avMode' ({c_str!r}) and 'av_mode' ({s_str!r}).")
+    chosen = c_str or s_str
+    if not chosen:
+        return None
+    return AV_MODE_ALIASES.get(chosen.lower(), AV_MODE_ALIASES.get(chosen, chosen))
+
+
 def _short_draft_id(draft_id: str) -> str:
     text = str(draft_id or "").strip()
     if len(text) <= 14:
@@ -411,14 +578,13 @@ def normalize_and_validate(
             raise ValueError(f"Entry {eid!r} is missing 'text'.")
         ecopy["text"] = str(ecopy["text"])
 
-        dur = ecopy.get("exactSeconds")
-        if dur is not None:
-            dur = float(dur)
-            if dur < 0:
-                raise ValueError(f"Entry {eid!r} has negative exactSeconds: {dur}")
-            ecopy["exactSeconds"] = round(dur, 2)
-        elif etype == "同期声":
-            ecopy["exactSeconds"] = 0.0
+        # Optional audiovisual mode badge (backward-compatible: omitted when absent/empty)
+        av_mode = _normalize_av_mode(ecopy, eid)
+        ecopy.pop("av_mode", None)
+        if av_mode is not None:
+            ecopy["avMode"] = av_mode
+        else:
+            ecopy.pop("avMode", None)
 
         # Optional audio/source metadata (all backward-compatible)
         if "source_id" in ecopy:
@@ -435,9 +601,177 @@ def normalize_and_validate(
             else:
                 ecopy["original_file"] = sanitized_orig
 
+        if "nonContiguousAudio" in ecopy:
+            ecopy["nonContiguousAudio"] = bool(ecopy["nonContiguousAudio"])
+        is_non_contiguous = bool(ecopy.get("nonContiguousAudio"))
+
+        # Optional Core refs[] & continuous_ranges passthrough (strict Core playback_groups semantics)
+        refs_ticks_range: Optional[Tuple[int, int]] = None
+        refs_non_contiguous = False
+        refs_duration_ticks: Optional[int] = None
+        norm_continuous_ranges: List[Dict[str, int]] = []
+        if "refs" in ecopy and ecopy["refs"] is not None:
+            raw_refs = ecopy["refs"]
+            if not isinstance(raw_refs, list):
+                raise ValueError(f"Entry {eid!r}: 'refs' must be a list.")
+            norm_refs: List[Dict[str, Any]] = []
+            ref_sids: set[str] = set()
+            all_refs_have_ticks = bool(raw_refs)
+            monotonic_refs = True
+            prev_ref_start = -1
+            for r_idx, ref in enumerate(raw_refs):
+                if not isinstance(ref, dict):
+                    raise ValueError(f"Entry {eid!r}: refs[{r_idx}] must be an object.")
+                rcopy = dict(ref)
+                rticks = _parse_ticks_pair(rcopy, f"Entry {eid!r}: refs[{r_idx}]")
+                rcopy.pop("startTicks", None)
+                rcopy.pop("endTicks", None)
+                if rticks is not None:
+                    rcopy["start_ticks"], rcopy["end_ticks"] = rticks
+                    if rticks[0] < prev_ref_start:
+                        monotonic_refs = False
+                    prev_ref_start = rticks[0]
+                else:
+                    all_refs_have_ticks = False
+                rsid = str(rcopy.get("source_id") or "").strip()
+                if rsid:
+                    ref_sids.add(rsid)
+                norm_refs.append(rcopy)
+            ecopy["refs"] = norm_refs
+            if "continuous_ranges" in ecopy and ecopy["continuous_ranges"] is not None:
+                norm_continuous_ranges = _normalize_continuous_ranges(
+                    ecopy["continuous_ranges"], len(norm_refs), f"Entry {eid!r}"
+                )
+                ecopy["continuous_ranges"] = norm_continuous_ranges
+            if all_refs_have_ticks:
+                refs_duration_ticks = _refs_playback_duration_ticks(norm_refs, norm_continuous_ranges)
+                single_group = (
+                    monotonic_refs
+                    and len(ref_sids) <= 1
+                    and (
+                        len(norm_refs) == 1
+                        or _single_continuous_cover(norm_refs, norm_continuous_ranges)
+                        or (not norm_continuous_ranges and _items_are_zero_gap_contiguous(norm_refs))
+                    )
+                )
+                if single_group and not is_non_contiguous:
+                    max_ref_end = max(r["end_ticks"] for r in norm_refs)
+                    if max_ref_end >= norm_refs[0]["start_ticks"]:
+                        refs_ticks_range = (norm_refs[0]["start_ticks"], max_ref_end)
+                elif len(norm_refs) > 1 or len(ref_sids) > 1:
+                    # Multi-ref card whose refs form 2+ Core playback groups: NEVER collapse gaps into one slice!
+                    refs_non_contiguous = True
+                    is_non_contiguous = True
+                    ecopy["nonContiguousAudio"] = True
+        elif "continuous_ranges" in ecopy and ecopy["continuous_ranges"] is not None:
+            norm_continuous_ranges = _normalize_continuous_ranges(
+                ecopy["continuous_ranges"], 0, f"Entry {eid!r}"
+            )
+            ecopy["continuous_ranges"] = norm_continuous_ranges
+
+        # Normalize audioSegments first so word/segment-level ticks can propagate cleanly
+        aseg_ticks_range: Optional[Tuple[int, int]] = None
+        aseg_non_contiguous = False
+        if "audioSegments" in ecopy and ecopy["audioSegments"] is not None:
+            raw_segs = ecopy["audioSegments"]
+            if not isinstance(raw_segs, list):
+                raise ValueError(f"Entry {eid!r}: 'audioSegments' must be a list.")
+            norm_segs: List[Dict[str, Any]] = []
+            prev_start = -1.0
+            prev_ticks_start: Optional[int] = None
+            all_segs_have_ticks = bool(raw_segs)
+            for seg_idx, seg in enumerate(raw_segs):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"Entry {eid!r}: audioSegments[{seg_idx}] must be an object.")
+                seg_ticks = _parse_ticks_pair(seg, f"Entry {eid!r}: audioSegments[{seg_idx}]")
+                if seg_ticks is not None:
+                    st_t, et_t = seg_ticks
+                    ss = _ticks_to_seconds(st_t)
+                    se = _ticks_to_seconds(et_t)
+                    if prev_ticks_start is not None:
+                        if st_t < prev_ticks_start:
+                            raise ValueError(
+                                f"Entry {eid!r}: audioSegments must be ordered by non-decreasing start_ticks."
+                            )
+                    elif ss < prev_start:
+                        raise ValueError(
+                            f"Entry {eid!r}: audioSegments must be ordered by non-decreasing startSeconds."
+                        )
+                    prev_ticks_start = st_t
+                    prev_start = ss
+                    seg_rec: Dict[str, Any] = {
+                        "start_ticks": st_t,
+                        "end_ticks": et_t,
+                        "startSeconds": ss,
+                        "endSeconds": se,
+                    }
+                else:
+                    all_segs_have_ticks = False
+                    if seg.get("startSeconds") is None or seg.get("endSeconds") is None:
+                        raise ValueError(
+                            f"Entry {eid!r}: audioSegments[{seg_idx}] requires start_ticks/end_ticks or startSeconds/endSeconds."
+                        )
+                    ss = float(seg["startSeconds"])
+                    se = float(seg["endSeconds"])
+                    if ss < 0 or se < ss:
+                        raise ValueError(
+                            f"Entry {eid!r}: audioSegments[{seg_idx}] has invalid range ({ss}, {se})."
+                        )
+                    if ss < prev_start:
+                        raise ValueError(
+                            f"Entry {eid!r}: audioSegments must be ordered by non-decreasing startSeconds."
+                        )
+                    prev_ticks_start = None
+                    prev_start = ss
+                    seg_rec = {
+                        "startSeconds": round(ss, 3),
+                        "endSeconds": round(se, 3),
+                    }
+                if seg.get("segment_id") is not None and str(seg.get("segment_id")).strip():
+                    seg_rec["segment_id"] = str(seg["segment_id"]).strip()
+                if seg.get("text") is not None:
+                    seg_rec["text"] = str(seg["text"])
+                norm_segs.append(seg_rec)
+            ecopy["audioSegments"] = norm_segs
+            if all_segs_have_ticks and not is_non_contiguous:
+                single_seg_group = (
+                    len(norm_segs) == 1
+                    or _single_continuous_cover(norm_segs, norm_continuous_ranges)
+                    or (not norm_continuous_ranges and _items_are_zero_gap_contiguous(norm_segs))
+                )
+                if single_seg_group:
+                    max_seg_end = max(s["end_ticks"] for s in norm_segs)
+                    if max_seg_end >= norm_segs[0]["start_ticks"]:
+                        aseg_ticks_range = (norm_segs[0]["start_ticks"], max_seg_end)
+                elif len(norm_segs) > 1:
+                    aseg_non_contiguous = True
+
+        # Resolve entry-level playback bounds (authoritative Core ticks > contiguous refs ticks > contiguous audioSegments ticks > startSeconds/endSeconds > stamp)
+        entry_ticks = _parse_ticks_pair(ecopy, f"Entry {eid!r}")
+        ecopy.pop("startTicks", None)
+        ecopy.pop("endTicks", None)
         has_start = ecopy.get("startSeconds") is not None
         has_end = ecopy.get("endSeconds") is not None
-        if has_start or has_end:
+        if refs_non_contiguous:
+            # Multi-group refs[] card: keep nonContiguousAudio=True and never fabricate a single collapsed tick slice
+            ecopy.pop("start_ticks", None)
+            ecopy.pop("end_ticks", None)
+        elif entry_ticks is not None:
+            ecopy["start_ticks"], ecopy["end_ticks"] = entry_ticks
+            ecopy["startSeconds"] = _ticks_to_seconds(entry_ticks[0])
+            ecopy["endSeconds"] = _ticks_to_seconds(entry_ticks[1])
+        elif refs_ticks_range is not None:
+            ecopy["start_ticks"], ecopy["end_ticks"] = refs_ticks_range
+            ecopy["startSeconds"] = _ticks_to_seconds(refs_ticks_range[0])
+            ecopy["endSeconds"] = _ticks_to_seconds(refs_ticks_range[1])
+        elif aseg_ticks_range is not None:
+            ecopy["start_ticks"], ecopy["end_ticks"] = aseg_ticks_range
+            ecopy["startSeconds"] = _ticks_to_seconds(aseg_ticks_range[0])
+            ecopy["endSeconds"] = _ticks_to_seconds(aseg_ticks_range[1])
+        elif aseg_non_contiguous:
+            # Tick-bearing audioSegments with an unmerged cut gap: refuse to synthesize a single slice
+            ecopy["nonContiguousAudio"] = True
+        elif has_start or has_end:
             if not (has_start and has_end):
                 raise ValueError(f"Entry {eid!r}: 'startSeconds' and 'endSeconds' must both be provided.")
             s_val = float(ecopy["startSeconds"])
@@ -453,41 +787,25 @@ def normalize_and_validate(
             if derived_range is not None:
                 ecopy["startSeconds"], ecopy["endSeconds"] = derived_range
 
-        if "audioSegments" in ecopy and ecopy["audioSegments"] is not None:
-            raw_segs = ecopy["audioSegments"]
-            if not isinstance(raw_segs, list):
-                raise ValueError(f"Entry {eid!r}: 'audioSegments' must be a list.")
-            norm_segs: List[Dict[str, Any]] = []
-            prev_start = -1.0
-            for seg_idx, seg in enumerate(raw_segs):
-                if not isinstance(seg, dict):
-                    raise ValueError(f"Entry {eid!r}: audioSegments[{seg_idx}] must be an object.")
-                if seg.get("startSeconds") is None or seg.get("endSeconds") is None:
-                    raise ValueError(
-                        f"Entry {eid!r}: audioSegments[{seg_idx}] requires startSeconds and endSeconds."
-                    )
-                ss = float(seg["startSeconds"])
-                se = float(seg["endSeconds"])
-                if ss < 0 or se < ss:
-                    raise ValueError(
-                        f"Entry {eid!r}: audioSegments[{seg_idx}] has invalid range ({ss}, {se})."
-                    )
-                if ss < prev_start:
-                    raise ValueError(
-                        f"Entry {eid!r}: audioSegments must be ordered by non-decreasing startSeconds."
-                    )
-                prev_start = ss
-                seg_rec: Dict[str, Any] = {
-                    "startSeconds": round(ss, 3),
-                    "endSeconds": round(se, 3),
-                }
-                if seg.get("text") is not None:
-                    seg_rec["text"] = str(seg["text"])
-                norm_segs.append(seg_rec)
-            ecopy["audioSegments"] = norm_segs
-
-        if "nonContiguousAudio" in ecopy:
-            ecopy["nonContiguousAudio"] = bool(ecopy["nonContiguousAudio"])
+        dur = ecopy.get("exactSeconds")
+        if dur is not None:
+            dur = float(dur)
+            if dur < 0:
+                raise ValueError(f"Entry {eid!r} has negative exactSeconds: {dur}")
+            ecopy["exactSeconds"] = round(dur, 2)
+        elif etype in ("同期声", "解说") and refs_duration_ticks is not None and refs_duration_ticks > 0:
+            ecopy["exactSeconds"] = round(float(refs_duration_ticks) / float(TICKS_PER_SECOND), 2)
+        elif (
+            etype in ("同期声", "解说")
+            and ecopy.get("start_ticks") is not None
+            and ecopy.get("end_ticks") is not None
+            and ecopy["end_ticks"] > ecopy["start_ticks"]
+        ):
+            ecopy["exactSeconds"] = round(
+                float(ecopy["end_ticks"] - ecopy["start_ticks"]) / float(TICKS_PER_SECOND), 2
+            )
+        elif etype == "同期声":
+            ecopy["exactSeconds"] = 0.0
 
         sec_obj = sec_by_id[chapter]
         if etype in ("同期声", "解说"):
@@ -536,6 +854,14 @@ def normalize_and_validate(
         out["exact_total_seconds"] = round(derived_total_sec, 2)
     else:
         out["exact_total_seconds"] = round(float(out["exact_total_seconds"]), 2)
+    if out.get("full_timeline_seconds") is not None:
+        raw_ft = out["full_timeline_seconds"]
+        if isinstance(raw_ft, bool):
+            raise ValueError("'full_timeline_seconds' must be a non-negative number.")
+        ft_val = float(raw_ft)
+        if ft_val < 0:
+            raise ValueError(f"'full_timeline_seconds' cannot be negative: {ft_val}")
+        out["full_timeline_seconds"] = round(ft_val, 2)
 
     if require_roughcut_binding:
         ref = _validate_roughcut_binding(out, entries)
@@ -671,6 +997,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         os.replace(str(tmp_path), str(out_path))
 
         voice_count = sum(1 for e in normalized["entries"] if e["type"] == "同期声")
+        av_mode_counts: Dict[str, int] = {}
+        for e in normalized["entries"]:
+            avm = e.get("avMode")
+            if avm:
+                av_mode_counts[avm] = av_mode_counts.get(avm, 0) + 1
         summary: Dict[str, Any] = {
             "ok": True,
             "output_html": str(out_path),
@@ -690,6 +1021,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "voice_count": voice_count,
             "exact_total_seconds": normalized["exact_total_seconds"],
         }
+        if av_mode_counts:
+            summary["av_mode_counts"] = av_mode_counts
+        if normalized.get("full_timeline_seconds") is not None:
+            summary["full_timeline_seconds"] = normalized["full_timeline_seconds"]
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:

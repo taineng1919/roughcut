@@ -785,6 +785,20 @@
       }
       const minIdx = Math.min(...validIdx);
       const maxIdx = Math.max(...validIdx);
+      const segSec = seg => {
+        if (!seg || typeof seg !== 'object') return null;
+        const st = seg.start_ticks != null ? seg.start_ticks : seg.startTicks;
+        const et = seg.end_ticks != null ? seg.end_ticks : seg.endTicks;
+        if (typeof st === 'number' && typeof et === 'number' && Number.isFinite(st) && Number.isFinite(et) && st >= 0 && et >= st) {
+          return [Math.round((st / 120000) * 1000) / 1000, Math.round((et / 120000) * 1000) / 1000];
+        }
+        if (typeof seg.startSeconds === 'number' && typeof seg.endSeconds === 'number' && Number.isFinite(seg.startSeconds) && Number.isFinite(seg.endSeconds)) {
+          return [seg.startSeconds, seg.endSeconds];
+        }
+        return null;
+      };
+      const loBounds = segSec(segs[minIdx]);
+      const hiBounds = segSec(segs[maxIdx]);
       return {
         sameCard: true,
         entryId,
@@ -792,7 +806,7 @@
         quoteRange,
         minIdx,
         maxIdx,
-        audioRange: [segs[minIdx].startSeconds, segs[maxIdx].endSeconds],
+        audioRange: loBounds && hiBounds ? [loBounds[0], hiBounds[1]] : null,
       };
     }
 
@@ -845,14 +859,265 @@
     }
     const minIdx = Math.min(...validIdx);
     const maxIdx = Math.max(...validIdx);
+    const segSec = seg => {
+      if (!seg || typeof seg !== 'object') return null;
+      const st = seg.start_ticks != null ? seg.start_ticks : seg.startTicks;
+      const et = seg.end_ticks != null ? seg.end_ticks : seg.endTicks;
+      if (typeof st === 'number' && typeof et === 'number' && Number.isFinite(st) && Number.isFinite(et) && st >= 0 && et >= st) {
+        return [Math.round((st / 120000) * 1000) / 1000, Math.round((et / 120000) * 1000) / 1000];
+      }
+      if (typeof seg.startSeconds === 'number' && typeof seg.endSeconds === 'number' && Number.isFinite(seg.startSeconds) && Number.isFinite(seg.endSeconds)) {
+        return [seg.startSeconds, seg.endSeconds];
+      }
+      return null;
+    };
+    const loBounds = segSec(segs[minIdx]);
+    const hiBounds = segSec(segs[maxIdx]);
     return {
       sameCard: true,
       entryId,
       text: rawText,
       minIdx,
       maxIdx,
-      audioRange: [segs[minIdx].startSeconds, segs[maxIdx].endSeconds],
+      audioRange: loBounds && hiBounds ? [loBounds[0], hiBounds[1]] : null,
     };
+  }
+
+  const TICKS_PER_SECOND = 120000;
+  const AV_MODE_ORDER = ['现场实拍', '有声气口', '画外音', '坐姿采访'];
+  const AV_MODE_META = {
+    '现场实拍': { cls: 'av-live', label: '现场实拍' },
+    '有声气口': { cls: 'av-breath', label: '有声气口' },
+    '画外音': { cls: 'av-vo', label: '画外音' },
+    '坐姿采访': { cls: 'av-interview', label: '坐姿采访' },
+  };
+  const AV_MODE_ALIASES = {
+    '现场实拍': '现场实拍',
+    '现场': '现场实拍',
+    live: '现场实拍',
+    live_action: '现场实拍',
+    live_sync: '现场实拍',
+    '有声气口': '有声气口',
+    '气口': '有声气口',
+    breath: '有声气口',
+    breathing: '有声气口',
+    ambient_breath: '有声气口',
+    '画外音': '画外音',
+    vo: '画外音',
+    voiceover: '画外音',
+    over_broll: '画外音',
+    '坐姿采访': '坐姿采访',
+    '采访': '坐姿采访',
+    interview: '坐姿采访',
+    seated_interview: '坐姿采访',
+  };
+
+  function normalizeAvMode(raw) {
+    if (typeof raw !== 'string') return '';
+    const cleaned = raw.trim();
+    if (!cleaned) return '';
+    return AV_MODE_ALIASES[cleaned.toLowerCase()] || AV_MODE_ALIASES[cleaned] || cleaned;
+  }
+
+  function computeAvModeSummary(entryList, baseTotalSec = 0) {
+    if (!Array.isArray(entryList) || !entryList.length) return null;
+    const buckets = new Map();
+    let totalTaggedCount = 0;
+    let taggedSeconds = 0;
+    for (const e of entryList) {
+      if (!e || typeof e !== 'object') continue;
+      const mode = normalizeAvMode(e.avMode || e.av_mode);
+      if (!mode) continue;
+      totalTaggedCount += 1;
+      const sec = (typeof e.exactSeconds === 'number' && Number.isFinite(e.exactSeconds) && e.exactSeconds > 0)
+        ? e.exactSeconds
+        : 0;
+      taggedSeconds += sec;
+      if (!buckets.has(mode)) {
+        const meta = AV_MODE_META[mode] || { cls: 'av-other', label: mode };
+        buckets.set(mode, { mode, cls: meta.cls, label: meta.label, count: 0, seconds: 0 });
+      }
+      const b = buckets.get(mode);
+      b.count += 1;
+      b.seconds += sec;
+    }
+    if (!totalTaggedCount) return null;
+    const orderedKeys = [
+      ...AV_MODE_ORDER.filter(k => buckets.has(k)),
+      ...[...buckets.keys()].filter(k => !AV_MODE_ORDER.includes(k)).sort(),
+    ];
+    const baseSec = Number.isFinite(Number(baseTotalSec)) && Number(baseTotalSec) > 0 ? Number(baseTotalSec) : 0;
+    const denomSeconds = Math.max(taggedSeconds, baseSec);
+    const items = orderedKeys.map(k => {
+      const b = buckets.get(k);
+      const secRounded = Math.round(b.seconds * 100) / 100;
+      const pct = denomSeconds > 0 ? Math.round((b.seconds / denomSeconds) * 1000) / 10 : null;
+      return { ...b, seconds: secRounded, pct };
+    });
+    return {
+      totalTaggedCount,
+      taggedSeconds: Math.round(taggedSeconds * 100) / 100,
+      denomSeconds: Math.round(denomSeconds * 100) / 100,
+      items,
+    };
+  }
+
+  function rawTicksPair(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    const st = obj.start_ticks != null ? obj.start_ticks : obj.startTicks;
+    const et = obj.end_ticks != null ? obj.end_ticks : obj.endTicks;
+    if (
+      typeof st === 'number'
+      && typeof et === 'number'
+      && Number.isInteger(st)
+      && Number.isInteger(et)
+      && st >= 0
+      && et > st
+    ) {
+      return [st, et];
+    }
+    return null;
+  }
+
+  function ticksRangeSec(obj) {
+    const raw = rawTicksPair(obj);
+    if (!raw) return null;
+    return [
+      Math.round((raw[0] / TICKS_PER_SECOND) * 1000) / 1000,
+      Math.round((raw[1] / TICKS_PER_SECOND) * 1000) / 1000,
+    ];
+  }
+
+  function singleContinuousCoverTicks(tickPairs, rawCr) {
+    if (!Array.isArray(rawCr) || rawCr.length !== 1 || tickPairs.length < 2) return false;
+    const cr = rawCr[0];
+    if (!cr || typeof cr !== 'object') return false;
+    if (!Number.isInteger(cr.first_ref) || !Number.isInteger(cr.ref_count)) return false;
+    if (cr.first_ref !== 0 || cr.ref_count !== tickPairs.length) return false;
+    const crTicks = rawTicksPair(cr);
+    return Boolean(crTicks && crTicks[0] === tickPairs[0][0] && crTicks[1] === tickPairs[tickPairs.length - 1][1]);
+  }
+
+  function tickPairsZeroGap(tickPairs) {
+    if (!tickPairs.length) return false;
+    if (tickPairs.length === 1) return true;
+    let runningEnd = tickPairs[0][1];
+    for (let i = 1; i < tickPairs.length; i++) {
+      const [st, et] = tickPairs[i];
+      if (st < tickPairs[0][0] || st > runningEnd) return false;
+      if (et > runningEnd) runningEnd = et;
+    }
+    return true;
+  }
+
+  function parseStampFallback(st) {
+    const m = String(st || '').split(/[–—-]/);
+    if (m.length !== 2) return null;
+    const parsePart = t => String(t || '').trim().split(':').reduce((a, x) => a * 60 + parseFloat(x), 0);
+    const s = parsePart(m[0]);
+    const e = parsePart(m[1]);
+    return Number.isFinite(s) && Number.isFinite(e) && e > s ? [Math.round(s * 1000) / 1000, Math.round(e * 1000) / 1000] : null;
+  }
+
+  function resolveEntryClipBounds(e) {
+    if (!e || e.nonContiguousAudio) return null;
+    if (e.type !== '同期声' && e.type !== '解说') return null;
+    let coreStart = null;
+    let coreEnd = null;
+    let fromTicks = false;
+    let refsBounds = null;
+
+    // 0. Inspect refs[] first to match Core playback_groups() fail-closed
+    if (Array.isArray(e.refs) && e.refs.length) {
+      let ok = true;
+      let prevS = -1;
+      const sids = new Set();
+      const tickPairs = [];
+      for (const r of e.refs) {
+        const rr = rawTicksPair(r);
+        if (!rr || rr[0] < prevS) { ok = false; break; }
+        prevS = rr[0];
+        tickPairs.push(rr);
+        if (r && r.source_id) sids.add(String(r.source_id));
+      }
+      if (!ok) return null;
+      if (tickPairs.length) {
+        const hasCr = Array.isArray(e.continuous_ranges) && e.continuous_ranges.length > 0;
+        const singleGroup = (
+          sids.size <= 1
+          && (
+            tickPairs.length === 1
+            || singleContinuousCoverTicks(tickPairs, e.continuous_ranges)
+            || (!hasCr && tickPairsZeroGap(tickPairs))
+          )
+        );
+        if (!singleGroup) return null;
+        let maxEnd = tickPairs[0][1];
+        for (const tp of tickPairs) if (tp[1] > maxEnd) maxEnd = tp[1];
+        if (maxEnd > tickPairs[0][0]) {
+          refsBounds = [
+            Math.round((tickPairs[0][0] / TICKS_PER_SECOND) * 1000) / 1000,
+            Math.round((maxEnd / TICKS_PER_SECOND) * 1000) / 1000,
+          ];
+        }
+      }
+    }
+
+    const directTicks = ticksRangeSec(e);
+    if (directTicks) {
+      coreStart = directTicks[0];
+      coreEnd = directTicks[1];
+      fromTicks = true;
+    } else if (refsBounds) {
+      coreStart = refsBounds[0];
+      coreEnd = refsBounds[1];
+      fromTicks = true;
+    }
+
+    if (coreStart == null && Array.isArray(e.audioSegments) && e.audioSegments.length) {
+      let ok = true;
+      let prevS = -1;
+      const tickPairs = [];
+      for (const seg of e.audioSegments) {
+        const sr = rawTicksPair(seg);
+        if (!sr || sr[0] < prevS) { ok = false; break; }
+        prevS = sr[0];
+        tickPairs.push(sr);
+      }
+      if (ok && tickPairs.length) {
+        const hasCr = Array.isArray(e.continuous_ranges) && e.continuous_ranges.length > 0;
+        const singleSegGroup = (
+          tickPairs.length === 1
+          || singleContinuousCoverTicks(tickPairs, e.continuous_ranges)
+          || (!hasCr && tickPairsZeroGap(tickPairs))
+        );
+        if (!singleSegGroup) return null;
+        let maxEnd = tickPairs[0][1];
+        for (const tp of tickPairs) if (tp[1] > maxEnd) maxEnd = tp[1];
+        if (maxEnd > tickPairs[0][0]) {
+          coreStart = Math.round((tickPairs[0][0] / TICKS_PER_SECOND) * 1000) / 1000;
+          coreEnd = Math.round((maxEnd / TICKS_PER_SECOND) * 1000) / 1000;
+          fromTicks = true;
+        }
+      }
+    }
+    if (coreStart == null && typeof e.startSeconds === 'number' && typeof e.endSeconds === 'number' && e.endSeconds > e.startSeconds) {
+      coreStart = Math.round(e.startSeconds * 1000) / 1000;
+      coreEnd = Math.round(e.endSeconds * 1000) / 1000;
+    } else if (coreStart == null) {
+      const r = parseStampFallback(e.stamp);
+      if (r) {
+        coreStart = r[0];
+        coreEnd = r[1];
+      }
+    }
+    if (coreStart == null || coreEnd == null || coreEnd <= coreStart) return null;
+    const start = Math.round(Math.max(0, coreStart - 2) * 1000) / 1000;
+    const end = Math.round(Math.min(coreEnd + 2, start + 180) * 1000) / 1000;
+    const exactEnd = Math.round(Math.min(coreEnd, coreStart + 180) * 1000) / 1000;
+    const clampedCoreEnd = Math.min(coreEnd, exactEnd);
+    const hasPad = (coreStart > start + 0.01) || (end > clampedCoreEnd + 0.01);
+    return { start, end, coreStart, coreEnd: clampedCoreEnd, exactEnd, hasPad, fromTicks };
   }
 
   if (typeof window !== 'undefined') {
@@ -863,6 +1128,10 @@
       refreshConflictsWithRemote,
       createTabRecoveryManager,
       resolveSelectionAudioRange,
+      ticksRangeSec,
+      resolveEntryClipBounds,
+      normalizeAvMode,
+      computeAvModeSummary,
     };
   }
 
@@ -944,6 +1213,11 @@
   const NO = id => (IDX.has(id) ? IDX.get(id) + 1 : 0);
   const E = id => entById[id] || null;
   const totalSeconds = Number(DATA.exact_total_seconds) || 0;
+  const fullTimelineSeconds = (
+    typeof DATA.full_timeline_seconds === 'number'
+    && Number.isFinite(DATA.full_timeline_seconds)
+    && DATA.full_timeline_seconds > 0
+  ) ? DATA.full_timeline_seconds : null;
 
   function rangeLabelFor(a, b) {
     if (!a) return '';
@@ -1052,6 +1326,7 @@
   let selA = null;
   let selB = null;
   let filter = 'all';
+  let avModeFilter = '';
   let query = '';
   let qComposing = false;
   let noteComposing = false;
@@ -1179,7 +1454,8 @@
       ? DATA.target_range_seconds : null;
     const st = { within_target: '达标', under_target: '偏短', over_target: '超长' }[DATA.duration_status] || '';
     if ($('hmetaSummary')) {
-      $('hmetaSummary').textContent = `总长 ${mmss1(totalSeconds)}${tr ? ` · 目标 ${mmss(tr[0])}–${mmss(tr[1])}` : ''}${st ? ' · ' + st : ''}`;
+      const fullPart = fullTimelineSeconds !== null ? ` · 全线 ${mmss1(fullTimelineSeconds)}` : '';
+      $('hmetaSummary').textContent = `总长 ${mmss1(totalSeconds)}${fullPart}${tr ? ` · 目标 ${mmss(tr[0])}–${mmss(tr[1])}` : ''}${st ? ' · ' + st : ''}`;
     }
 
     if ($('filterNoteLabel')) $('filterNoteLabel').textContent = `有${NOUN}`;
@@ -1226,12 +1502,14 @@
     const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
     const speakers = (e.turns || []).map(t => t.speaker).join(' ');
     const body = (e.turns || []).map(t => t.text).join(' ');
-    const hay = [speakers, body, e.text, e.rawText, e.id, e.draftBlockId, e.person, e.checkNote, e.source, e.original_file].join(' ').toLowerCase();
+    const avm = normalizeAvMode(e.avMode || e.av_mode);
+    const hay = [speakers, body, e.text, e.rawText, e.id, e.draftBlockId, e.person, e.checkNote, e.source, e.original_file, avm].join(' ').toLowerCase();
     return tokens.every(tok => hay.includes(tok));
   }
   function visible(e) {
     if (filter === 'note' && !notesOn(e.id).length) return false;
     if (filter === 'check' && !(e.audioCheck || (Array.isArray(e.corrections) && e.corrections.length))) return false;
+    if (avModeFilter && normalizeAvMode(e.avMode || e.av_mode) !== avModeFilter) return false;
     return matchQuery(e, query);
   }
   function highlightText(rawText) {
@@ -1250,12 +1528,53 @@
   let liveSelRange = null;
   let audioSessionSeq = 0;
   let activeMetaCleanup = null;
+  let subStopTimer = null;
 
   function clearPendingAudioMeta() {
     if (activeMetaCleanup) {
       try { activeMetaCleanup(); } catch (_) {}
       activeMetaCleanup = null;
     }
+  }
+
+  function clearSubStopTimer() {
+    if (subStopTimer !== null) {
+      clearTimeout(subStopTimer);
+      subStopTimer = null;
+    }
+  }
+
+  function scheduleSubStopTimer(expectedSeq) {
+    clearSubStopTimer();
+    if (!player || player.paused || !player.customSub) return;
+    const remainSec = player.stopAt - player.pos;
+    if (remainSec <= 0.005) {
+      if (audioEl && typeof audioEl.pause === 'function') {
+        try { audioEl.pause(); } catch (_) {}
+      }
+      player.paused = true;
+      player.pos = player.stopAt;
+      syncPlayerUI();
+      return;
+    }
+    subStopTimer = setTimeout(() => {
+      subStopTimer = null;
+      if (expectedSeq !== audioSessionSeq || !player || player.paused || !player.customSub) return;
+      if (audioEl) {
+        const absPos = player.mediaOrigin + (Number(audioEl.currentTime) || 0);
+        if (absPos < player.stopAt - 0.015) {
+          player.pos = absPos;
+          scheduleSubStopTimer(expectedSeq);
+          return;
+        }
+        if (typeof audioEl.pause === 'function') {
+          try { audioEl.pause(); } catch (_) {}
+        }
+      }
+      player.paused = true;
+      player.pos = player.stopAt;
+      syncPlayerUI();
+    }, Math.max(8, Math.round(remainSec * 1000)));
   }
 
   function ensureAudioElement() {
@@ -1268,22 +1587,29 @@
     if (audioEl && typeof audioEl.addEventListener === 'function') {
       audioEl.addEventListener('timeupdate', () => {
         if (!player || player.paused) return;
-        const absPos = player.start + (Number(audioEl.currentTime) || 0);
-        player.pos = Math.min(player.end, Math.max(player.start, absPos));
-        if (player.pos >= player.stopAt - 0.03) {
+        const streamEnd = player.usePadded ? player.end : player.exactEnd;
+        const absPos = player.mediaOrigin + (Number(audioEl.currentTime) || 0);
+        player.pos = Math.min(streamEnd, Math.max(player.mediaOrigin, absPos));
+        const needsClientStop = player.customSub || (player.stopAt < streamEnd - 0.01);
+        if (needsClientStop && player.pos >= player.stopAt - 0.015) {
+          clearSubStopTimer();
           audioEl.pause();
           player.paused = true;
           player.pos = player.stopAt;
+        } else if (player.customSub) {
+          scheduleSubStopTimer(audioSessionSeq);
         }
         syncPlayerUI();
       });
       audioEl.addEventListener('ended', () => {
+        clearSubStopTimer();
         if (!player) return;
         player.paused = true;
         player.pos = player.stopAt;
         syncPlayerUI();
       });
       audioEl.addEventListener('error', () => {
+        clearSubStopTimer();
         if (!player) return;
         player.paused = true;
         syncPlayerUI();
@@ -1324,32 +1650,16 @@
   }
 
   function clipBounds(e) {
-    if (!e || e.nonContiguousAudio) return null;
-    if (e.type !== '同期声' && e.type !== '解说') return null;
-    let coreStart = null;
-    let coreEnd = null;
-    if (typeof e.startSeconds === 'number' && typeof e.endSeconds === 'number' && e.endSeconds > e.startSeconds) {
-      coreStart = e.startSeconds;
-      coreEnd = e.endSeconds;
-    } else {
-      const r = stampRange(e.stamp);
-      if (r) {
-        coreStart = r[0];
-        coreEnd = r[1];
-      }
-    }
-    if (coreStart == null || coreEnd == null) return null;
-    const start = Math.max(0, coreStart - 2);
-    const end = Math.min(coreEnd + 2, start + 180);
-    return { start, end, coreStart, coreEnd: Math.min(coreEnd, end) };
+    return resolveEntryClipBounds(e);
   }
 
   function canPlayEntry(e) {
     return Boolean(audioEnabled && !snapshotStale && PAGE_SNAPSHOT_SHA && clipBounds(e));
   }
 
-  function audioUrlFor(entryId) {
-    return `/api/audio?package_id=${encodeURIComponent(DATA.package_id)}&v=${encodeURIComponent(PAGE_SNAPSHOT_SHA)}&entry=${encodeURIComponent(entryId)}`;
+  function audioUrlFor(entryId, usePadded = false) {
+    const base = `/api/audio?package_id=${encodeURIComponent(DATA.package_id)}&v=${encodeURIComponent(PAGE_SNAPSHOT_SHA)}&entry=${encodeURIComponent(entryId)}`;
+    return usePadded ? base : `${base}&mode=exact`;
   }
 
   function playerEl(id) { return $('pl-' + id); }
@@ -1359,15 +1669,19 @@
     const el = playerEl(player.id);
     if (!el || typeof el.querySelector !== 'function') return;
     const dur = Math.max(0.1, player.end - player.start);
-    const ratio = Math.max(0, Math.min(1, (player.pos - player.start) / dur));
+    const playL = Math.max(0, Math.min(1, (player.playStart - player.start) / dur));
+    const posR = Math.max(playL, Math.min(1, (player.pos - player.start) / dur));
     el.classList.toggle('playing', !player.paused);
     el.classList.toggle('has-sub', Boolean(player.customSub));
     const curEl = el.querySelector('.pl-cur');
     const endEl = el.querySelector('.pl-end');
     const fillEl = el.querySelector('.pl-fill');
     if (curEl) curEl.textContent = mmss1(player.pos);
-    if (endEl) endEl.textContent = mmss1(player.end);
-    if (fillEl) fillEl.style.width = (ratio * 100).toFixed(2) + '%';
+    if (endEl) endEl.textContent = mmss1(player.stopAt);
+    if (fillEl) {
+      fillEl.style.left = (playL * 100).toFixed(2) + '%';
+      fillEl.style.width = ((posR - playL) * 100).toFixed(2) + '%';
+    }
     const sub = el.querySelector('.pl-sub');
     if (sub) {
       if (player.subStart != null && player.subEnd != null) {
@@ -1382,9 +1696,14 @@
     }
     const tag = el.querySelector('.pl-tag');
     if (tag) {
-      const nextTag = player.customSub
-        ? `${esc(player.tag)} ${mmss1(player.subStart)}–${mmss1(player.subEnd)}<button type="button" data-clearsub="${esc(player.id)}" title="恢复整段播放">×</button>`
-        : '含前后 2s';
+      let nextTag = '精确剪点';
+      if (player.customSub) {
+        nextTag = `${esc(player.tag)} ${mmss1(player.subStart)}–${mmss1(player.subEnd)}<button type="button" data-clearsub="${esc(player.id)}" title="恢复精确剪点播放">×</button>`;
+      } else if (player.padMode) {
+        nextTag = `含前后 2s<button type="button" class="pl-pad-btn" data-togglepad="${esc(player.id)}" title="切回精确剪点范围">精确剪点</button>`;
+      } else if (player.hasPad) {
+        nextTag = `精确剪点<button type="button" class="pl-pad-btn" data-togglepad="${esc(player.id)}" title="切换试听含前后 2 秒缓冲">+前后2s</button>`;
+      }
       if (tag.dataset.last !== nextTag) {
         tag.innerHTML = nextTag;
         tag.dataset.last = nextTag;
@@ -1395,6 +1714,7 @@
   function stopPlayer() {
     audioSessionSeq += 1;
     clearPendingAudioMeta();
+    clearSubStopTimer();
     if (audioEl && typeof audioEl.pause === 'function') {
       try { audioEl.pause(); } catch (_) {}
     }
@@ -1408,22 +1728,30 @@
       const b = clipBounds(e);
       if (b && typeof el.querySelector === 'function') {
         const dur = Math.max(0.1, b.end - b.start);
+        const subL = ((b.coreStart - b.start) / dur * 100).toFixed(2);
+        const subW = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2);
         const curEl = el.querySelector('.pl-cur');
         const endEl = el.querySelector('.pl-end');
         const fillEl = el.querySelector('.pl-fill');
         const subEl = el.querySelector('.pl-sub');
         const tagEl = el.querySelector('.pl-tag');
-        if (curEl) curEl.textContent = mmss1(b.start);
-        if (endEl) endEl.textContent = mmss1(b.end);
-        if (fillEl) fillEl.style.width = '0%';
+        if (curEl) curEl.textContent = mmss1(b.coreStart);
+        if (endEl) endEl.textContent = mmss1(b.coreEnd);
+        if (fillEl) {
+          fillEl.style.left = subL + '%';
+          fillEl.style.width = '0%';
+        }
         if (subEl) {
-          subEl.style.left = ((b.coreStart - b.start) / dur * 100).toFixed(2) + '%';
-          subEl.style.width = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2) + '%';
+          subEl.style.left = subL + '%';
+          subEl.style.width = subW + '%';
           subEl.style.display = '';
         }
         if (tagEl) {
-          tagEl.innerHTML = '含前后 2s';
-          if (tagEl.dataset) tagEl.dataset.last = '含前后 2s';
+          const defaultTag = b.hasPad
+            ? `精确剪点<button type="button" class="pl-pad-btn" data-togglepad="${esc(prevId)}" title="切换试听含前后 2 秒缓冲">+前后2s</button>`
+            : '精确剪点';
+          tagEl.innerHTML = defaultTag;
+          if (tagEl.dataset) tagEl.dataset.last = defaultTag;
         }
       }
     }
@@ -1440,13 +1768,20 @@
       id,
       start: b.start,
       end: b.end,
-      pos: b.start,
+      coreStart: b.coreStart,
+      coreEnd: b.coreEnd,
+      exactEnd: b.exactEnd,
+      hasPad: Boolean(b.hasPad),
+      usePadded: false,
+      mediaOrigin: b.coreStart,
+      pos: b.coreStart,
       paused: true,
-      playStart: b.start,
-      stopAt: b.end,
+      playStart: b.coreStart,
+      stopAt: b.coreEnd,
       subStart: b.coreStart,
       subEnd: b.coreEnd,
       customSub: false,
+      padMode: false,
       tag: '',
     };
     return player;
@@ -1456,13 +1791,60 @@
     const p = ensurePlayer(id);
     const b = clipBounds(E(id));
     if (!p || !b) return;
-    p.playStart = b.start;
-    p.stopAt = b.end;
+    const hadPendingLoad = Boolean(activeMetaCleanup);
+    const wasActive = !p.paused || hadPendingLoad;
+    const prevPadded = p.usePadded;
+    clearSubStopTimer();
+    if (prevPadded || hadPendingLoad) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+    }
+    p.playStart = b.coreStart;
+    p.stopAt = b.coreEnd;
     p.subStart = b.coreStart;
     p.subEnd = b.coreEnd;
     p.customSub = false;
+    p.padMode = false;
+    p.usePadded = false;
+    p.mediaOrigin = b.coreStart;
     p.tag = '';
-    if (p.pos < p.start || p.pos > p.end) p.pos = p.start;
+    if (p.pos < p.playStart || p.pos > p.stopAt) p.pos = p.playStart;
+    if (wasActive && (prevPadded || hadPendingLoad)) {
+      startAudioPlayback();
+      return;
+    }
+    syncPlayerUI();
+  }
+
+  function togglePadMode(id) {
+    const p = ensurePlayer(id);
+    const b = clipBounds(E(id));
+    if (!p || !b || !b.hasPad) return;
+    const wasActive = !p.paused || Boolean(activeMetaCleanup);
+    audioSessionSeq += 1;
+    clearPendingAudioMeta();
+    clearSubStopTimer();
+    p.padMode = !p.padMode;
+    p.customSub = false;
+    p.tag = '';
+    p.usePadded = p.padMode;
+    p.mediaOrigin = p.usePadded ? b.start : b.coreStart;
+    p.playStart = p.padMode ? b.start : b.coreStart;
+    p.stopAt = p.padMode ? b.end : b.coreEnd;
+    p.subStart = b.coreStart;
+    p.subEnd = b.coreEnd;
+    if (p.paused) {
+      p.pos = p.playStart;
+    } else if (p.pos < p.playStart || p.pos > p.stopAt) {
+      p.pos = p.playStart;
+    }
+    if (wasActive) {
+      startAudioPlayback();
+      return;
+    }
+    if (audioEl && audioEl.dataset && audioEl.dataset.url === audioUrlFor(id, p.usePadded)) {
+      try { audioEl.currentTime = Math.max(0, p.pos - p.mediaOrigin); } catch (_) {}
+    }
     syncPlayerUI();
   }
 
@@ -1472,9 +1854,10 @@
     if (!a) return;
     const seq = ++audioSessionSeq;
     clearPendingAudioMeta();
+    clearSubStopTimer();
     const targetId = player.id;
-    const url = audioUrlFor(targetId);
-    const offsetSec = Math.max(0, player.pos - player.start);
+    const url = audioUrlFor(targetId, Boolean(player.usePadded));
+    const offsetSec = Math.max(0, player.pos - player.mediaOrigin);
     const needLoad = a.dataset && a.dataset.url !== url;
     if (needLoad) {
       a.dataset.url = url;
@@ -1484,6 +1867,7 @@
       seq !== audioSessionSeq
       || !player
       || player.id !== targetId
+      || url !== audioUrlFor(player.id, Boolean(player.usePadded))
       || (a.dataset && a.dataset.url !== url)
     );
     const seekAndPlay = () => {
@@ -1491,15 +1875,19 @@
       try { a.currentTime = offsetSec; } catch (_) {}
       player.paused = false;
       syncPlayerUI();
+      if (player.customSub) scheduleSubStopTimer(seq);
       const pr = a.play && a.play();
       if (pr && typeof pr.catch === 'function') {
         pr.catch(() => {
           if (isStale()) return;
+          clearSubStopTimer();
           if (player) { player.paused = true; syncPlayerUI(); }
         });
       }
     };
-    if (needLoad && a.readyState < 1 && typeof a.addEventListener === 'function') {
+    if (a.readyState < 1 && typeof a.addEventListener === 'function') {
+      player.paused = true;
+      syncPlayerUI();
       const cleanup = () => {
         if (typeof a.removeEventListener === 'function') {
           a.removeEventListener('loadedmetadata', onMeta);
@@ -1513,7 +1901,9 @@
       };
       activeMetaCleanup = cleanup;
       a.addEventListener('loadedmetadata', onMeta);
-      try { a.load(); } catch (_) {}
+      if (needLoad) {
+        try { a.load(); } catch (_) {}
+      }
     } else {
       seekAndPlay();
     }
@@ -1521,13 +1911,20 @@
 
   function playSegment(id, segStart, segEnd, tag) {
     const p = ensurePlayer(id);
-    if (!p) return;
-    p.playStart = Math.max(p.start, segStart);
-    p.stopAt = Math.min(p.end, Math.max(p.playStart + 0.2, segEnd));
+    const b = clipBounds(E(id));
+    if (!p || !b) return;
+    const needsPad = (segStart < b.coreStart - 0.01) || (segEnd > b.exactEnd + 0.01);
+    p.usePadded = needsPad;
+    p.mediaOrigin = needsPad ? b.start : b.coreStart;
+    const minBound = needsPad ? b.start : b.coreStart;
+    const maxBound = needsPad ? b.end : b.exactEnd;
+    p.playStart = Math.max(minBound, segStart);
+    p.stopAt = Math.min(maxBound, Math.max(p.playStart + 0.1, segEnd));
     p.pos = p.playStart;
     p.subStart = p.playStart;
     p.subEnd = p.stopAt;
     p.customSub = true;
+    p.padMode = false;
     p.tag = tag || '选区';
     startAudioPlayback();
   }
@@ -1541,7 +1938,10 @@
     }
     const p = ensurePlayer(id);
     if (!p) return;
-    if (!p.paused) {
+    if (!p.paused || Boolean(activeMetaCleanup)) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+      clearSubStopTimer();
       if (audioEl && typeof audioEl.pause === 'function') audioEl.pause();
       p.paused = true;
       syncPlayerUI();
@@ -1554,19 +1954,49 @@
   function seekByRatio(id, ratio, autoPlay) {
     const p = ensurePlayer(id);
     if (!p) return;
+    const b = clipBounds(E(id));
     const clamped = Math.max(0, Math.min(1, ratio));
     const target = p.start + (p.end - p.start) * clamped;
-    if (p.customSub && (target < p.subStart || target > p.subEnd)) {
-      const b = clipBounds(E(id));
-      p.playStart = p.start;
-      p.stopAt = p.end;
+    const inPadZone = Boolean(b && (target < b.coreStart - 0.01 || target > b.coreEnd + 0.01));
+    const prevPadded = p.usePadded;
+    const hadPendingLoad = Boolean(activeMetaCleanup);
+    const wasActive = !p.paused || hadPendingLoad;
+    clearSubStopTimer();
+    if (inPadZone) {
+      p.padMode = true;
+      p.usePadded = true;
+      p.mediaOrigin = p.start;
       p.customSub = false;
       p.tag = '';
+      p.playStart = p.start;
+      p.stopAt = p.end;
       if (b) { p.subStart = b.coreStart; p.subEnd = b.coreEnd; }
+    } else if (p.customSub && (target < p.subStart || target > p.subEnd)) {
+      p.customSub = false;
+      p.tag = '';
+      p.padMode = false;
+      p.usePadded = false;
+      if (b) {
+        p.mediaOrigin = b.coreStart;
+        p.playStart = b.coreStart;
+        p.stopAt = b.coreEnd;
+        p.subStart = b.coreStart;
+        p.subEnd = b.coreEnd;
+      }
     }
     p.pos = target;
-    if (audioEl && audioEl.dataset && audioEl.dataset.url === audioUrlFor(id)) {
-      try { audioEl.currentTime = Math.max(0, target - p.start); } catch (_) {}
+    if (prevPadded !== p.usePadded || hadPendingLoad) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+    }
+    if (wasActive && (prevPadded !== p.usePadded || hadPendingLoad)) {
+      startAudioPlayback();
+      return;
+    }
+    const curUrl = audioUrlFor(id, Boolean(p.usePadded));
+    if (audioEl && audioEl.dataset && audioEl.dataset.url === curUrl) {
+      try { audioEl.currentTime = Math.max(0, target - p.mediaOrigin); } catch (_) {}
+      if (!p.paused && p.customSub) scheduleSubStopTimer(audioSessionSeq);
     }
     syncPlayerUI();
     if (autoPlay && p.paused) startAudioPlayback();
@@ -1578,10 +2008,51 @@
     if (!canPlayEntry(e)) return;
     const p = ensurePlayer(e.id);
     if (!p) return;
+    const b = clipBounds(e);
+    const prevPadded = p.usePadded;
+    const hadPendingLoad = Boolean(activeMetaCleanup);
+    const wasActive = !p.paused || hadPendingLoad;
+    clearSubStopTimer();
     p.pos = Math.max(p.start, Math.min(p.end, p.pos + deltaSec));
-    if (p.customSub && (p.pos < p.subStart || p.pos > p.subEnd)) p.stopAt = p.end;
-    if (audioEl && audioEl.dataset && audioEl.dataset.url === audioUrlFor(e.id)) {
-      try { audioEl.currentTime = Math.max(0, p.pos - p.start); } catch (_) {}
+    if (b && (p.pos < b.coreStart - 0.01 || p.pos > b.coreEnd + 0.01)) {
+      p.padMode = true;
+      p.usePadded = true;
+      p.mediaOrigin = p.start;
+      p.customSub = false;
+      p.tag = '';
+      p.playStart = p.start;
+      p.stopAt = p.end;
+      p.subStart = b.coreStart;
+      p.subEnd = b.coreEnd;
+    } else if (p.customSub && (p.pos < p.subStart || p.pos > p.subEnd)) {
+      p.customSub = false;
+      p.tag = '';
+      p.padMode = false;
+      p.usePadded = false;
+      if (b) {
+        p.mediaOrigin = b.coreStart;
+        p.playStart = b.coreStart;
+        p.stopAt = b.coreEnd;
+        p.subStart = b.coreStart;
+        p.subEnd = b.coreEnd;
+      } else {
+        p.mediaOrigin = p.start;
+        p.playStart = p.start;
+        p.stopAt = p.end;
+      }
+    }
+    if (prevPadded !== p.usePadded || hadPendingLoad) {
+      audioSessionSeq += 1;
+      clearPendingAudioMeta();
+    }
+    if (wasActive && (prevPadded !== p.usePadded || hadPendingLoad)) {
+      startAudioPlayback();
+      return;
+    }
+    const curUrl = audioUrlFor(e.id, Boolean(p.usePadded));
+    if (audioEl && audioEl.dataset && audioEl.dataset.url === curUrl) {
+      try { audioEl.currentTime = Math.max(0, p.pos - p.mediaOrigin); } catch (_) {}
+      if (!p.paused && p.customSub) scheduleSubStopTimer(audioSessionSeq);
     }
     syncPlayerUI();
   }
@@ -1627,12 +2098,15 @@
     const dur = Math.max(0.1, b.end - b.start);
     const subL = ((b.coreStart - b.start) / dur * 100).toFixed(2);
     const subW = ((b.coreEnd - b.coreStart) / dur * 100).toFixed(2);
+    const tagHtml = b.hasPad
+      ? `精确剪点<button type="button" class="pl-pad-btn" data-togglepad="${esc(e.id)}" title="切换试听含前后 2 秒缓冲">+前后2s</button>`
+      : '精确剪点';
     return `<div class="player" id="pl-${esc(e.id)}" data-pid="${esc(e.id)}">
         <button type="button" class="pl-btn" data-toggle="${esc(e.id)}" title="播放 / 暂停（空格）">${ICON_BOTH}</button>
-        <span class="pl-cur">${mmss1(b.start)}</span>
-        <span class="pl-track" data-track="${esc(e.id)}" title="点击或拖动跳转，← → 进退 2 秒"><span class="pl-bar"><span class="pl-sub" style="left:${subL}%;width:${subW}%"></span><span class="pl-fill"></span></span></span>
-        <span class="pl-end">${mmss1(b.end)}</span>
-        <span class="pl-tag">含前后 2s</span>
+        <span class="pl-cur">${mmss1(b.coreStart)}</span>
+        <span class="pl-track" data-track="${esc(e.id)}" title="点击或拖动跳转，← → 进退 2 秒"><span class="pl-bar"><span class="pl-sub" style="left:${subL}%;width:${subW}%"></span><span class="pl-fill" style="left:${subL}%;width:0%"></span></span></span>
+        <span class="pl-end">${mmss1(b.coreEnd)}</span>
+        <span class="pl-tag">${tagHtml}</span>
       </div>`;
   }
 
@@ -1829,11 +2303,49 @@
       n ? 'has-note' : '',
     ].filter(Boolean).join(' ');
 
+    const avMode = normalizeAvMode(e.avMode || e.av_mode);
+    const avMeta = avMode ? (AV_MODE_META[avMode] || { cls: 'av-other', label: avMode }) : null;
+    const avBadge = avMeta ? `<span class="p-av ${avMeta.cls}" data-av="${esc(avMode)}">${esc(avMeta.label)}</span>` : '';
+
     return `<article class="${cls}" data-id="${esc(e.id)}"><span class="p-no" title="${esc(e.id)}">${NO(e.id)}</span>
-      <div class="p-head"><span class="p-kind">${esc(KIND[e.type] || e.type)}</span>${e.source ? `<span class="p-src">${esc(e.source)}</span>` : ''}${e.stamp ? `<span class="p-tc">${esc(shortTc(e.stamp))}</span>` : ''}<span class="p-flags">${flags}</span><span class="p-right">${n ? `<span class="p-notes" title="${n} 条${NOUN}">${ICON_NOTE}${n}</span>` : ''}${typeof e.exactSeconds === 'number' && e.exactSeconds > 0 ? `<span class="p-dur">${e.exactSeconds.toFixed(1)}s</span>` : ''}</span></div>
+      <div class="p-head"><span class="p-kind">${esc(KIND[e.type] || e.type)}</span>${avBadge}${e.source ? `<span class="p-src">${esc(e.source)}</span>` : ''}${e.stamp ? `<span class="p-tc">${esc(shortTc(e.stamp))}</span>` : ''}<span class="p-flags">${flags}</span><span class="p-right">${n ? `<span class="p-notes" title="${n} 条${NOUN}">${ICON_NOTE}${n}</span>` : ''}${typeof e.exactSeconds === 'number' && e.exactSeconds > 0 ? `<span class="p-dur">${e.exactSeconds.toFixed(1)}s</span>` : ''}</span></div>
       ${renderEntryBody(e)}${e.checkNote ? `<div class="check">${highlightText(e.checkNote)}</div>` : ''}
       ${detailParts ? `<div class="p-detail">${detailParts}</div>` : ''}
     </article>`;
+  }
+
+  function renderRhythmBar() {
+    const bar = $('rhythmBar');
+    if (!bar) return;
+    const summary = computeAvModeSummary(entries, totalSeconds);
+    if (!summary) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    const ledgerParts = [];
+    if (totalSeconds > 0) ledgerParts.push(`Core ${mmss1(totalSeconds)}`);
+    if (fullTimelineSeconds !== null) ledgerParts.push(`全线 ${mmss1(fullTimelineSeconds)}`);
+    const ledgerHtml = ledgerParts.length ? `<span class="rhythm-ledger">${esc(ledgerParts.join(' · '))}</span>` : '';
+    const resetHtml = avModeFilter
+      ? `<button type="button" class="rhythm-reset" id="rhythmReset">显示全部</button>`
+      : '';
+    const trackHtml = summary.denomSeconds > 0
+      ? `<div class="rhythm-track" aria-hidden="true">${summary.items.filter(it => it.pct > 0).map(it => (
+          `<span class="rhythm-seg ${it.cls}" style="width:${it.pct.toFixed(1)}%" title="${esc(it.label)} ${it.pct.toFixed(1)}%"></span>`
+        )).join('')}</div>`
+      : '';
+    const chipsHtml = summary.items.map(it => {
+      const on = avModeFilter === it.mode;
+      const metaParts = [`${it.count} 段`];
+      if (it.seconds > 0) {
+        metaParts.push(it.pct !== null ? `${mmss1(it.seconds)} (${it.pct.toFixed(1)}%)` : mmss1(it.seconds));
+      }
+      return `<button type="button" class="rhythm-chip${on ? ' on' : ''}" data-av-filter="${esc(it.mode)}" aria-pressed="${on ? 'true' : 'false'}"><span class="rhythm-dot ${it.cls}" aria-hidden="true"></span><span>${esc(it.label)}</span><span class="rc-meta">${esc(metaParts.join(' · '))}</span></button>`;
+    }).join('');
+
+    bar.hidden = false;
+    bar.innerHTML = `<div class="rhythm-head"><span class="rhythm-title">声画节奏分布</span>${ledgerHtml}${resetHtml}</div>${trackHtml}<div class="rhythm-chips">${chipsHtml}</div>`;
   }
 
   function renderNav() {
@@ -1896,9 +2408,12 @@
 
     if (!html) {
       const allCount = qNorm ? entries.filter(e => matchQuery(e, qNorm)).length : entries.length;
-      if (filter !== 'all' && allCount > 0) {
-        const fn = filter === 'note' ? `有${NOUN}` : '待核';
-        html = `<div class="no-result">「${fn}」下没有匹配段落（全部段落中有 ${allCount} 段匹配）<button type="button" id="switchAllBtn">切换到全部查看</button></div>`;
+      if ((filter !== 'all' || avModeFilter) && allCount > 0) {
+        const fn = [
+          filter === 'note' ? `有${NOUN}` : (filter === 'check' ? '待核' : ''),
+          avModeFilter || '',
+        ].filter(Boolean).join(' / ');
+        html = `<div class="no-result">「${esc(fn)}」下没有匹配段落（全部段落中有 ${allCount} 段匹配）<button type="button" id="switchAllBtn">切换到全部查看</button></div>`;
       } else {
         html = `<div class="no-result">没有找到匹配「${esc(qNorm)}」的段落</div>`;
       }
@@ -3628,12 +4143,32 @@
   if ($('qReset')) {
     $('qReset').addEventListener('click', () => {
       filter = 'all';
+      avModeFilter = '';
       if ($('seg') && $('seg').children) {
         for (const x of [...$('seg').children]) {
           if (x.classList) x.classList.toggle('on', x.dataset && x.dataset.f === 'all');
         }
       }
+      renderRhythmBar();
       clearSearch();
+    });
+  }
+  if ($('rhythmBar')) {
+    $('rhythmBar').addEventListener('click', ev => {
+      const t = ev && ev.target;
+      if (!t || typeof t.closest !== 'function') return;
+      if (t.id === 'rhythmReset' || t.closest('#rhythmReset')) {
+        avModeFilter = '';
+        renderRhythmBar();
+        renderScript(true);
+        return;
+      }
+      const chip = t.closest('[data-av-filter]');
+      if (!chip || !chip.dataset) return;
+      const picked = chip.dataset.avFilter || '';
+      avModeFilter = avModeFilter === picked ? '' : picked;
+      renderRhythmBar();
+      renderScript(true);
     });
   }
 
@@ -3679,16 +4214,20 @@
       if (!t) return;
       if (t.id === 'switchAllBtn') {
         filter = 'all';
+        avModeFilter = '';
         if ($('seg') && $('seg').children) {
           for (const x of [...$('seg').children]) {
             if (x.classList) x.classList.toggle('on', x.dataset && x.dataset.f === 'all');
           }
         }
+        renderRhythmBar();
         renderScript(true);
         return;
       }
       if (typeof t.closest === 'function') {
         if (t.closest('.pl-track')) return;
+        const pad = t.closest('[data-togglepad]');
+        if (pad) { togglePadMode(pad.dataset.togglepad); return; }
         const clr = t.closest('[data-clearsub]');
         if (clr) { resetSubRange(clr.dataset.clearsub); return; }
         const tog = t.closest('[data-toggle]');
@@ -4406,6 +4945,7 @@
   initChrome();
   loadLocal();
   renderNav();
+  renderRhythmBar();
   renderScript(false);
   renderConflictBanner();
   renderLegacyDraftBanner();

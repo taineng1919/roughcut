@@ -30,7 +30,7 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 - 本 Skill **不在 Core 中设立“必须独立评审 PASS 才允许提交”的硬门**。正常路径在完成独立终审后（或用户明确跳过、轻量微调、单会话无子代理宿主降级、或 2 轮后仍余待决项转交导演拍板时），通过 `create-roughcut` / `revise-roughcut` 既定的 `workflow_action(submit_draft)` 协议写入不可变子稿：
   - `source_excerpt` 仅包含同一 Source/Transcript 上连续、未跳段的 exact refs，且**省略 `canonical_text`**（由 Core 派生）；跳段或切换素材必须拆分为独立 block；严格保留 `continuous_ranges` 语义（绝不把同一段完整连续讲话切成零碎孤句）；
   - 仅真实发声的解说/文本配音进入 `narration`；纯画面提示、双机位切点备注、叠压信息条与片尾纯花字**保留在展示层审阅卡片中，绝不塞入 `narration` 污染粗剪时长**；
-  - **Step 3 预核算 vs Step 4 Core 真值闭环**：Step 3 审阅包对齐 Core `playback_groups()` 与解说播放口径做预核算（同期声仅对将作为 `continuous_ranges` 合并播放的范围按首尾跨度计入组内气口，其余跨说话人、超 `0.5s` 停顿或显式切开的 `refs` 逐条按 `end_ticks - start_ticks` 累加；已录解说按 `recorded_refs` 精确时长累加；未录解说按估时累加并注明状态；无词级时间码的段内裁切仅标 `待实听定点`）；Step 4 `workflow_action(submit_draft)` 完成后，一律以 `content_draft_read` 返回的 Core `duration_acceptance` 为唯一时长真值。若 Core 回读出现 `over_target` / `under_target`：
+  - **Step 3 预核算 vs Step 4 Core 真值闭环（双口径总账）**：Step 3 审阅包与交付附单同步汇报 **Core 精确时长**与 **含气口/留白的全时间线总账**（精剪减法建议位仅作可选参考，不重复扣减）；其中 Core 预核算严格对齐 Core `playback_groups()` 与解说播放口径（同期声仅对将作为 `continuous_ranges` 合并播放的范围按首尾跨度计入组内气口，其余跨说话人、超 `0.5s` 停顿或显式切开的 `refs` 逐条按 `end_ticks - start_ticks` 累加；已录解说按 `recorded_refs` 精确时长累加；未录解说按估时累加并注明状态；无词级时间码的段内裁切仅标 `待实听定点`）；Step 4 `workflow_action(submit_draft)` 完成后，一律以 `content_draft_read` 返回的 Core `duration_acceptance` 为唯一时长真值。若 Core 回读出现 `over_target` / `under_target`：
     - **导演已明确接受当前精确候选的非阻塞时长偏差时**（仅限 `under_target` 或不含 `continuous_ranges` 且不触发 Core 拒绝的偏差；注意：含 `continuous_ranges` 且超出当前 Brief `+10%` 的 `over_target` 候选会被 Core `approve_draft` 硬拒绝，不能仅凭口头接受放行，须先配平回 `within_target` 或由导演另行调整 Brief 粗剪目标）：按 `create-roughcut` / `revise-roughcut` 规范原样保留 Core `duration_acceptance` 状态与显式接受记录，**不再擅自增删内容或另起收敛子稿**（避免交付稿与已审版本分叉）；
     - **首稿或用户明确授权全稿重排（且未经导演显式接受该偏差）时**：按“优先增删独立备选支线或重复例证、不碎切连续原话”做轻量时长收敛并回写新子稿；仅当收敛引起实质结构或因果变化时才重跑独立终审，避免死循环；
     - **局部定向改稿（`revise-roughcut`，且未经导演显式接受非阻塞偏差）时**：**严格遵守导演点名的 mutable 范围，绝不擅自扩大范围或跨章增删未授权 block 来凑时长**；若点名范围内无法配平或素材不足，遵循 `revise-roughcut` 如实回报 `duration_acceptance` 偏差/缺口并附跨章备选建议，由导演决定是否扩大改稿范围配平或重新调整 Brief 粗剪目标（仅不触发 Core 拒绝确认的 `under_target` 或不含 `continuous_ranges` 的偏差可由导演显式接受当前时长；含 `continuous_ranges` 的 `over_target` 候选不可仅凭口头接受进入 `approve_draft`）；
@@ -50,9 +50,9 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 | :--- | :--- | :--- |
 | **同期声原文** | 100% 原始 exact refs，零改写，保留 `continuous_ranges` | 逐句前置发言人（`人物：`）；多说话人回合分行展示 |
 | **错别字与存疑词** | 保持底层原转录不变 | 确凿错字仅在展示层校订并标 **`已校字`**；方言/人名/存疑处保留原文并标 **`待核听`** |
-| **结构层次** | 一级 `section_title` | 完整呈现一级大章 + **二级逻辑小节**（如 `1.1 / 1.2`） |
-| **非口播元素** | 不进入音频时间线 | 独立展示 **`画面`** 卡（含双机位建议/素材缺口）与 **`字幕`** 卡（信息条/花字） |
-| **溯源与绑定** | `receipt.mutation` 三元组 + `block_id` + exact `refs` | 顶层绑定 `draft_id`、`draft_schema_version`、`draft_content_hash`、`run_id`、`version_label`；每张同期声卡绑定 `draftBlockId`、`source`、`stamp`、`paragraph`，底部可一键展开前后原始转录上下文 |
+| **结构层次与节奏** | 一级 `section_title` | 完整呈现一级大章 + **二级逻辑小节**（如 `1.1 / 1.2`）；可选逐卡声画形态徽标（`avMode`：`现场实拍` / `有声气口` / `画外音` / `坐姿采访`）与顶部声画节奏分布概览（无字段时零破坏降级） |
+| **非口播元素** | 不进入音频时间线 | 独立展示 **`画面`** 卡（含双机位建议/完整相对目录＋文件名/素材缺口）与 **`字幕`** 卡（信息条/花字） |
+| **溯源与绑定** | `receipt.mutation` 三元组 + `block_id` + exact `refs`（含字级 `start_ticks / end_ticks`） | 顶层绑定 `draft_id`、`draft_schema_version`、`draft_content_hash`、`run_id`、`version_label`（可选 `full_timeline_seconds`）；每张同期声卡绑定 `draftBlockId`、`source`、`stamp`、`paragraph`，优先透传块级/字级 `start_ticks / end_ticks`（含 `audioSegments` 精确 ticks）驱动试听播放器实现“所见即所听”，底部可一键展开前后原始转录上下文 |
 
 ---
 
@@ -60,7 +60,7 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
 
 1. **`Roughcut / 台本`（`script-roughcut` 默认初稿人机审阅面，兼容“初稿 / 互动审阅页”）**：
    - 使用 `scripts/render_review_page.py --require-roughcut-binding` 渲染（页头醒目呈现 `version_label · 短 draft_id`），由 `scripts/serve_review.py start --project <project_dir>` 以独立后台守护进程托管（脱离 Agent 前台，不卡住对话）：
-     - 传入 `--project <project_dir>`（或 `--media-map`）即可通过白名单只读 `/api/audio` 按需切片，支持段级与划词选区原声试听（离线单文件 `file://` 自动隐藏试听按钮，零报错）；
+     - 传入 `--project <project_dir>`（或 `--media-map`）即可通过白名单只读 `/api/audio` 按需切片，支持段级与划词选区原声试听；优先透传块级与字级 `start_ticks / end_ticks`（含单组 `refs` / `continuous_ranges` 与连续 `audioSegments` 精确 ticks，多段非连续 `refs` 严格按 Core `playback_groups()` 语义保真禁拼，绝不播回已剪掉的中间停顿）；默认向 `/api/audio` 请求 `&mode=exact` 物理精确切片（音频文件严格止于精确出点，杜绝浏览器事件延迟导致废字外泄），同时保留进度条前后 2 秒缓冲与一键切换 `+前后2s` 核听（离线单文件 `file://` 自动隐藏试听按钮，零报错）；
      - 零草稿态实时自动保存与跨段批注（每条批注可带可选 `endEntryId` / `entryIds` / `rangeLabel` 与可选状态，删除后支持撤销，并在导入/加载历史存档旧 `drafts` 时提供一键转存为正式批注）；
      - 每版按 `package_id` 落盘**不可变 HTML 快照**与独立状态文件，并保留 `/download/html` 与 `/download/transcripts` 一键下载脱敏离线 HTML（零令牌、零本机绝对路径、沿用友好文件名）供终稿精剪对照；
      - **独立伴生「全部同期声」页（`/transcripts`）**：通过 `scripts/render_transcripts_page.py` 只读调用官方 CLI（`project-open`、`content-draft-read`、`readable-transcript-read`、`transcript-page`）渲染并随 `--transcripts-html` 托管（强校验 `package_id`、`draft_id` 与 `draft_content_hash` 一致性，热切新版不继承旧伴生页，旧标签页打开返回 HTTP 409 刷新提示）；支持跨素材搜索、采用状态筛选（已采用 / 部分采用 / 未采用）、段/选区级只读试听（`/api/audio?kind=transcript`，仅真实台词被截断时标记 `X-Audio-Truncated: 1`），以及按钮复制与原生 `Cmd/Ctrl+C` 自动附带精确 Core 定位坐标；台本页支持“先粘贴同期声再划选台本句”的纯本地预览附引用流（失焦不丢目标、未点击确认前不提前写盘/POST）。
@@ -83,7 +83,7 @@ prepare-roughcut (可选前置素材整理与 Roughcut / 场记)
      2. 整段定位（`p=<pid>`）直接传 `transcript_selection_resolve` 解析；局部定位（`p=<pid>[start:end]` 或带重复次序 `p=<pid>[start:end]#occ`）须**按单段逐次调用 `transcript_selection_resolve`**（Core 拒绝单次跨段局部选区），带 `#occ` 时必须传入 0 基 `occurrence`；
      3. 若 Core 返回 `expanded_to_segments`（缺少可信词级时间戳，自动扩至整句边界），保留对齐后的精确 `refs` 并在展示层与交付回执中明确标注 `[待实听定点]`；
      4. 若台本批注附带 `quoteRange`（`{start, end, occurrence}`），在同卡存在重复短语时按该字符区间与 0 基 `occurrence` 精确定位被替换的台本原句。
-3. **继承上一版展示层元数据（防丢二级分层与画面卡）**：因 Roughcut Core 仅保存一级 `section_title` 与音频 `blocks`，局部改稿重新构建 `review_data.json` 时，必须同时读回上一版 `review_data.json`（或归档展示快照），对未受改动段落继承其二级小节（`subId / subTitle`）、画面卡、字幕卡及已确认的 `已校字 / 待核听` 标注，只对本轮改稿触及的段落重新生成并更新 `draftBlockId`；
+3. **继承上一版展示层元数据（防丢二级分层、声画形态与画面卡）**：因 Roughcut Core 仅保存一级 `section_title` 与音频 `blocks`，局部改稿重新构建 `review_data.json` 时，必须同时读回上一版 `review_data.json`（或归档展示快照），对未受改动段落继承其二级小节（`subId / subTitle`）、声画形态（`avMode`）、画面卡、字幕卡及已确认的 `已校字 / 待核听` 标注，只对本轮改稿触及的段落重新生成并更新 `draftBlockId` 与精确 `start_ticks / end_ticks`；
 4. 将全部确认批注编号整理为「本轮改稿核销清单」，进入 Step 1（若批注涉及现场画面核验）→ Step 2（局部改稿 + 邻域与跨章防断层）→ Step 3（独立终审逐条核销）→ Step 4（回写不可变子稿、从新 `receipt.mutation` 提取三元组重新渲染并热切审阅会话）。
 
 ---

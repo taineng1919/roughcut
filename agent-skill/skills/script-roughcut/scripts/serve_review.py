@@ -68,6 +68,7 @@ AUDIO_SESSION_CACHE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB per session LRU
 AUDIO_FFMPEG_TIMEOUT_SECONDS = 15.0
 AUDIO_MAX_CLIP_SECONDS = 180.0
 AUDIO_PAD_SECONDS = 2.0
+TICKS_PER_SECOND = 120_000
 
 
 class StatePackageMismatchError(ValueError):
@@ -689,15 +690,170 @@ def _parse_tc_seconds(raw: str) -> Optional[float]:
     return sec if sec >= 0 else None
 
 
+def _ticks_pair_raw(obj: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+    raw_s = obj.get("start_ticks") if obj.get("start_ticks") is not None else obj.get("startTicks")
+    raw_e = obj.get("end_ticks") if obj.get("end_ticks") is not None else obj.get("endTicks")
+    if (
+        raw_s is None
+        or raw_e is None
+        or isinstance(raw_s, bool)
+        or isinstance(raw_e, bool)
+        or not isinstance(raw_s, int)
+        or not isinstance(raw_e, int)
+    ):
+        return None
+    if raw_s < 0 or raw_e <= raw_s:
+        return None
+    return raw_s, raw_e
+
+
+def _ticks_pair_seconds(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    raw_pair = _ticks_pair_raw(obj)
+    if raw_pair is None:
+        return None
+    return round(raw_pair[0] / float(TICKS_PER_SECOND), 3), round(raw_pair[1] / float(TICKS_PER_SECOND), 3)
+
+
+def _single_continuous_cover_ticks(
+    tick_pairs: List[Tuple[int, int]],
+    raw_cr: Any,
+) -> bool:
+    if not isinstance(raw_cr, list) or len(raw_cr) != 1 or len(tick_pairs) < 2:
+        return False
+    cr = raw_cr[0]
+    if not isinstance(cr, dict):
+        return False
+    fr = cr.get("first_ref")
+    rc = cr.get("ref_count")
+    if (
+        isinstance(fr, bool)
+        or not isinstance(fr, int)
+        or isinstance(rc, bool)
+        or not isinstance(rc, int)
+        or fr != 0
+        or rc != len(tick_pairs)
+    ):
+        return False
+    cr_ticks = _ticks_pair_raw(cr)
+    return cr_ticks == (tick_pairs[0][0], tick_pairs[-1][1])
+
+
+def _tick_pairs_zero_gap(tick_pairs: List[Tuple[int, int]]) -> bool:
+    if not tick_pairs:
+        return False
+    if len(tick_pairs) == 1:
+        return True
+    running_end = tick_pairs[0][1]
+    for st, et in tick_pairs[1:]:
+        if st < tick_pairs[0][0] or st > running_end:
+            return False
+        if et > running_end:
+            running_end = et
+    return True
+
+
 def _entry_core_seconds(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    if entry.get("nonContiguousAudio") is True:
+        return None
+
+    # 0. Inspect refs[] first to enforce Core playback_groups() contiguity fail-closed
+    raw_refs = entry.get("refs")
+    refs_bounds: Optional[Tuple[float, float]] = None
+    if isinstance(raw_refs, list) and raw_refs:
+        ref_tick_pairs: List[Tuple[int, int]] = []
+        ref_sids: set[str] = set()
+        valid_refs = True
+        prev_s = -1
+        for r in raw_refs:
+            if not isinstance(r, dict):
+                valid_refs = False
+                break
+            rp = _ticks_pair_raw(r)
+            if rp is None or rp[0] < prev_s:
+                valid_refs = False
+                break
+            prev_s = rp[0]
+            ref_tick_pairs.append(rp)
+            rsid = str(r.get("source_id") or "").strip()
+            if rsid:
+                ref_sids.add(rsid)
+        if not valid_refs:
+            # Out-of-order or malformed multi-ref entry: fail closed instead of falling through to coarse stamp/startSeconds
+            return None
+        if ref_tick_pairs:
+            raw_cr = entry.get("continuous_ranges")
+            has_cr = isinstance(raw_cr, list) and len(raw_cr) > 0
+            single_group = (
+                len(ref_sids) <= 1
+                and (
+                    len(ref_tick_pairs) == 1
+                    or _single_continuous_cover_ticks(ref_tick_pairs, raw_cr)
+                    or (not has_cr and _tick_pairs_zero_gap(ref_tick_pairs))
+                )
+            )
+            if not single_group:
+                # Multi-group refs[] card: NEVER collapse unmerged cut gaps into one continuous slice
+                return None
+            max_end = max(rp[1] for rp in ref_tick_pairs)
+            if max_end > ref_tick_pairs[0][0]:
+                refs_bounds = (
+                    round(ref_tick_pairs[0][0] / float(TICKS_PER_SECOND), 3),
+                    round(max_end / float(TICKS_PER_SECOND), 3),
+                )
+
+    # 1. Authoritative block/word-level Core ticks take highest precedence on single-group cards
+    direct_ticks = _ticks_pair_seconds(entry)
+    if direct_ticks is not None:
+        return direct_ticks
+
+    # 2. Single-group contiguous refs[] ticks
+    if refs_bounds is not None:
+        return refs_bounds
+
+    # 3. Tick-bearing audioSegments (only when zero-gap contiguous or covered by one continuous_ranges)
+    raw_asegs = entry.get("audioSegments")
+    if isinstance(raw_asegs, list) and raw_asegs:
+        seg_tick_pairs: List[Tuple[int, int]] = []
+        valid_segs = True
+        prev_s = -1
+        for seg in raw_asegs:
+            if not isinstance(seg, dict):
+                valid_segs = False
+                break
+            sp = _ticks_pair_raw(seg)
+            if sp is None or sp[0] < prev_s:
+                valid_segs = False
+                break
+            prev_s = sp[0]
+            seg_tick_pairs.append(sp)
+        if valid_segs and seg_tick_pairs:
+            raw_cr = entry.get("continuous_ranges")
+            has_cr = isinstance(raw_cr, list) and len(raw_cr) > 0
+            single_seg_group = (
+                len(seg_tick_pairs) == 1
+                or _single_continuous_cover_ticks(seg_tick_pairs, raw_cr)
+                or (not has_cr and _tick_pairs_zero_gap(seg_tick_pairs))
+            )
+            if not single_seg_group:
+                return None
+            max_end = max(sp[1] for sp in seg_tick_pairs)
+            if max_end > seg_tick_pairs[0][0]:
+                return (
+                    round(seg_tick_pairs[0][0] / float(TICKS_PER_SECOND), 3),
+                    round(max_end / float(TICKS_PER_SECOND), 3),
+                )
+
+    # 4. Explicit startSeconds / endSeconds
     if entry.get("startSeconds") is not None and entry.get("endSeconds") is not None:
         try:
             s = float(entry["startSeconds"])
             e = float(entry["endSeconds"])
             if s >= 0 and e > s:
-                return s, e
+                return round(s, 3), round(e, 3)
         except (TypeError, ValueError):
             pass
+
+    # 5. Coarse stamp fallback
     stamp = str(entry.get("stamp") or "").strip()
     if stamp:
         parts = STAMP_SPLIT_RE.split(stamp)
@@ -705,7 +861,7 @@ def _entry_core_seconds(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
             s = _parse_tc_seconds(parts[0])
             e = _parse_tc_seconds(parts[1])
             if s is not None and e is not None and e > s:
-                return s, e
+                return round(s, 3), round(e, 3)
     return None
 
 
@@ -861,7 +1017,9 @@ def _build_audio_allowlist(data: Dict[str, Any], source_catalog: Dict[str, Any])
             "project_root": matched.get("project_root"),
             "clip_start": round(clip_start, 3),
             "clip_end": round(clip_end, 3),
-            "truncated": raw_end > clip_end,
+            "core_start": round(core_start, 3),
+            "core_end": round(core_end, 3),
+            "truncated": round(clip_end, 3) < round(core_end, 3),
         }
     return allowlist
 
@@ -1058,10 +1216,35 @@ class AudioClipManager:
         info = self.allowlist.get(entry_id)
         if info is None:
             return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Audio entry not in allowlist")
+        padded_info = dict(info)
+        padded_info["audio_mode"] = "padded"
         return self._get_clip_for_info(
             cache_id=entry_id,
             sha_namespace=self.snapshot_sha12,
-            info=info,
+            info=padded_info,
+        )
+
+    def get_exact_clip(
+        self, entry_id: str
+    ) -> Tuple[Optional[Path], str, Dict[str, Any], Optional[Tuple[int, str]]]:
+        """Slice strictly [core_start, core_end] with zero leading/trailing buffer so post-cut words can never bleed."""
+        info = self.allowlist.get(entry_id)
+        if info is None:
+            return None, "", {}, (int(HTTPStatus.NOT_FOUND), "Audio entry not in allowlist")
+        core_start = float(info.get("core_start", info["clip_start"]))
+        core_end = float(info.get("core_end", info["clip_end"]))
+        exact_end = min(core_end, core_start + AUDIO_MAX_CLIP_SECONDS)
+        exact_info = dict(info)
+        exact_info["clip_start"] = round(core_start, 3)
+        exact_info["clip_end"] = round(exact_end, 3)
+        exact_info["core_start"] = round(core_start, 3)
+        exact_info["core_end"] = round(core_end, 3)
+        exact_info["truncated"] = round(exact_end, 3) < round(core_end, 3)
+        exact_info["audio_mode"] = "exact"
+        return self._get_clip_for_info(
+            cache_id=f"{entry_id}__exact",
+            sha_namespace=f"exact:{self.snapshot_sha12}",
+            info=exact_info,
         )
 
     def get_transcript_clip(
@@ -1130,7 +1313,9 @@ class AudioClipManager:
 
         clip_start = float(info["clip_start"])
         clip_end = float(info["clip_end"])
-        dur = max(0.1, round(clip_end - clip_start, 3))
+        dur = round(clip_end - clip_start, 3)
+        if dur <= 0:
+            return None, "", {}, (int(HTTPStatus.BAD_REQUEST), "Audio clip has non-positive duration")
 
         key_material = (
             f"{sha_namespace}|{cache_id}|{resolved_media}|{st.st_size}|{st.st_mtime_ns}|"
@@ -1143,9 +1328,17 @@ class AudioClipManager:
         if m4a_path.is_symlink() or wav_path.is_symlink():
             return None, "", {}, (int(HTTPStatus.INTERNAL_SERVER_ERROR), "Refusing symlinked audio cache clip")
 
+        # Ultra-short clips (<100ms) use sample-exact WAV directly to avoid AAC's 1024-sample (~42.7ms) frame floor
+        prefer_wav_exact = dur < 0.1
+        cache_candidates = (
+            ((wav_path, "audio/wav"),)
+            if prefer_wav_exact
+            else ((m4a_path, "audio/mp4"), (wav_path, "audio/wav"))
+        )
+
         key_lock = self._get_key_lock(key_hash)
         with key_lock:
-            for existing, ctype in ((m4a_path, "audio/mp4"), (wav_path, "audio/wav")):
+            for existing, ctype in cache_candidates:
                 if existing.is_file() and existing.stat().st_size > 0:
                     try:
                         os.utime(existing, None)
@@ -1155,51 +1348,58 @@ class AudioClipManager:
 
             with self._sem:
                 # Re-check after acquiring semaphore
-                for existing, ctype in ((m4a_path, "audio/mp4"), (wav_path, "audio/wav")):
+                for existing, ctype in cache_candidates:
                     if existing.is_file() and existing.stat().st_size > 0:
                         return existing, ctype, info, None
 
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 nonce = secrets.token_hex(4)
-                tmp_m4a = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}.tmp"
-                cmd_aac = [
-                    self.ffmpeg_path,
-                    "-nostdin",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-protocol_whitelist",
-                    "file",
-                    "-ss",
-                    f"{clip_start:.3f}",
-                    "-t",
-                    f"{dur:.3f}",
-                    "-i",
-                    str(resolved_media),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "24000",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "64k",
-                    "-movflags",
-                    "+faststart",
-                    "-f",
-                    "mp4",
-                    str(tmp_m4a),
-                ]
-                chosen_tmp = tmp_m4a
-                chosen_dst = m4a_path
+                ok = False
+                chosen_tmp: Optional[Path] = None
+                chosen_dst: Optional[Path] = None
                 chosen_ctype = "audio/mp4"
-                ok = self._run_ffmpeg_cmd(cmd_aac)
-                if not ok or not tmp_m4a.is_file() or tmp_m4a.stat().st_size == 0:
-                    try:
-                        tmp_m4a.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                if not prefer_wav_exact:
+                    tmp_m4a = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}.tmp"
+                    cmd_aac = [
+                        self.ffmpeg_path,
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-protocol_whitelist",
+                        "file",
+                        "-ss",
+                        f"{clip_start:.3f}",
+                        "-i",
+                        str(resolved_media),
+                        "-t",
+                        f"{dur:.3f}",
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "24000",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "64k",
+                        "-movflags",
+                        "+faststart",
+                        "-f",
+                        "mp4",
+                        str(tmp_m4a),
+                    ]
+                    chosen_tmp = tmp_m4a
+                    chosen_dst = m4a_path
+                    chosen_ctype = "audio/mp4"
+                    ok = self._run_ffmpeg_cmd(cmd_aac)
+                    if not ok or not tmp_m4a.is_file() or tmp_m4a.stat().st_size == 0:
+                        ok = False
+                        try:
+                            tmp_m4a.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if not ok:
                     tmp_wav = self.cache_dir / f".rcclip_{entry_slug}_{key_hash}_{nonce}_wav.tmp"
                     cmd_wav = [
                         self.ffmpeg_path,
@@ -1211,10 +1411,10 @@ class AudioClipManager:
                         "file",
                         "-ss",
                         f"{clip_start:.3f}",
-                        "-t",
-                        f"{dur:.3f}",
                         "-i",
                         str(resolved_media),
+                        "-t",
+                        f"{dur:.3f}",
                         "-vn",
                         "-ac",
                         "1",
@@ -1236,6 +1436,7 @@ class AudioClipManager:
                         except OSError:
                             pass
                         return None, "", {}, (int(HTTPStatus.INTERNAL_SERVER_ERROR), "Failed to extract audio clip")
+                assert chosen_tmp is not None and chosen_dst is not None
 
                 if chosen_tmp.stat().st_size > AUDIO_MAX_FILE_BYTES:
                     try:
@@ -2251,6 +2452,7 @@ def make_handler(
                     clip_path, ctype, info, err = audio_manager.get_transcript_clip(req_src, req_seg_from, req_seg_to)
                 else:
                     req_entry = (qs.get("entry") or [""])[0]
+                    req_mode = (qs.get("mode") or ["padded"])[0].strip().lower()
                     if req_pkg != expected_pkg or not resolved_sha12 or req_ver != resolved_sha12:
                         self._send_json(
                             HTTPStatus.CONFLICT,
@@ -2260,7 +2462,10 @@ def make_handler(
                     if not req_entry or audio_manager is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Audio entry not available"})
                         return
-                    clip_path, ctype, info, err = audio_manager.get_clip(req_entry)
+                    if req_mode == "exact" and hasattr(audio_manager, "get_exact_clip"):
+                        clip_path, ctype, info, err = audio_manager.get_exact_clip(req_entry)
+                    else:
+                        clip_path, ctype, info, err = audio_manager.get_clip(req_entry)
                 if err is not None or clip_path is None:
                     status_code, msg = err if err is not None else (int(HTTPStatus.NOT_FOUND), "Audio clip unavailable")
                     self._send_json(status_code, {"error": msg})
@@ -2282,6 +2487,8 @@ def make_handler(
                     common_headers["X-Core-Start"] = f"{float(info['core_start']):.3f}"
                 if info.get("core_end") is not None:
                     common_headers["X-Core-End"] = f"{float(info['core_end']):.3f}"
+                if info.get("audio_mode"):
+                    common_headers["X-Audio-Mode"] = str(info["audio_mode"])
                 if info.get("truncated"):
                     common_headers["X-Audio-Truncated"] = "1"
 
