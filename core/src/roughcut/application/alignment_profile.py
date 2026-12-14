@@ -177,6 +177,23 @@ def source_relation_b(
     )
 
 
+def reverse_source_relation_b(
+    main_excerpt_start_ticks: int,
+    auxiliary_excerpt_start_ticks: int,
+    audalign_offset_seconds_text: str,
+) -> int:
+    """Convert a reverse-direction audalign Δ (main excerpt vs aux) into B = main_t - aux_t.
+
+    When target is main[M0..] and against is aux[A0..], audalign reports Δ where
+    aux[A0 + Δ] matches main[M0]. Therefore B = M0 - (A0 + Δ) = M0 - A0 - seconds_to_ticks(Δ).
+    """
+    return (
+        main_excerpt_start_ticks
+        - auxiliary_excerpt_start_ticks
+        - seconds_to_ticks(audalign_offset_seconds_text)
+    )
+
+
 def group_candidates(
     candidates: tuple[CandidateOffset, ...],
 ) -> tuple[tuple[CandidateOffset, ...], ...]:
@@ -239,6 +256,17 @@ def correlation_probe_starts(auxiliary_duration_ticks: int) -> tuple[int, ...]:
     if len(set(starts)) != len(starts):
         return ()
     return tuple(starts)
+
+
+def correlation_probes_disjoint(starts: tuple[int, ...]) -> bool:
+    """Return whether ordered Stage-1 15 s probes are strictly pairwise disjoint."""
+    if len(starts) < 2:
+        return False
+    ordered = sorted(starts)
+    return all(
+        left + CORRELATION_RECALL_EXCERPT_LENGTH_TICKS <= right
+        for left, right in zip(ordered, ordered[1:], strict=False)
+    )
 
 
 def correlation_admission(

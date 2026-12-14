@@ -165,3 +165,54 @@ def test_extended_atom_is_supported(tmp_path: Path) -> None:
     path = tmp_path / "source.mp4"
     path.write_bytes(payload[:movie_start] + extended_movie)
     assert read_quicktime_source_origin(path, RationalRate(50, 1)) == 5_513_332_800
+
+
+def test_ntsc_2997_drop_frame_tmcd_propagates_flag_and_rejects_non_df_rates(tmp_path: Path) -> None:
+    from roughcut.adapters.quicktime_timecode import inspect_quicktime_source_origin
+
+    def ntsc_tmcd_movie(*, counter: int, flags: int, scale: int, duration: int, frames: int) -> bytes:
+        ftyp = atom(b"ftyp", b"isom\x00\x00\x00\x00isom")
+        sample_offset = len(ftyp) + 8
+        mdat = atom(b"mdat", struct.pack(">i", counter))
+        description = atom(
+            b"tmcd", bytes(6) + struct.pack(">HIIIIB", 1, 0, flags, scale, duration, frames) + bytes(3)
+        )
+        table = atom(b"stsd", struct.pack(">II", 0, 1) + description)
+        table += atom(b"stts", struct.pack(">IIII", 0, 1, 1, 5_000_000))
+        table += atom(b"stsc", struct.pack(">IIIII", 0, 1, 1, 1, 1))
+        table += atom(b"stsz", struct.pack(">III", 0, 4, 1))
+        table += atom(b"stco", struct.pack(">II", 0, 1) + sample_offset.to_bytes(4, "big"))
+        handler = atom(b"hdlr", struct.pack(">II4s", 0, 0, b"tmcd"))
+        media = atom(b"mdia", handler + atom(b"minf", local_dinf() + atom(b"stbl", table)))
+        track = atom(b"trak", media)
+        return ftyp + mdat + atom(b"moov", media_track() + track)
+
+    # DJI 29.97 DF (23:11:34;09 -> counter 2_502_325, 4004 ticks/frame)
+    df_path = tmp_path / "dji_df.mp4"
+    df_path.write_bytes(
+        ntsc_tmcd_movie(counter=2_502_325, flags=1, scale=30_000, duration=1_001, frames=30)
+    )
+    res_df = inspect_quicktime_source_origin(df_path, RationalRate(30_000, 1_001))
+    assert res_df.status == "known_origin"
+    assert res_df.origin_ticks == 2_502_325 * 4_004
+    assert res_df.is_drop_frame is True
+
+    # Same 29.97 rate with flags=0 -> NDF
+    ndf_path = tmp_path / "dji_ndf.mp4"
+    ndf_path.write_bytes(
+        ntsc_tmcd_movie(counter=100, flags=0, scale=30_000, duration=1_001, frames=30)
+    )
+    res_ndf = inspect_quicktime_source_origin(ndf_path, RationalRate(30_000, 1_001))
+    assert res_ndf.status == "known_origin"
+    assert res_ndf.origin_ticks == 100 * 4_004
+    assert res_ndf.is_drop_frame is False
+
+    # Drop-frame flag on 25p must fail closed
+    bad_25p = tmp_path / "bad_25p_df.mp4"
+    bad_25p.write_bytes(
+        ntsc_tmcd_movie(counter=25, flags=1, scale=25_000, duration=1_000, frames=25)
+    )
+    res_bad = inspect_quicktime_source_origin(bad_25p, RationalRate(25, 1))
+    assert res_bad.status == "unsupported"
+    assert res_bad.origin_ticks is None
+    assert res_bad.is_drop_frame is False

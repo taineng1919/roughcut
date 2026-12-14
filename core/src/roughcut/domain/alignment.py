@@ -381,14 +381,14 @@ AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256 = canonical_sha256_v1(
     AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE
 )
 
-AUDALIGN_TWO_STAGE_PROFILE_VERSION = 5
-AUDALIGN_TWO_STAGE_ALGORITHM_VERSION = "1.3.1+roughcut.5"
-AUDALIGN_TWO_STAGE_WRITER_PROFILE: dict[str, object] = {
+AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION = 5
+AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION = "1.3.1+roughcut.5"
+AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE: dict[str, object] = {
     **AUDALIGN_CORRELATION_WRITER_PROFILE,
-    "version": AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    "version": AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
     "algorithm": {
         "name": AUDALIGN_CORRELATION_ALGORITHM_NAME,
-        "version": AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+        "version": AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
         "upstream": AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         "evidence_family": "roughcut_audalign_correlation_v1_or_overlap_v5",
     },
@@ -413,6 +413,221 @@ AUDALIGN_TWO_STAGE_WRITER_PROFILE: dict[str, object] = {
         "spread_floor_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
         "drift_allowance_ppm": 50,
         "pairwise_window_drift_guard": "all_three_pairs_within_floor_plus_50ppm_capped_12000",
+        "max_cluster_spread_ticks": AUDALIGN_FALLBACK_MAX_SPREAD_TICKS,
+        "maximum_local_error_ticks": AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS,
+    },
+}
+AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE_SHA256 = canonical_sha256_v1(
+    AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE
+)
+
+AUDALIGN_TWO_STAGE_PROFILE_VERSION = 6
+AUDALIGN_TWO_STAGE_ALGORITHM_VERSION = "1.3.1+roughcut.6"
+AUDALIGN_FALLBACK_V6_PADDING_TICKS = 60_000
+AUDALIGN_FALLBACK_V6_INTERIOR_MARGIN_TICKS = 12_000
+AUDALIGN_FALLBACK_V6_SAMPLE_RATE_HZ = 4_000
+AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE = (
+    ALIGNMENT_TICKS_PER_SECOND // AUDALIGN_FALLBACK_V6_SAMPLE_RATE_HZ
+)
+AUDALIGN_FALLBACK_V6_EXCLUSION_SAMPLES = (
+    AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS // AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE
+)
+AUDALIGN_FALLBACK_V6_MIN_SCORE = Decimal("0.05")
+AUDALIGN_FALLBACK_V6_MIN_Z = Decimal("7.0")
+AUDALIGN_FALLBACK_V6_MIN_RATIO = Decimal("1.35")
+AUDALIGN_FALLBACK_V6_TONAL_MIN_SCORE = Decimal("0.35")
+AUDALIGN_FALLBACK_V6_TONAL_MIN_Z = Decimal("2.5")
+AUDALIGN_FALLBACK_V6_TONAL_MIN_RATIO = Decimal("1.8")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_SCORE = Decimal("0.08")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_Z = Decimal("10.0")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_RATIO = Decimal("1.6")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_SCORE = Decimal("0.45")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_Z = Decimal("3.0")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_RATIO = Decimal("2.0")
+AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MAX_SPREAD_TICKS = AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS
+AUDALIGN_FALLBACK_V6_PROBE_PERCENTS_5 = (10, 30, 50, 70, 90)
+AUDALIGN_FALLBACK_V6_PROBE_PERCENTS_3 = (20, 50, 80)
+AUDALIGN_FALLBACK_V6_PROBE_STATUSES = frozenset(
+    {"verified", "unmatched", "silent", "ambiguous", "decode_failed", "worker_failed"}
+)
+
+
+def v6_probe_metrics_pass(
+    score: Decimal,
+    peak_z: Decimal,
+    ratio: Decimal,
+    *,
+    tightened: bool = False,
+) -> bool:
+    """Validate normalized Pearson correlation significance (standard or tonal-floor regime)."""
+    if tightened:
+        standard = (
+            score >= AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_SCORE
+            and peak_z >= AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_Z
+            and ratio >= AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_RATIO
+        )
+        tonal_floor = (
+            score >= AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_SCORE
+            and peak_z >= AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_Z
+            and ratio >= AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_RATIO
+        )
+        return standard or tonal_floor
+    standard = (
+        score >= AUDALIGN_FALLBACK_V6_MIN_SCORE
+        and peak_z >= AUDALIGN_FALLBACK_V6_MIN_Z
+        and ratio >= AUDALIGN_FALLBACK_V6_MIN_RATIO
+    )
+    tonal_floor = (
+        score >= AUDALIGN_FALLBACK_V6_TONAL_MIN_SCORE
+        and peak_z >= AUDALIGN_FALLBACK_V6_TONAL_MIN_Z
+        and ratio >= AUDALIGN_FALLBACK_V6_TONAL_MIN_RATIO
+    )
+    return standard or tonal_floor
+
+
+def evaluate_v6_probe_consensus(
+    probe_records: Sequence[dict[str, object]],
+) -> tuple[bool, int | None, int | None, int | None, int | None, bool]:
+    """Evaluate strict silent-vs-verified consensus for v6 fine verification.
+
+    Returns ``(accepted, representative_b, spread, max_residual, offset_change,
+    has_offset_conflict)``.
+
+    Every ``verified`` window MUST participate in the drift and residual check;
+    a contradicting high-confidence window is never silently dropped. Silent or
+    unmatched windows may be skipped when >= 3 of 3..5 windows verify, or when
+    2 of 3 windows verify with zero ambiguous windows under the tightened gate.
+    """
+    total = len(probe_records)
+    if total not in {3, 4, 5}:
+        return False, None, None, None, None, False
+    has_failure = any(
+        rec.get("status") in {"decode_failed", "worker_failed"} for rec in probe_records
+    )
+
+    verified: list[tuple[int, int, Decimal, Decimal, Decimal]] = []
+    ambiguous_count = 0
+    for rec in probe_records:
+        status = rec.get("status")
+        if status == "ambiguous":
+            ambiguous_count += 1
+            continue
+        if status != "verified":
+            continue
+        derived = rec.get("derived_b_ticks")
+        start = rec.get("auxiliary_start_ticks")
+        score_raw = rec.get("peak_score")
+        z_raw = rec.get("peak_z")
+        ratio_raw = rec.get("peak_ratio")
+        if (
+            not isinstance(derived, int)
+            or isinstance(derived, bool)
+            or not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(score_raw, str)
+            or not isinstance(z_raw, str)
+            or not isinstance(ratio_raw, str)
+        ):
+            return False, None, None, None, None, False
+        try:
+            score = Decimal(score_raw)
+            peak_z = Decimal(z_raw)
+            ratio = Decimal(ratio_raw)
+        except Exception:
+            return False, None, None, None, None, False
+        if not v6_probe_metrics_pass(score, peak_z, ratio, tightened=False):
+            return False, None, None, None, None, False
+        verified.append((start, derived, score, peak_z, ratio))
+
+    if len(verified) < 2:
+        return False, None, None, None, None, False
+
+    starts = [item[0] for item in verified]
+    bs = [item[1] for item in verified]
+    sorted_bs = sorted(bs)
+    rep = sorted_bs[(len(sorted_bs) - 1) // 2]
+    max_residual = max(abs(value - rep) for value in bs)
+    pairwise_ok = all(
+        abs(bs[right] - bs[left]) <= fallback_spread_tolerance_ticks(starts[right] - starts[left])
+        for left in range(len(verified))
+        for right in range(left + 1, len(verified))
+    )
+    if max_residual > AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS or not pairwise_ok:
+        return False, None, None, None, None, True
+
+    spread = max(bs) - min(bs)
+    offset_change = bs[-1] - bs[0]
+    if len(verified) == 2 and spread > AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MAX_SPREAD_TICKS:
+        return False, None, None, None, None, True
+
+    if has_failure:
+        return False, None, None, None, None, False
+
+    if len(verified) == 2:
+        if total != 3 or ambiguous_count > 0:
+            return False, None, None, None, None, False
+        if any(
+            not v6_probe_metrics_pass(score, peak_z, ratio, tightened=True)
+            for _, _, score, peak_z, ratio in verified
+        ):
+            return False, None, None, None, None, False
+
+    return True, rep, spread, max_residual, offset_change, False
+
+
+AUDALIGN_TWO_STAGE_WRITER_PROFILE: dict[str, object] = {
+    **AUDALIGN_CORRELATION_WRITER_PROFILE,
+    "version": AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+    "algorithm": {
+        "name": AUDALIGN_CORRELATION_ALGORITHM_NAME,
+        "version": AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+        "upstream": AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+        "evidence_family": "roughcut_audalign_correlation_overlap_v6",
+    },
+    "primary": AUDALIGN_CORRELATION_WRITER_PROFILE,
+    "fallback": {
+        "trigger": "unified_v6_normalized_verification_for_all_candidates",
+        "coarse_chain": [
+            "primary_forward_disjoint_probes",
+            "speech_envelope_overlap_fft",
+            "bounded_waveform_4000hz_overlap_fft",
+            "reverse_bounded_probes",
+        ],
+        "decode": "250_1800_hz_4000hz_mono_waveform_and_300_3400_hz_block_rms",
+        "bin_ticks": AUDALIGN_FALLBACK_BIN_TICKS,
+        "fine_sample_rate_hz": AUDALIGN_FALLBACK_V6_SAMPLE_RATE_HZ,
+        "fine_verification": "sliding_overlap_energy_normalized_pearson_fft",
+        "minimum_overlap_ticks": 420_000,
+        "minimum_probe_ticks": AUDALIGN_FALLBACK_MIN_PROBE_TICKS,
+        "maximum_probe_ticks": AUDALIGN_FALLBACK_MAX_PROBE_TICKS,
+        "main_padding_ticks": AUDALIGN_FALLBACK_V6_PADDING_TICKS,
+        "interior_margin_ticks": AUDALIGN_FALLBACK_V6_INTERIOR_MARGIN_TICKS,
+        "minimum_peak_score": str(AUDALIGN_FALLBACK_V6_MIN_SCORE),
+        "minimum_peak_z": str(AUDALIGN_FALLBACK_V6_MIN_Z),
+        "minimum_peak_ratio": str(AUDALIGN_FALLBACK_V6_MIN_RATIO),
+        "tonal_floor_minimum_peak_score": str(AUDALIGN_FALLBACK_V6_TONAL_MIN_SCORE),
+        "tonal_floor_minimum_peak_z": str(AUDALIGN_FALLBACK_V6_TONAL_MIN_Z),
+        "tonal_floor_minimum_peak_ratio": str(AUDALIGN_FALLBACK_V6_TONAL_MIN_RATIO),
+        "two_of_three_minimum_peak_score": str(AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_SCORE),
+        "two_of_three_minimum_peak_z": str(AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_Z),
+        "two_of_three_minimum_peak_ratio": str(AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MIN_RATIO),
+        "two_of_three_tonal_floor_minimum_peak_score": str(
+            AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_SCORE
+        ),
+        "two_of_three_tonal_floor_minimum_peak_z": str(
+            AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_Z
+        ),
+        "two_of_three_tonal_floor_minimum_peak_ratio": str(
+            AUDALIGN_FALLBACK_V6_TWO_OF_THREE_TONAL_MIN_RATIO
+        ),
+        "two_of_three_max_spread_ticks": AUDALIGN_FALLBACK_V6_TWO_OF_THREE_MAX_SPREAD_TICKS,
+        "probe": "up_to_five_disjoint_active_slices_silent_tolerant_strict_verified_consensus",
+        "representative": "lower_median_of_all_verified_windows",
+        "offset_change": "last_minus_first_verified_window",
+        "distinct_peak_distance_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+        "spread_floor_ticks": AUDALIGN_OVERLAP_MAX_RESIDUAL_TICKS,
+        "drift_allowance_ppm": 50,
+        "pairwise_window_drift_guard": "all_verified_pairs_within_floor_plus_50ppm_capped_12000",
         "max_cluster_spread_ticks": AUDALIGN_FALLBACK_MAX_SPREAD_TICKS,
         "maximum_local_error_ticks": AUDALIGN_FALLBACK_MAX_RESIDUAL_TICKS,
     },
@@ -632,6 +847,7 @@ class AlignmentVerificationProfile:
                 AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
                 AUDALIGN_OVERLAP_PROFILE_VERSION,
                 AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+                AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
                 AUDALIGN_TWO_STAGE_PROFILE_VERSION,
             }
         )
@@ -718,6 +934,7 @@ class AlignmentAlgorithm:
                     (AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION, AUDALIGN_OVERLAP_V2_PROFILE_VERSION),
                     (AUDALIGN_OVERLAP_ALGORITHM_VERSION, AUDALIGN_OVERLAP_PROFILE_VERSION),
                     (AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION),
+                    (AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION),
                     (AUDALIGN_TWO_STAGE_ALGORITHM_VERSION, AUDALIGN_TWO_STAGE_PROFILE_VERSION),
                 }
                 and self.upstream_commit == AUDALIGN_CORRELATION_UPSTREAM_COMMIT
@@ -1523,19 +1740,28 @@ def _validate_audalign_correlation_probe_record(
     value: object, *, profile_version: int,
 ) -> dict[str, object]:
     overlap_profile = profile_version != AUDALIGN_CORRELATION_PROFILE_VERSION
+    v6_profile = profile_version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+    expected_fields = {
+        "percentage",
+        "auxiliary_start_ticks",
+        "auxiliary_end_ticks",
+        "native_offset_seconds",
+        "derived_b_ticks",
+    }
+    if overlap_profile:
+        expected_fields |= {"main_start_ticks"}
+    if v6_profile:
+        expected_fields |= {"status", "peak_score", "peak_z", "peak_ratio"}
     data = _closed(
         value,
-        {
-            "percentage",
-            "auxiliary_start_ticks",
-            "auxiliary_end_ticks",
-            "native_offset_seconds",
-            "derived_b_ticks",
-        } | ({"main_start_ticks"} if overlap_profile else set()),
+        expected_fields,
         description="correlation probe record",
     )
     percentage = _integer(data["percentage"], field="probe.percentage", minimum=0)
-    if percentage not in {20, 50, 80}:
+    if v6_profile:
+        if percentage not in {10, 20, 30, 50, 70, 80, 90}:
+            raise _error("alignment_integrity_error", "rejected invalid correlation probe percentage")
+    elif percentage not in {20, 50, 80}:
         raise _error("alignment_integrity_error", "rejected invalid correlation probe percentage")
     aux_start = _integer(data["auxiliary_start_ticks"], field="probe.auxiliary_start_ticks", minimum=0)
     aux_end = _integer(data["auxiliary_end_ticks"], field="probe.auxiliary_end_ticks", minimum=0)
@@ -1543,6 +1769,7 @@ def _validate_audalign_correlation_probe_record(
     length = aux_end - aux_start
     if profile_version in {
         AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+        AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
         AUDALIGN_TWO_STAGE_PROFILE_VERSION,
     }:
         valid_length = (
@@ -1570,7 +1797,7 @@ def _validate_audalign_correlation_probe_record(
         expected = main_start - aux_start + seconds_to_ticks(native_text)
         if derived != expected:
             raise _error("alignment_integrity_error", "rejected inverted correlation B")
-    return {
+    result: dict[str, object] = {
         "percentage": percentage,
         "auxiliary_start_ticks": aux_start,
         "auxiliary_end_ticks": aux_end,
@@ -1578,6 +1805,44 @@ def _validate_audalign_correlation_probe_record(
         "derived_b_ticks": derived,
         **({"main_start_ticks": main_start} if overlap_profile else {}),
     }
+    if v6_profile:
+        status = _string(data["status"], field="probe.status")
+        if status not in AUDALIGN_FALLBACK_V6_PROBE_STATUSES:
+            raise _error("alignment_integrity_error", "rejected unknown v6 probe status")
+        parsed_metrics: dict[str, Decimal | None] = {}
+        for metric_field, upper in (("peak_score", Decimal("1.0")), ("peak_z", None), ("peak_ratio", None)):
+            raw_metric = data[metric_field]
+            if raw_metric is None:
+                parsed_metrics[metric_field] = None
+            else:
+                metric_text = _string(raw_metric, field=f"probe.{metric_field}")
+                numeric = _number(metric_text, field=f"probe.{metric_field}")
+                dec_val = Decimal(metric_text)
+                if numeric < 0.0 or (upper is not None and dec_val > upper):
+                    raise _error("alignment_integrity_error", f"rejected out-of-range v6 {metric_field}")
+                parsed_metrics[metric_field] = dec_val
+        if status == "verified":
+            if (
+                native is None
+                or derived is None
+                or parsed_metrics["peak_score"] is None
+                or parsed_metrics["peak_z"] is None
+                or parsed_metrics["peak_ratio"] is None
+                or not v6_probe_metrics_pass(
+                    parsed_metrics["peak_score"],
+                    parsed_metrics["peak_z"],
+                    parsed_metrics["peak_ratio"],
+                    tightened=False,
+                )
+            ):
+                raise _error("alignment_integrity_error", "rejected under-threshold v6 verified probe")
+        elif native is not None or derived is not None:
+            raise _error("alignment_integrity_error", "rejected non-verified v6 probe carrying offset")
+        result["status"] = status
+        result["peak_score"] = data["peak_score"]
+        result["peak_z"] = data["peak_z"]
+        result["peak_ratio"] = data["peak_ratio"]
+    return result
 
 
 def correlation_offset_drifts(offsets: list[int]) -> bool:
@@ -1606,7 +1871,8 @@ def _validate_audalign_correlation_evidence(
     if not isinstance(probe_records_raw, list):
         raise _error("alignment_integrity_error", "rejected invalid correlation probe records")
     overlap_profile = profile.version != AUDALIGN_CORRELATION_PROFILE_VERSION
-    two_stage_v5 = profile.version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+    two_stage_v5 = profile.version == AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION
+    two_stage_v6 = profile.version == AUDALIGN_TWO_STAGE_PROFILE_VERSION
     legacy_drift_limit = profile.version in {
         AUDALIGN_OVERLAP_V2_PROFILE_VERSION,
         AUDALIGN_OVERLAP_PROFILE_VERSION,
@@ -1618,13 +1884,23 @@ def _validate_audalign_correlation_evidence(
     percentages = [cast(int, item["percentage"]) for item in probe_records]
     if len(percentages) != len(set(percentages)):
         raise _error("alignment_integrity_error", "rejected duplicate correlation probe percentages")
-    if any(p not in {20, 50, 80} for p in percentages):
-        raise _error("alignment_integrity_error", "rejected invalid correlation probe percentage")
-    # Probe records must be in fixed order 20->50->80 prefix/subsequence
-    order = {20: 0, 50: 1, 80: 2}
-    sorted_pcts = sorted(percentages, key=lambda p: order[p])
-    if percentages != sorted_pcts:
-        raise _error("alignment_integrity_error", "rejected out-of-order correlation probe records")
+    if two_stage_v6:
+        if any(p not in {10, 20, 30, 50, 70, 80, 90} for p in percentages):
+            raise _error("alignment_integrity_error", "rejected invalid correlation probe percentage")
+        if percentages != sorted(percentages):
+            raise _error("alignment_integrity_error", "rejected out-of-order correlation probe records")
+        if len(probe_records) > 5:
+            raise _error("alignment_integrity_error", "rejected too many correlation probe records")
+    else:
+        if any(p not in {20, 50, 80} for p in percentages):
+            raise _error("alignment_integrity_error", "rejected invalid correlation probe percentage")
+        # Probe records must be in fixed order 20->50->80 prefix/subsequence
+        order = {20: 0, 50: 1, 80: 2}
+        sorted_pcts = sorted(percentages, key=lambda p: order[p])
+        if percentages != sorted_pcts:
+            raise _error("alignment_integrity_error", "rejected out-of-order correlation probe records")
+        if len(probe_records) > 3:
+            raise _error("alignment_integrity_error", "rejected too many correlation probe records")
     # Start positions must be unique for different percentages
     starts = [cast(int, item["auxiliary_start_ticks"]) for item in probe_records]
     if overlap_profile and any(
@@ -1634,9 +1910,9 @@ def _validate_audalign_correlation_evidence(
         raise _error("alignment_integrity_error", "overlap verification windows must be ordered and disjoint")
     if len(starts) != len(set(starts)):
         raise _error("alignment_integrity_error", "rejected duplicate correlation probe starts")
-    # at most 3 probes
-    if len(probe_records) > 3:
-        raise _error("alignment_integrity_error", "rejected too many correlation probe records")
+    if two_stage_v6:
+        _validate_audalign_correlation_v6_evidence(evidence, classification, probe_records, percentages)
+        return
     window_span = starts[-1] - starts[0] if len(starts) >= 2 else 0
     if two_stage_v5:
         tolerance = fallback_spread_tolerance_ticks(window_span)
@@ -1817,6 +2093,106 @@ def _validate_audalign_correlation_evidence(
                 "alignment_integrity_error",
                 "rejected auxiliary decode failure without a failed probe",
             )
+    if classification == "missing" and code != "no_candidate":
+        raise _error("alignment_integrity_error", "rejected missing correlation evidence with non-no_candidate code")
+
+
+def _validate_audalign_correlation_v6_evidence(
+    evidence: dict[str, object],
+    classification: IntervalClassification,
+    probe_records: list[dict[str, object]],
+    percentages: list[int],
+) -> None:
+    code = evidence["code"]
+    if "matching_fingerprint_counts" in evidence or "raw_candidate_count" in evidence:
+        raise _error("alignment_integrity_error", "rejected correlation evidence masquerading as fingerprint")
+    support = _integer(
+        evidence["support_probe_count"],
+        field="evidence.support_probe_count",
+        minimum=0,
+    )
+    if support > 5:
+        raise _error("alignment_integrity_error", "rejected excessive correlation support")
+    spread_raw = evidence["cluster_spread_ticks"]
+    representative = evidence["representative_b_ticks"]
+    residual = evidence["max_local_offset_error_ticks"]
+    change = evidence["offset_change_ticks"]
+    conflicts_raw = evidence["conflicting_b_ticks"]
+    if not isinstance(conflicts_raw, list):
+        raise _error("alignment_integrity_error", "rejected invalid correlation conflict offsets")
+    conflicts = [_signed_integer(item, field="evidence.conflicting_b_ticks") for item in conflicts_raw]
+    if len(conflicts) != len(set(conflicts)):
+        raise _error("alignment_integrity_error", "rejected duplicate correlation conflict offsets")
+
+    verified_bs = [
+        cast(int, rec["derived_b_ticks"])
+        for rec in probe_records
+        if rec["status"] == "verified" and rec["derived_b_ticks"] is not None
+    ]
+    accepted, expected_rep, expected_spread, expected_residual, expected_change, has_conflict = (
+        evaluate_v6_probe_consensus(probe_records)
+    )
+    valid_schedules = (
+        list(AUDALIGN_FALLBACK_V6_PROBE_PERCENTS_3),
+        list(AUDALIGN_FALLBACK_V6_PROBE_PERCENTS_5),
+    )
+
+    if code in {"fixed_offset_verified", "fixed_offset_conflict"}:
+        if percentages not in valid_schedules:
+            raise _error(
+                "alignment_integrity_error",
+                "rejected mapped or conflict correlation evidence without a valid v6 schedule",
+            )
+        if not accepted or expected_rep is None:
+            raise _error("alignment_integrity_error", "rejected v6 overlap evidence failing consensus")
+        if support != len(verified_bs):
+            raise _error("alignment_integrity_error", "rejected v6 support count mismatch")
+        if representative != expected_rep:
+            raise _error("alignment_integrity_error", "rejected v6 representative mismatch")
+        if spread_raw != expected_spread:
+            raise _error("alignment_integrity_error", "rejected v6 spread mismatch")
+        if residual != expected_residual:
+            raise _error("alignment_integrity_error", "rejected v6 residual mismatch")
+        if change != expected_change:
+            raise _error("alignment_integrity_error", "rejected v6 offset change mismatch")
+        if code == "fixed_offset_verified":
+            if classification != "mapped" or conflicts:
+                raise _error("alignment_integrity_error", "rejected verified v6 evidence on non-mapped or conflicted interval")
+        else:
+            if classification != "conflict":
+                raise _error("alignment_integrity_error", "rejected conflict v6 evidence on non-conflict interval")
+            if (
+                len(conflicts) < 2
+                or max(conflicts) - min(conflicts) <= ALIGNMENT_MAXIMUM_LOCAL_ERROR_TICKS
+                or expected_rep not in conflicts
+            ):
+                raise _error("alignment_integrity_error", "rejected v6 conflict without divergent B")
+    else:
+        if classification in {"mapped", "conflict"}:
+            raise _error("alignment_integrity_error", "rejected uncertain v6 evidence on mapped/conflict interval")
+        if (
+            spread_raw is not None
+            or representative is not None
+            or residual is not None
+            or change is not None
+            or conflicts
+            or support != 0
+        ):
+            raise _error("alignment_integrity_error", "rejected uncertain v6 evidence carrying verified metrics")
+        if code == "insufficient_probes" and probe_records:
+            raise _error("alignment_integrity_error", "rejected insufficient probes with records")
+        if code == "probe_inconsistent" and (len(verified_bs) < 2 or accepted or not has_conflict):
+            raise _error("alignment_integrity_error", "rejected invalid inconsistent v6 probes")
+        if code == "no_candidate" and (accepted or has_conflict):
+            raise _error("alignment_integrity_error", "rejected no_candidate on consensus-passing or conflicted v6 probes")
+        if code == "worker_failed" and (
+            has_conflict or not any(rec["status"] == "worker_failed" for rec in probe_records)
+        ):
+            raise _error("alignment_integrity_error", "rejected v6 worker_failed without failed probe or with offset conflict")
+        if code == "auxiliary_decode_failed" and (
+            has_conflict or not any(rec["status"] == "decode_failed" for rec in probe_records)
+        ):
+            raise _error("alignment_integrity_error", "rejected v6 decode failure without failed probe or with offset conflict")
     if classification == "missing" and code != "no_candidate":
         raise _error("alignment_integrity_error", "rejected missing correlation evidence with non-no_candidate code")
 
@@ -3114,19 +3490,30 @@ class MulticamAlignmentArtifact:
                 interval.evidence["verification_profile"]
             ).to_dict()
             primary_evidence = (
-                self.algorithm.verification_profile.version in {
-                    AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
-                    AUDALIGN_TWO_STAGE_PROFILE_VERSION,
-                }
-                and evidence_profile["name"] == AUDALIGN_CORRELATION_PROFILE_NAME
-                and evidence_profile["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
-                and (
-                    interval.classification in {"mapped", "conflict"}
-                    or (
-                        interval.classification == "uncertain"
-                        and interval.evidence["code"]
-                        in {"worker_failed", "auxiliary_decode_failed"}
+                (
+                    self.algorithm.verification_profile.version in {
+                        AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
+                        AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
+                    }
+                    and evidence_profile["name"] == AUDALIGN_CORRELATION_PROFILE_NAME
+                    and evidence_profile["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
+                    and (
+                        interval.classification in {"mapped", "conflict"}
+                        or (
+                            interval.classification == "uncertain"
+                            and interval.evidence["code"]
+                            in {"worker_failed", "auxiliary_decode_failed"}
+                        )
                     )
+                )
+                or (
+                    self.algorithm.verification_profile.version
+                    == AUDALIGN_TWO_STAGE_PROFILE_VERSION
+                    and evidence_profile["name"] == AUDALIGN_CORRELATION_PROFILE_NAME
+                    and evidence_profile["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
+                    and interval.classification == "uncertain"
+                    and interval.evidence["code"]
+                    in {"worker_failed", "auxiliary_decode_failed"}
                 )
             )
             if evidence_profile != algorithm_profile and not primary_evidence:
@@ -3602,6 +3989,7 @@ def _validate_alignment_request(value: object) -> dict[str, Any]:
         or data["writer_profile"] == AUDALIGN_OVERLAP_V2_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_OVERLAP_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE
+        or data["writer_profile"] == AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE
         or data["writer_profile"] == AUDALIGN_TWO_STAGE_WRITER_PROFILE
     ):
         raise _error(

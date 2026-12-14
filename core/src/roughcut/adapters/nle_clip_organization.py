@@ -19,7 +19,7 @@ PlaybackRange = tuple[int, int, int]
 
 
 def coalesce_nle_clips(
-    timeline: NleHandoffTimeline, *, route: str
+    timeline: NleHandoffTimeline, *, route: str, mixed_rate_mode: bool = False
 ) -> tuple[NleHandoffTimeline, dict[str, tuple[str, ...]]]:
     """Organize writer input only; retain every original identity in export notes.
 
@@ -29,7 +29,7 @@ def coalesce_nle_clips(
     so organization cannot make an unsupported original export appear valid.
     """
 
-    playback = _playback_ranges(timeline, route)
+    playback = _playback_ranges(timeline, route, mixed_rate_mode=mixed_rate_mode)
     members: dict[str, tuple[str, ...]] = {
         clip.logical_clip_id: (clip.logical_clip_id,)
         for track in timeline.tracks
@@ -82,7 +82,7 @@ def coalesce_nle_clips(
             ),
         )
         try:
-            candidate_playback = _playback_ranges(candidate, route)
+            candidate_playback = _playback_ranges(candidate, route, mixed_rate_mode=mixed_rate_mode)
         except NleHandoffError:
             # Reanchoring connected children may be unrepresentable even when
             # the original clips were supported. Keep that original boundary.
@@ -120,10 +120,12 @@ def _compatible(left: NleHandoffClip, right: NleHandoffClip) -> bool:
     )
 
 
-def _playback_ranges(timeline: NleHandoffTimeline, route: str) -> dict[str, PlaybackRange]:
+def _playback_ranges(
+    timeline: NleHandoffTimeline, route: str, *, mixed_rate_mode: bool = False
+) -> dict[str, PlaybackRange]:
     result: dict[str, PlaybackRange] = {}
     if route == "fcpxml":
-        projection = project_fcpxml_timing(timeline)
+        projection = project_fcpxml_timing(timeline, mixed_rate_mode=mixed_rate_mode)
         timings = {timing.logical_clip_id: timing for timing in projection.clip_timings}
         for track in timeline.tracks:
             for clip in track.clips:

@@ -61,6 +61,7 @@ from roughcut.domain.nle_handoff import (
     NleHandoffGap,
     NleHandoffTimeline,
     NleHandoffTrack,
+    NlePathRewrite,
     NlePlaceholderMediaBinding,
     NleSourceSnapshot,
     nle_export_request_hash,
@@ -78,9 +79,11 @@ from roughcut.domain.workflow import (
 )
 
 DecisionLike: TypeAlias = EditDecision | MultiSourceEditDecision
+NLE_EXPORT_TIMING_POLICY_V5 = "frame_projection_and_audio_v5"
 NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v4"
 LEGACY_NLE_EXPORT_TIMING_POLICY_V3 = "frame_projection_and_audio_v3"
 LEGACY_NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v2"
+DAVINCI_FCPXML_VERSION = "1.10"
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,7 @@ class NlePreparedExport:
     request: dict[str, object]
     request_hash: str
     target_nle: str = "final_cut"
+    path_rewrite: NlePathRewrite | None = None
     placeholder_deliveries: tuple[NlePlaceholderDelivery, ...] = ()
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...] = ()
 
@@ -213,6 +217,7 @@ def project_handoff_timeline(
                     camera_id="main",
                     track_id="main",
                     av_link_id=_stable_id("link", clip.clip_id),
+                    is_placeholder=True,
                 )
             )
             timeline_cursor = timeline_end
@@ -298,12 +303,14 @@ def prepare_nle_export(
     destination: str | Path,
     alignment_artifact_id: str | None,
     target_nle: str = "final_cut",
+    path_rewrite: NlePathRewrite | dict[str, str] | None = None,
 ) -> NlePreparedExport:
     """Load and validate all Core truth, returning an unwritten export basis."""
 
     _validate_route(route)
     if target_nle not in ("final_cut", "davinci_resolve"):
         raise _error("nle_export_invalid_arguments", "target_nle is invalid")
+    normalized_rewrite = NlePathRewrite.from_input(path_rewrite)
     _validate_safe_action_id(action_id)
     _validate_safe_action_id(run_id)
     _validate_safe_action_id(edit_version_id)
@@ -393,6 +400,7 @@ def prepare_nle_export(
         placeholder_bindings=bindings,
         frame_rate=timeline.frame_rate,
         target_nle=target_nle,
+        path_rewrite=normalized_rewrite,
     )
     return NlePreparedExport(
         project=project,
@@ -408,6 +416,7 @@ def prepare_nle_export(
         request=request,
         request_hash=nle_export_request_hash(request),
         target_nle=target_nle,
+        path_rewrite=normalized_rewrite,
         placeholder_deliveries=deliveries,
         placeholder_bindings=bindings,
     )
@@ -426,7 +435,10 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
     """Resolve timecode and frame extent for new writes after fingerprint checks."""
     source_ids = {source.source_id for source in prepared.project.sources}
     project_step = _safe_ticks_per_frame(prepared.timeline.frame_rate)
-    evidence: dict[str, tuple[int, int | None, int | None]] = {}
+    is_davinci_fcpxml = (
+        prepared.route == "fcpxml" and prepared.target_nle == "davinci_resolve"
+    )
+    evidence: dict[str, tuple[int, bool, int | None, int | None]] = {}
     for track in prepared.timeline.tracks:
         for clip in track.clips:
             if clip.source_id in evidence or clip.source_id not in source_ids:
@@ -448,7 +460,11 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
                 and project_step in {2400, 4800}
                 and source_step in {2400, 4800}
             )
-            requires_video_extent = same_50p_video or projected_fcp7_video
+            requires_video_extent = (
+                same_50p_video
+                or projected_fcp7_video
+                or (is_davinci_fcpxml and "video" in clip.media_types)
+            )
             if resolution.origin_ticks is None and (
                 prepared.route == "fcpxml" or same_50p_video or prefer_rtmd
             ):
@@ -490,17 +506,25 @@ def _with_export_source_evidence(prepared: NlePreparedExport) -> NlePreparedExpo
                         "actual": None, "expected": "verified channel count",
                     },
                 )
-            evidence[clip.source_id] = (resolution.origin_ticks or 0, duration, channels)
+            evidence[clip.source_id] = (
+                resolution.origin_ticks or 0,
+                resolution.is_drop_frame,
+                duration,
+                channels,
+            )
 
     tracks = []
     for track in prepared.timeline.tracks:
         items: list[NleHandoffClip | NleHandoffGap] = []
         for item in track.items:
             if isinstance(item, NleHandoffClip) and item.source_id in evidence:
-                origin, duration, channels = evidence[item.source_id]
+                origin, is_drop_frame, duration, channels = evidence[item.source_id]
                 item = replace(
-                    item, source_timecode_origin_ticks=origin,
-                    source_video_duration_ticks=duration, source_audio_channels=channels,
+                    item,
+                    source_timecode_origin_ticks=origin,
+                    source_timecode_is_drop_frame=is_drop_frame,
+                    source_video_duration_ticks=duration,
+                    source_audio_channels=channels,
                 )
             items.append(item)
         tracks.append(replace(track, items=tuple(items)))
@@ -511,13 +535,19 @@ def write_nle_export(prepared: NlePreparedExport) -> bytes:
     """Serialize an already validated timeline with one fixed writer profile."""
 
     if prepared.route == "fcpxml":
-        from roughcut.adapters.fcpxml import write_fcpxml
+        from roughcut.adapters.fcpxml import FCPXML_DAVINCI_VERSION, FCPXML_VERSION, write_fcpxml
 
-        return write_fcpxml(prepared.timeline)
+        is_davinci = prepared.target_nle == "davinci_resolve"
+        return write_fcpxml(
+            prepared.timeline,
+            fcpxml_version=FCPXML_DAVINCI_VERSION if is_davinci else FCPXML_VERSION,
+            mixed_rate_mode=is_davinci,
+            path_rewrite=prepared.path_rewrite,
+        )
     if prepared.route == "fcp7_xml":
         from roughcut.adapters.fcp7_xml import write_fcp7_xml
 
-        return write_fcp7_xml(prepared.timeline)
+        return write_fcp7_xml(prepared.timeline, path_rewrite=prepared.path_rewrite)
     raise _error("nle_export_invalid_arguments", "the export route is unsupported")
 
 
@@ -532,6 +562,7 @@ def approve_nle_export(
     destination: str | Path,
     alignment_artifact_id: str | None,
     target_nle: str = "final_cut",
+    path_rewrite: NlePathRewrite | dict[str, str] | None = None,
 ) -> NleExportOutcome:
     """Approve and atomically publish one exact NLE handoff file."""
 
@@ -547,6 +578,7 @@ def approve_nle_export(
             destination=destination,
             alignment_artifact_id=alignment_artifact_id,
             target_nle=target_nle,
+            path_rewrite=path_rewrite,
         )
 
 
@@ -561,6 +593,7 @@ def _approve_nle_export_locked(
     destination: str | Path,
     alignment_artifact_id: str | None,
     target_nle: str,
+    path_rewrite: NlePathRewrite | dict[str, str] | None = None,
 ) -> NleExportOutcome:
     from roughcut.adapters.nle_export_store import NleExportStore
 
@@ -590,25 +623,26 @@ def _approve_nle_export_locked(
             destination=canonical_destination,
             alignment_artifact_id=alignment_artifact_id,
             target_nle=target_nle,
+            path_rewrite=path_rewrite,
         )
-        legacy_request = dict(prepared.request)
-        legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY_V3
-        timing_v3_hash = nle_export_request_hash(legacy_request)
-        legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY
-        timing_v2_hash = nle_export_request_hash(legacy_request)
-        legacy_request.pop("export_timing_policy")
-        legacy_request.pop("project_frame_rate")
-        legacy_request["clip_organization_policy"] = LEGACY_NLE_CLIP_ORGANIZATION_POLICY
-        legacy_hash = nle_export_request_hash(legacy_request)
-        legacy_request.pop("clip_organization_policy")
-        pre_organization_hash = nle_export_request_hash(legacy_request)
-        if existing.request_hash not in {
-            prepared.request_hash,
-            timing_v3_hash,
-            timing_v2_hash,
-            legacy_hash,
-            pre_organization_hash,
-        }:
+        acceptable_hashes = {prepared.request_hash}
+        if prepared.path_rewrite is None:
+            legacy_request = dict(prepared.request)
+            if route == "fcpxml" and target_nle == "davinci_resolve":
+                legacy_request.pop("fcpxml_version", None)
+                legacy_request["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY
+                acceptable_hashes.add(nle_export_request_hash(legacy_request))
+            legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY_V3
+            acceptable_hashes.add(nle_export_request_hash(legacy_request))
+            legacy_request["export_timing_policy"] = LEGACY_NLE_EXPORT_TIMING_POLICY
+            acceptable_hashes.add(nle_export_request_hash(legacy_request))
+            legacy_request.pop("export_timing_policy")
+            legacy_request.pop("project_frame_rate")
+            legacy_request["clip_organization_policy"] = LEGACY_NLE_CLIP_ORGANIZATION_POLICY
+            acceptable_hashes.add(nle_export_request_hash(legacy_request))
+            legacy_request.pop("clip_organization_policy")
+            acceptable_hashes.add(nle_export_request_hash(legacy_request))
+        if existing.request_hash not in acceptable_hashes:
             raise _error(
                 "nle_export_action_conflict",
                 "the current truth does not match the existing NLE receipt",
@@ -626,6 +660,7 @@ def _approve_nle_export_locked(
         destination=canonical_destination,
         alignment_artifact_id=alignment_artifact_id,
         target_nle=target_nle,
+        path_rewrite=path_rewrite,
     )
     if os.path.lexists(prepared.destination):
         raise _error(
@@ -1087,7 +1122,9 @@ def _request_projection(
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...],
     frame_rate: RationalRate,
     target_nle: str = "final_cut",
+    path_rewrite: NlePathRewrite | None = None,
 ) -> dict[str, object]:
+    is_davinci_fcpxml = route == "fcpxml" and target_nle == "davinci_resolve"
     request: dict[str, object] = {
         "schema_version": NLE_EXPORT_SCHEMA_VERSION,
         "action": "approve_nle_export",
@@ -1103,7 +1140,9 @@ def _request_projection(
         "route": route,
         "exporter_profile": NLE_EXPORT_PROFILES[route],
         "clip_organization_policy": NLE_CLIP_ORGANIZATION_POLICY,
-        "export_timing_policy": NLE_EXPORT_TIMING_POLICY,
+        "export_timing_policy": (
+            NLE_EXPORT_TIMING_POLICY_V5 if is_davinci_fcpxml else NLE_EXPORT_TIMING_POLICY
+        ),
         "project_frame_rate": {"numerator": frame_rate.numerator, "denominator": frame_rate.denominator},
         "destination": str(destination),
         "source_snapshots": [snapshot.to_dict() for snapshot in snapshots],
@@ -1120,6 +1159,10 @@ def _request_projection(
     if target_nle == "davinci_resolve":
         request["target_nle"] = target_nle
         request["source_origin_policy"] = "sony_rtmd_first_sample_v1"
+    if is_davinci_fcpxml:
+        request["fcpxml_version"] = DAVINCI_FCPXML_VERSION
+    if path_rewrite is not None:
+        request["path_rewrite"] = path_rewrite.to_dict()
     if placeholder_bindings:
         # Placing-only addition when placeholder media really exists keeps the
         # request hash of projects without unrecorded narration unchanged.
@@ -1187,6 +1230,7 @@ def _make_handoff_clip(
     track_id: str,
     av_link_id: str,
     alignment_residual_ticks: int = 0,
+    is_placeholder: bool = False,
 ) -> NleHandoffClip:
     return NleHandoffClip(
         logical_clip_id=clip_id,
@@ -1207,6 +1251,7 @@ def _make_handoff_clip(
         track_id=track_id,
         media_types=_source_media_types(source),
         av_link_id=av_link_id,
+        is_placeholder=is_placeholder,
         source_video_duration_ticks=source.probe.video_duration_ticks,
         source_audio_channels=source.probe.audio_channels,
         alignment_residual_ticks=alignment_residual_ticks,
@@ -1258,6 +1303,7 @@ def _project_auxiliary_track(
                     camera_id=camera_id,
                     track_id=track_id,
                     av_link_id=_stable_id("link", clip.clip_id),
+                    is_placeholder=True,
                 )
             )
             timeline_cursor += clip.duration_ticks

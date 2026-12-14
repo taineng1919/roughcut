@@ -205,14 +205,16 @@ def test_split_rolls_with_ffmpeg_and_managed_audalign(tmp_path, monkeypatch, med
     assert alignments.run_align_multicam(root, **kwargs).readback
 
     if media_kind != "wav":
-        extract = alignments._extract_aux_excerpt
+        from roughcut.application import alignment_overlap
+
+        extract = alignment_overlap._extract_waveform_f32
 
         def fail_main_probe(path, *args, **kwargs):
             if path.name == "roll-0.mov":
-                raise AlignmentError("auxiliary_decode_failed", "fixture decode error")
+                raise AlignmentError("alignment_main_decode_failed", "fixture decode error")
             return extract(path, *args, **kwargs)
 
-        monkeypatch.setattr(alignments, "_extract_aux_excerpt", fail_main_probe)
+        monkeypatch.setattr(alignment_overlap, "_extract_waveform_f32", fail_main_probe)
         failed_id = "op_00000000000040008000000000000051"
         with pytest.raises(AlignmentError) as caught:
             alignments.run_align_multicam(root, **{
@@ -312,21 +314,22 @@ def _run_speech_rolls(tmp_path, monkeypatch, main_ranges, aux_ranges, *, fallbac
 
 def test_v1_stays_primary_for_regular_cross_microphone_pair(tmp_path, monkeypatch):
     from roughcut.application import alignments
-    from roughcut.domain.alignment import AUDALIGN_CORRELATION_PROFILE_VERSION
+    from roughcut.domain.alignment import AUDALIGN_TWO_STAGE_PROFILE_VERSION
 
     def fallback(*args, **kwargs):
-        pytest.fail("the normal v1 pair must not decode fallback envelopes")
+        pytest.fail("the normal Stage-1 fast-path pair must not decode fallback envelopes")
 
     monkeypatch.setattr(alignments, "stream_source_envelope", fallback)
     artifact, _, _ = _run_speech_rolls(tmp_path, monkeypatch, [(0, 70)], [(7, 67)])
     mapped = [item for item in artifact.intervals if item.classification == "mapped"]
     assert len(mapped) == 1
     evidence = mapped[0].evidence
-    assert evidence["verification_profile"]["version"] == AUDALIGN_CORRELATION_PROFILE_VERSION
+    # v6 verifies Stage-1 fast-path candidates with the unified normalized window verifier
+    # without decoding full-roll envelopes.
+    assert evidence["verification_profile"]["version"] == AUDALIGN_TWO_STAGE_PROFILE_VERSION
     assert abs(evidence["representative_b_ticks"] - 7 * TICKS_PER_SECOND) <= 2_400
-    assert [p["auxiliary_start_ticks"] for p in evidence["probe_records"]] == [
-        12 * TICKS_PER_SECOND, 30 * TICKS_PER_SECOND, 45 * TICKS_PER_SECOND,
-    ]
+    assert evidence["support_probe_count"] >= 3
+    assert all(rec["status"] == "verified" for rec in evidence["probe_records"])
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -351,9 +354,10 @@ def test_asymmetric_cross_microphone_fallback_uses_active_long_windows(tmp_path,
         assert evidence["verification_profile"]["version"] == AUDALIGN_TWO_STAGE_PROFILE_VERSION
         assert abs(evidence["representative_b_ticks"] - expected) <= 2_400
         assert evidence["max_local_offset_error_ticks"] <= 2_400
-        assert len(evidence["probe_records"]) == 3
+        assert len(evidence["probe_records"]) == 5
+        assert evidence["support_probe_count"] >= 3
         assert all(
-            10 * TICKS_PER_SECOND <= probe["auxiliary_end_ticks"] - probe["auxiliary_start_ticks"]
+            5 * TICKS_PER_SECOND <= probe["auxiliary_end_ticks"] - probe["auxiliary_start_ticks"]
             <= 15 * TICKS_PER_SECOND for probe in evidence["probe_records"]
         )
 
@@ -478,6 +482,11 @@ def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(
         "localize_overlap",
         lambda *args, **kwargs: (None, "no_candidate"),
     )
+    monkeypatch.setattr(
+        alignments,
+        "localize_waveform_overlap",
+        lambda *args, **kwargs: (None, "no_candidate"),
+    )
 
     envelope = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=duration)
     cam_result, intervals = alignments._process_correlation_camera(
@@ -541,7 +550,6 @@ def test_v1_worker_failed_is_preserved_when_fallback_finds_no_candidate(
         ),
     )
     assert MulticamAlignmentArtifact.from_dict(artifact.to_dict()) == artifact
-
 
 def test_verify_correlation_overlap_uses_input_seek_for_15s_aux_windows(tmp_path, monkeypatch):
     from types import SimpleNamespace
@@ -699,8 +707,8 @@ def test_v5_median_and_drift_budget_accepts_real_crystal_drift_and_rejects_speed
         AUDALIGN_CORRELATION_PROFILE_NAME,
         AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
         AUDALIGN_FALLBACK_PADDING_TICKS,
-        AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
-        AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
+        AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
         AlignmentAlgorithm,
         AlignmentCamera,
         AlignmentCameraGroup,
@@ -777,7 +785,7 @@ def test_v5_median_and_drift_budget_accepts_real_crystal_drift_and_rejects_speed
         input_hash=digest,
         algorithm=AlignmentAlgorithm(
             name=AUDALIGN_CORRELATION_ALGORITHM_NAME,
-            version=AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+            version=AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
             upstream_commit=AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
             accuracy=None,
             num_processors=None,
@@ -785,7 +793,7 @@ def test_v5_median_and_drift_budget_accepts_real_crystal_drift_and_rejects_speed
             ticks_per_second=ALIGNMENT_TICKS_PER_SECOND,
             verification_profile=AlignmentVerificationProfile(
                 name=AUDALIGN_CORRELATION_PROFILE_NAME,
-                version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+                version=AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
             ),
         ),
         main_camera=AlignmentCameraGroup(camera_id="main", ordered_source_ids=("src_main",)),
@@ -928,28 +936,33 @@ def test_weak_peak_coarse_candidate_flows_end_to_end_to_mapped_v5_artifact(
 
     monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_source else aux_path)
     monkeypatch.setattr(alignments, "_assert_source_matches_frozen", lambda *args, **kwargs: None)
-    # Primary v1 does not map; pair enters real localize_overlap -> active_overlap_windows -> _verify_correlation_overlap.
+    # Primary v1 does not map; pair enters real localize_overlap -> active_overlap_windows_v6 -> _verify_overlap_v6.
     monkeypatch.setattr(
         alignments,
         "_correlate_v1_pair",
         lambda *args, **kwargs: (None, alignments._correlation_empty_evidence("no_candidate")),
     )
-    monkeypatch.setattr(alignments, "_extract_aux_excerpt", lambda *args, **kwargs: None)
-    # Slight realistic crystal drift around expected_coarse_b (+307,200): [+307,800, +307,500, +307,200] -> median +307,500.
-    measured_deltas = iter(
-        format(
-            Decimal(measured - expected_coarse_b + AUDALIGN_FALLBACK_PADDING_TICKS)
-            / Decimal(TICKS_PER_SECOND),
-            "f",
-        )
-        for measured in (307_800, 307_500, 307_200)
+    from roughcut.domain.alignment import (
+        AUDALIGN_FALLBACK_V6_PADDING_TICKS,
+        AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+    )
+    # Slight realistic crystal drift around expected_coarse_b (+307,200):
+    # [+307,800, +307,650, +307,500, +307,350, +307,200] -> median +307,500.
+    measured_samples = iter(
+        (measured - expected_coarse_b + AUDALIGN_FALLBACK_V6_PADDING_TICKS)
+        // AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE
+        for measured in (307_800, 307_650, 307_500, 307_350, 307_200)
     )
     monkeypatch.setattr(
         alignments,
-        "run_audalign_correlation",
-        lambda *args, **kwargs: SimpleNamespace(
-            candidates=[SimpleNamespace(offset_seconds=next(measured_deltas), peak_height=0.78)]
-        ),
+        "verify_overlap_window",
+        lambda *args, **kwargs: {
+            "status": "verified",
+            "lag_samples": next(measured_samples),
+            "peak_score": "0.420000",
+            "peak_z": "24.5000",
+            "peak_ratio": "6.5000",
+        },
     )
 
     envelopes = {
@@ -1016,7 +1029,6 @@ def test_weak_peak_coarse_candidate_flows_end_to_end_to_mapped_v5_artifact(
         ),
     )
     assert MulticamAlignmentArtifact.from_dict(artifact.to_dict()) == artifact
-
 
 def test_frozen_v4_artifact_remains_readable_with_first_window_representative() -> None:
     from roughcut.application import alignments
@@ -1120,3 +1132,794 @@ def test_frozen_v4_artifact_remains_readable_with_first_window_representative() 
         ),
     )
     assert MulticamAlignmentArtifact.from_dict(artifact.to_dict()) == artifact
+
+
+def test_v6_silent_window_tolerance_and_tightened_two_of_three_gate(tmp_path, monkeypatch) -> None:
+    from roughcut.application import alignments
+    from roughcut.application.alignment_overlap import PlannedV6Window
+    from roughcut.domain.alignment import (
+        AUDALIGN_FALLBACK_V6_PADDING_TICKS,
+        AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+        AlignmentError,
+        AlignmentInterval,
+    )
+
+    workspace = alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2)
+
+    def run_v6(planned, payloads, *, coarse_b=0, window_ticks=1_200_000):
+        it = iter(payloads)
+        monkeypatch.setattr(alignments, "verify_overlap_window", lambda *a, **k: next(it))
+        return alignments._verify_overlap_v6(
+            main_path=tmp_path / "m.wav",
+            auxiliary_path=tmp_path / "a.wav",
+            planned_windows=planned,
+            window_ticks=window_ticks,
+            coarse_b=coarse_b,
+            alignment_python=tmp_path / "py",
+            ffmpeg=type("F", (), {"command": "ffmpeg"})(),  # type: ignore[arg-type]
+            workspace=tmp_path,
+            child_budget=None,  # type: ignore[arg-type]
+            workspace_budget=workspace,
+            check_sources=lambda: None,
+        )
+
+    def ok(delta_ticks: int = 0, score: str = "0.250000", z: str = "18.0000", ratio: str = "5.0000"):
+        return {
+            "status": "verified",
+            "lag_samples": (AUDALIGN_FALLBACK_V6_PADDING_TICKS + delta_ticks)
+            // AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+            "peak_score": score,
+            "peak_z": z,
+            "peak_ratio": ratio,
+        }
+
+    p5 = tuple(
+        PlannedV6Window(pct, (10 + idx * 100) * TICKS_PER_SECOND, active=(idx != 2))
+        for idx, pct in enumerate((10, 30, 50, 70, 90))
+    )
+    # 4/5 verified with 1 silent slice -> passes (Defect A)
+    rep, ev, drift = run_v6(p5, [ok(0), ok(300), ok(600), ok(900)])
+    assert rep == 300 and not drift and ev["code"] == "fixed_offset_verified"
+    assert ev["support_probe_count"] == 4
+    side = {"source_id": "src_main", "start_ticks": 0, "end_ticks": 120_000}
+    iv = AlignmentInterval("ali_4of5", "cam", "mapped", side, {**side, "source_id": "src_aux"}, ev)
+    assert AlignmentInterval.from_dict(iv.to_dict()) == iv
+
+    # 3/5 verified with 1 silent + 1 unmatched -> passes
+    rep3, ev3, drift3 = run_v6(
+        p5, [ok(0), {"status": "unmatched", "lag_samples": None, "peak_score": "0.020000", "peak_z": "3.5000", "peak_ratio": "1.1000"}, ok(300), ok(600)],
+    )
+    assert rep3 == 300 and not drift3 and ev3["support_probe_count"] == 3
+
+    # 2/5 verified -> rejected (insufficient support, not offset conflict)
+    rep25, ev25, drift25 = run_v6(
+        p5, [ok(0), {"status": "silent", "lag_samples": None, "peak_score": None, "peak_z": None, "peak_ratio": None}, {"status": "silent", "lag_samples": None, "peak_score": None, "peak_z": None, "peak_ratio": None}, ok(0)],
+    )
+    assert rep25 is None and not drift25 and ev25["code"] == "no_candidate"
+
+    # 2/3 verified with 1 silent + tightened gate (<=20ms, score>=0.08, z>=10, ratio>=1.6) -> passes
+    p3 = (
+        PlannedV6Window(20, 10 * TICKS_PER_SECOND, True),
+        PlannedV6Window(50, 100 * TICKS_PER_SECOND, False),
+        PlannedV6Window(80, 200 * TICKS_PER_SECOND, True),
+    )
+    rep23, ev23, drift23 = run_v6(p3, [ok(0), ok(1_500)])
+    assert rep23 == 0 and not drift23 and ev23["support_probe_count"] == 2
+    iv23 = AlignmentInterval("ali_2of3", "cam", "mapped", side, {**side, "source_id": "src_aux"}, ev23)
+    assert AlignmentInterval.from_dict(iv23.to_dict()) == iv23
+
+    # 2/3 weak z (7.5 < 10.0) -> rejected
+    rep_w, ev_w, _ = run_v6(p3, [ok(0, z="7.5000"), ok(300, z="7.5000")])
+    assert rep_w is None and ev_w["code"] == "no_candidate"
+
+    # 2/3 spread exceeding pairwise drift on 190s span (3600 > 3540) -> probe_inconsistent
+    rep_s, ev_s, drift_s = run_v6(p3, [ok(0), ok(3_600)])
+    assert rep_s is None and drift_s is True and ev_s["code"] == "probe_inconsistent"
+
+    # 2/3 spread > 2400 ticks even when within generic 50ppm floor (e.g. 3600 over 300s = 100ppm, or 3000 over 500s)
+    # MUST return has_offset_conflict=True (probe_inconsistent) so later fallback stages cannot mask observed offset shift!
+    p3_300s = (
+        PlannedV6Window(20, 10 * TICKS_PER_SECOND, True),
+        PlannedV6Window(50, 160 * TICKS_PER_SECOND, False),
+        PlannedV6Window(80, 310 * TICKS_PER_SECOND, True),
+    )
+    rep_300, ev_300, drift_300 = run_v6(p3_300s, [ok(0), ok(3_600)])
+    assert rep_300 is None and drift_300 is True and ev_300["code"] == "probe_inconsistent"
+    iv_300 = AlignmentInterval("ali_2of3_drift", "cam", "uncertain", side, None, ev_300)
+    assert AlignmentInterval.from_dict(iv_300.to_dict()) == iv_300
+
+    p3_long = (
+        PlannedV6Window(20, 10 * TICKS_PER_SECOND, True),
+        PlannedV6Window(50, 260 * TICKS_PER_SECOND, False),
+        PlannedV6Window(80, 510 * TICKS_PER_SECOND, True),
+    )
+    rep_sl, ev_sl, drift_sl = run_v6(p3_long, [ok(0), ok(3_000)])
+    assert rep_sl is None and drift_sl is True and ev_sl["code"] == "probe_inconsistent"
+
+    # 2/3 with 3rd window ambiguous -> rejected
+    p3_all = tuple(PlannedV6Window(w.percentage, w.main_start_ticks, True) for w in p3)
+    rep_a, ev_a, _ = run_v6(
+        p3_all,
+        [ok(0), {"status": "ambiguous", "lag_samples": None, "peak_score": "0.300000", "peak_z": "15.0000", "peak_ratio": "1.0500"}, ok(0)],
+    )
+    assert rep_a is None and ev_a["code"] == "no_candidate"
+
+    # Forged 2/3 artifact bypassing tightened z gate fails closed on readback validation
+    forged = dict(ev23)
+    forged["probe_records"] = [
+        {**rec, "peak_z": "7.5000"} if rec["status"] == "verified" else rec
+        for rec in ev23["probe_records"]  # type: ignore[index]
+    ]
+    with pytest.raises(AlignmentError, match="consensus"):
+        AlignmentInterval("ali_forged_2of3", "cam", "mapped", side, {**side, "source_id": "src_aux"}, forged)
+
+
+def test_v6_rejects_100ppm_drift_on_distant_verified_window_and_short_circuits(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from roughcut.application import alignments
+    from roughcut.application.alignment_overlap import PlannedV6Window
+    from roughcut.domain.alignment import (
+        AUDALIGN_FALLBACK_V6_PADDING_TICKS,
+        AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+        AlignmentCameraGroup,
+        AlignmentError,
+        AlignmentInterval,
+    )
+
+    workspace = alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2)
+
+    def ok(delta_ticks: int):
+        return {
+            "status": "verified",
+            "lag_samples": (AUDALIGN_FALLBACK_V6_PADDING_TICKS + delta_ticks)
+            // AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+            "peak_score": "0.350000",
+            "peak_z": "25.0000",
+            "peak_ratio": "6.0000",
+        }
+
+    # Exact Advisor R1 P1 #3 counterexample: 0/200/400/900s at 100 ppm -> 0/20/40/90ms
+    # (0, 2400, 4800, 10800 ticks) plus 1 silent window.
+    planned_drift = (
+        PlannedV6Window(10, 10 * TICKS_PER_SECOND, True),
+        PlannedV6Window(30, 210 * TICKS_PER_SECOND, True),
+        PlannedV6Window(50, 410 * TICKS_PER_SECOND, True),
+        PlannedV6Window(70, 650 * TICKS_PER_SECOND, False),
+        PlannedV6Window(90, 910 * TICKS_PER_SECOND, True),
+    )
+    payloads = iter([ok(0), ok(2_400), ok(4_800), ok(10_800)])
+    monkeypatch.setattr(alignments, "verify_overlap_window", lambda *a, **k: next(payloads))
+    rep, ev, drift = alignments._verify_overlap_v6(
+        main_path=tmp_path / "m.wav",
+        auxiliary_path=tmp_path / "a.wav",
+        planned_windows=planned_drift,
+        window_ticks=1_200_000,
+        coarse_b=0,
+        alignment_python=tmp_path / "py",
+        ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+        workspace=tmp_path,
+        child_budget=None,  # type: ignore[arg-type]
+        workspace_budget=workspace,
+        check_sources=lambda: None,
+    )
+    assert rep is None and drift is True and ev["code"] == "probe_inconsistent"
+    side = {"source_id": "src_main", "start_ticks": 0, "end_ticks": 120_000}
+    iv_unc = AlignmentInterval("ali_drift_unc", "cam", "uncertain", side, None, ev)
+    assert AlignmentInterval.from_dict(iv_unc.to_dict()) == iv_unc
+    forged_mapped = {
+        **ev,
+        "code": "fixed_offset_verified",
+        "support_probe_count": 3,
+        "cluster_spread_ticks": 4_800,
+        "representative_b_ticks": 2_400,
+        "max_local_offset_error_ticks": 2_400,
+        "offset_change_ticks": 4_800,
+    }
+    with pytest.raises(AlignmentError, match="consensus"):
+        AlignmentInterval("ali_forged_drift", "cam", "mapped", side, {**side, "source_id": "src_aux"}, forged_mapped)
+
+    # Exact Advisor R2 P1 #3 short-circuit: once Stage 2 observes probe_inconsistent,
+    # Stage 3 waveform localization MUST NOT run to overwrite observed drift.
+    main_path = tmp_path / "m2.wav"
+    aux_path = tmp_path / "a2.wav"
+    main_path.write_bytes(b"m")
+    aux_path.write_bytes(b"a")
+    dur = 1_000 * TICKS_PER_SECOND
+    main_src = SimpleNamespace(probe=SimpleNamespace(duration_ticks=dur))
+    aux_src = SimpleNamespace(probe=SimpleNamespace(duration_ticks=dur))
+    pair = SimpleNamespace(main_source_id="src_main", auxiliary_source_id="src_aux")
+    cam = SimpleNamespace(camera_id="aux_cam", ordered_source_ids=("src_aux",), source_pairs=(pair,))
+    monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_src else aux_path)
+    monkeypatch.setattr(alignments, "_assert_source_matches_frozen", lambda *a, **k: None)
+    monkeypatch.setattr(alignments, "localize_overlap", lambda *a, **k: (0, "localized"))
+    monkeypatch.setattr(alignments, "active_overlap_windows_v6", lambda *a, **k: (planned_drift, 1_200_000))
+    payloads2 = iter([ok(0), ok(2_400), ok(4_800), ok(10_800)])
+    monkeypatch.setattr(alignments, "verify_overlap_window", lambda *a, **k: next(payloads2))
+    monkeypatch.setattr(
+        alignments,
+        "localize_waveform_overlap",
+        lambda *a, **k: pytest.fail("Stage 3 must not run after verified probe_inconsistent drift"),
+    )
+    env = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=dur)
+    _cam_res, intervals = alignments._process_correlation_camera(
+        root=tmp_path,
+        sources={"src_main": main_src, "src_aux": aux_src},  # type: ignore[dict-item]
+        main_group=AlignmentCameraGroup("main", ("src_main",)),
+        pair_group=SimpleNamespace(camera=cam, pairs=(pair,)),  # type: ignore[arg-type]
+        main_wavs={},
+        alignment_python=tmp_path / "py",
+        ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+        workspace=tmp_path,
+        deadline=_Deadline(30),
+        child_budget=ChildBudget(_Deadline(30), 536_870_912),
+        workspace_budget=workspace,
+        frozen_identity={},
+        get_envelope=lambda _sid: env,
+    )
+    assert [iv.classification for iv in intervals] == ["uncertain"]
+    assert intervals[0].evidence["code"] == "probe_inconsistent"
+
+
+def test_v6_uniform_silence_does_not_block_energy_aware_same_coarse_b(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from roughcut.application import alignments
+    from roughcut.application.alignment_overlap import PlannedV6Window
+    from roughcut.domain.alignment import (
+        AUDALIGN_FALLBACK_V6_PADDING_TICKS,
+        AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+        AlignmentCameraGroup,
+    )
+
+    main_path = tmp_path / "m.wav"
+    aux_path = tmp_path / "a.wav"
+    main_path.write_bytes(b"m")
+    aux_path.write_bytes(b"a")
+    dur = 100 * TICKS_PER_SECOND
+    main_src = SimpleNamespace(probe=SimpleNamespace(duration_ticks=dur))
+    aux_src = SimpleNamespace(probe=SimpleNamespace(duration_ticks=dur))
+    pair = SimpleNamespace(main_source_id="src_main", auxiliary_source_id="src_aux")
+    cam = SimpleNamespace(camera_id="aux_cam", ordered_source_ids=("src_aux",), source_pairs=(pair,))
+
+    monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_src else aux_path)
+    monkeypatch.setattr(alignments, "_assert_source_matches_frozen", lambda *a, **k: None)
+    monkeypatch.setattr(
+        alignments,
+        "_correlate_v1_pair",
+        lambda *a, **k: (10 * TICKS_PER_SECOND, alignments._correlation_empty_evidence("fixed_offset_verified")),
+    )
+    monkeypatch.setattr(alignments, "localize_overlap", lambda *a, **k: (10 * TICKS_PER_SECOND, "localized"))
+
+    uniform_starts = {w.main_start_ticks for w in alignments.uniform_overlap_windows_v6(dur, dur, 10 * TICKS_PER_SECOND)[0]}
+    energy_planned = tuple(
+        PlannedV6Window(pct, (15 + idx * 15) * TICKS_PER_SECOND, True)
+        for idx, pct in enumerate((10, 30, 50, 70, 90))
+    )
+    monkeypatch.setattr(alignments, "active_overlap_windows_v6", lambda *a, **k: (energy_planned, 1_200_000))
+
+    def fake_verify(*args, against_start_ticks, **kwargs):
+        main_start = against_start_ticks + AUDALIGN_FALLBACK_V6_PADDING_TICKS
+        if main_start in uniform_starts:
+            return {"status": "silent", "lag_samples": None, "peak_score": None, "peak_z": None, "peak_ratio": None}
+        return {
+            "status": "verified",
+            "lag_samples": AUDALIGN_FALLBACK_V6_PADDING_TICKS // AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+            "peak_score": "0.400000",
+            "peak_z": "22.0000",
+            "peak_ratio": "6.0000",
+        }
+
+    monkeypatch.setattr(alignments, "verify_overlap_window", fake_verify)
+    env = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=dur)
+    _cam_res, intervals = alignments._process_correlation_camera(
+        root=tmp_path,
+        sources={"src_main": main_src, "src_aux": aux_src},  # type: ignore[dict-item]
+        main_group=AlignmentCameraGroup("main", ("src_main",)),
+        pair_group=SimpleNamespace(camera=cam, pairs=(pair,)),  # type: ignore[arg-type]
+        main_wavs={"src_main": main_path},
+        alignment_python=tmp_path / "py",
+        ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+        workspace=tmp_path,
+        deadline=_Deadline(30),
+        child_budget=ChildBudget(_Deadline(30), 536_870_912),
+        workspace_budget=alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2),
+        frozen_identity={},
+        get_envelope=lambda _sid: env,
+    )
+    mapped = [iv for iv in intervals if iv.classification == "mapped"]
+    assert len(mapped) == 1
+    assert mapped[0].evidence["representative_b_ticks"] == 10 * TICKS_PER_SECOND
+
+
+def test_v6_aux_longer_than_main_recovers_after_wrong_envelope_lag_and_reverse_sign(
+    tmp_path, monkeypatch
+) -> None:
+    from array import array
+
+    from test_bbc_alignment_e2e import _write_wav
+
+    from roughcut.application import alignments
+    from roughcut.application.alignment_profile import reverse_source_relation_b
+    from roughcut.application.projects import create_project
+    from roughcut.application.sources import add_source
+    from roughcut.domain.project import ImportMode
+
+    # Verify reverse_source_relation_b exact sign symmetry:
+    # main[M0] matches aux[A0 + delta] => b = main_t - aux_t = M0 - (A0 + delta)
+    assert reverse_source_relation_b(10 * TICKS_PER_SECOND, 0, "30.23") == -20 * TICKS_PER_SECOND - 27_600
+    assert reverse_source_relation_b(10 * TICKS_PER_SECOND, 0, "10.95") == -114_000
+
+    _managed_alignment_fixture(monkeypatch)
+    rng = Random(4242)
+    rate = 8_000
+    total_sec = 90
+    pcm = array("h")
+    while len(pcm) < total_sec * rate:
+        pcm.extend([0] * rng.randint(0, 800))
+        level = rng.randint(3_000, 26_000)
+        pcm.extend(rng.randint(-level, level) for _ in range(rng.randint(300, 2_000)))
+
+    # Main covers [20.23s..65.23s] (45s), Aux covers [0..85s] (85s > main!) -> true b = -20.23s
+    main_start_sample = int(20.23 * rate)
+    main_wav = tmp_path / "main_short.wav"
+    aux_wav = tmp_path / "aux_long.wav"
+    _write_wav(main_wav, pcm[main_start_sample : main_start_sample + 45 * rate])
+    _write_wav(aux_wav, pcm[: 85 * rate])
+
+    root = tmp_path / "project"
+    project = create_project(root, "Aux longer", frame_rate=25)
+    project = add_source(root, main_wav, ImportMode.LINKED, expected_revision=project.revision)
+    project = add_source(root, aux_wav, ImportMode.LINKED, expected_revision=project.revision)
+    main_id, aux_id = (s.source_id for s in project.sources)
+
+    # Simulate Stage 2 envelope returning a WRONG localized lag (+5s) -> Stage 3 waveform MUST recover -20.23s!
+    monkeypatch.setattr(alignments, "localize_overlap", lambda *a, **k: (5 * TICKS_PER_SECOND, "localized"))
+
+    outcome = alignments.run_align_multicam(
+        root,
+        operation_id="op_00000000000040008000000000000061",
+        alignment_id="aln_aux_longer_v6",
+        expected_revision=project.revision,
+        main_audio_stable=True,
+        main_camera={"camera_id": "main", "ordered_source_ids": [main_id]},
+        auxiliary_cameras=[{
+            "camera_id": "aux",
+            "ordered_source_ids": [aux_id],
+            "source_pairs": [{"main_source_id": main_id, "auxiliary_source_id": aux_id}],
+        }],
+        max_temporary_disk_bytes=536_870_912,
+        max_analysis_memory_bytes=4_294_967_296,
+        max_runtime_seconds=120,
+    )
+    assert outcome.record.status == "succeeded" and outcome.artifact is not None
+    mapped = [iv for iv in outcome.artifact.intervals if iv.classification == "mapped"]
+    assert len(mapped) == 1
+    expected_b = int(round(-20.23 * TICKS_PER_SECOND))
+    assert abs(mapped[0].evidence["representative_b_ticks"] - expected_b) <= 600
+
+
+def test_v6_ultra_quiet_aux_with_loud_distractor_and_periodic_rejection(
+    tmp_path, monkeypatch
+) -> None:
+    import math
+    import subprocess
+    from array import array
+
+    from test_bbc_alignment_e2e import _write_wav
+
+    from roughcut.application import alignment_overlap, alignments
+    from roughcut.application.projects import create_project
+    from roughcut.application.sources import add_source
+    from roughcut.domain.project import ImportMode
+
+    ffmpeg = _managed_alignment_fixture(monkeypatch)
+    rng = Random(9911)
+    rate = 8_000
+    main_sec = 95
+    pcm = array("h")
+    while len(pcm) < main_sec * rate:
+        pcm.extend([0] * rng.randint(0, 600))
+        level = rng.randint(4_000, 20_000)
+        pcm.extend(rng.randint(-level, level) for _ in range(rng.randint(300, 1_800)))
+    # Inject a huge 0 dB distractor burst at [20..24s] (unrelated to aux)
+    for idx in range(20 * rate, 24 * rate):
+        pcm[idx] = rng.choice((-32_000, 32_000))
+
+    main_wav = tmp_path / "main_distractor.wav"
+    _write_wav(main_wav, pcm[: main_sec * rate])
+    # Aux is 35s (< 45s, matching C6770 36.96s!), true offset b = +55s, attenuated to -51.2 dB!
+    aux_raw = tmp_path / "aux_raw.wav"
+    aux_quiet = tmp_path / "aux_quiet.wav"
+    _write_wav(aux_raw, pcm[55 * rate : 90 * rate])
+    subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(aux_raw), "-af", "volume=-51.2dB", str(aux_quiet)],
+        check=True, capture_output=True,
+    )
+
+    root = tmp_path / "project_quiet"
+    project = create_project(root, "Quiet aux", frame_rate=25)
+    project = add_source(root, main_wav, ImportMode.LINKED, expected_revision=project.revision)
+    project = add_source(root, aux_quiet, ImportMode.LINKED, expected_revision=project.revision)
+    main_id, aux_id = (s.source_id for s in project.sources)
+
+    outcome = alignments.run_align_multicam(
+        root,
+        operation_id="op_00000000000040008000000000000062",
+        alignment_id="aln_quiet_v6",
+        expected_revision=project.revision,
+        main_audio_stable=True,
+        main_camera={"camera_id": "main", "ordered_source_ids": [main_id]},
+        auxiliary_cameras=[{
+            "camera_id": "aux",
+            "ordered_source_ids": [aux_id],
+            "source_pairs": [{"main_source_id": main_id, "auxiliary_source_id": aux_id}],
+        }],
+        max_temporary_disk_bytes=536_870_912,
+        max_analysis_memory_bytes=4_294_967_296,
+        max_runtime_seconds=120,
+    )
+    assert outcome.record.status == "succeeded" and outcome.artifact is not None
+    mapped = [iv for iv in outcome.artifact.intervals if iv.classification == "mapped"]
+    assert len(mapped) == 1
+    assert abs(mapped[0].evidence["representative_b_ticks"] - 55 * TICKS_PER_SECOND) <= 600
+
+    # Pure repeating 440 Hz tone -> verify_overlap_window rejects as unmatched (low z due to dense sidelobes)
+    tone = array("h", [int(15_000 * math.sin(2 * math.pi * 440 * i / rate)) for i in range(10 * rate)])
+    tone_wav = tmp_path / "tone.wav"
+    _write_wav(tone_wav, tone)
+    res_tone = alignment_overlap.verify_overlap_window(
+        tone_wav,
+        tone_wav,
+        against_start_ticks=0,
+        main_length_ticks=5 * TICKS_PER_SECOND,
+        auxiliary_start_ticks=TICKS_PER_SECOND,
+        window_ticks=3 * TICKS_PER_SECOND,
+        ffmpeg_command=ffmpeg,
+        alignment_python=Path(os.environ["ROUGHCUT_TEST_AUDALIGN_PYTHON"]),
+        workspace=tmp_path,
+        budget=ChildBudget(_Deadline(30), 536_870_912),
+    )
+    assert res_tone["status"] == "unmatched"
+
+    # Sparse periodic impulse train (repeating broadband burst every 0.35s) ->
+    # high peak_z (>= 7.0) with rival peak >= 20ms away => MUST classify ambiguous (peak_ratio < 1.35)
+    click_rng = Random(777)
+    period = int(0.35 * rate)
+    burst = [click_rng.randint(-28_000, 28_000) for _ in range(80)]
+    clicks = array("h", [0] * (10 * rate))
+    for start_idx in range(0, len(clicks) - len(burst), period):
+        for offset_i, sample in enumerate(burst):
+            clicks[start_idx + offset_i] = sample
+    clicks_wav = tmp_path / "clicks.wav"
+    _write_wav(clicks_wav, clicks)
+    res_clicks = alignment_overlap.verify_overlap_window(
+        clicks_wav,
+        clicks_wav,
+        against_start_ticks=0,
+        main_length_ticks=5 * TICKS_PER_SECOND,
+        auxiliary_start_ticks=TICKS_PER_SECOND,
+        window_ticks=3 * TICKS_PER_SECOND,
+        ffmpeg_command=ffmpeg,
+        alignment_python=Path(os.environ["ROUGHCUT_TEST_AUDALIGN_PYTHON"]),
+        workspace=tmp_path,
+        budget=ChildBudget(_Deadline(30), 536_870_912),
+    )
+    assert res_clicks["status"] == "ambiguous"
+
+
+def test_v5_mixed_v1_primary_artifact_remains_readable_while_v6_rejects_v1_mapped() -> None:
+    from roughcut.application import alignments
+    from roughcut.domain.alignment import (
+        ALIGNMENT_TICKS_PER_SECOND,
+        AUDALIGN_CORRELATION_ALGORITHM_NAME,
+        AUDALIGN_CORRELATION_PROFILE_NAME,
+        AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+        AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+        AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
+        AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
+        AlignmentAlgorithm,
+        AlignmentCamera,
+        AlignmentCameraGroup,
+        AlignmentError,
+        AlignmentInterval,
+        AlignmentSourceBasis,
+        AlignmentSourceFingerprint,
+        AlignmentSummary,
+        AlignmentVerificationProfile,
+        MulticamAlignmentArtifact,
+    )
+
+    duration = 14_400_000
+    digest = "e" * 64
+    v1_mapped_ev = alignments._build_correlation_evidence(
+        code="fixed_offset_verified",
+        probe_records=[
+            {
+                "percentage": pct,
+                "auxiliary_start_ticks": start,
+                "auxiliary_end_ticks": start + 1_800_000,
+                "native_offset_seconds": f"{start // TICKS_PER_SECOND}",
+                "derived_b_ticks": 0,
+            }
+            for pct, start in ((20, 2_880_000), (50, 7_200_000), (80, 11_520_000))
+        ],
+        support=(0, 1, 2),
+        spread=0,
+        representative=0,
+    )
+    interval = AlignmentInterval(
+        interval_id="ali_v1_primary",
+        auxiliary_camera_id="aux_cam",
+        classification="mapped",
+        main={"source_id": "src_main", "start_ticks": 0, "end_ticks": duration},
+        auxiliary={"source_id": "src_aux", "start_ticks": 0, "end_ticks": duration},
+        evidence=v1_mapped_ev,
+    )
+    common = {
+        "project_id": "proj_test",
+        "producer_operation_id": "op_00000000000040008000000000000095",
+        "created_at": alignments._now(),
+        "request_hash": digest,
+        "input_hash": digest,
+        "main_camera": AlignmentCameraGroup("main", ("src_main",)),
+        "auxiliary_cameras": (
+            AlignmentCamera("aux_cam", ("src_aux",), "complete", duration, 0, 0, 0, ()),
+        ),
+        "source_basis": (
+            AlignmentSourceBasis("aux_cam", "src_aux", AlignmentSourceFingerprint(3, 1, digest), duration),
+            AlignmentSourceBasis("main", "src_main", AlignmentSourceFingerprint(4, 1, digest), duration),
+        ),
+        "intervals": (interval,),
+        "summary": AlignmentSummary(duration, 1, duration, 0, 0, 0),
+    }
+
+    # Frozen v5 artifact with mixed v1-primary mapped evidence MUST remain readable!
+    v5_artifact = MulticamAlignmentArtifact(
+        alignment_id="aln_v5_mixed_v1",
+        algorithm=AlignmentAlgorithm(
+            AUDALIGN_CORRELATION_ALGORITHM_NAME,
+            AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
+            AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+            None, None, "fixed_offset_equal_speed", ALIGNMENT_TICKS_PER_SECOND,
+            AlignmentVerificationProfile(AUDALIGN_CORRELATION_PROFILE_NAME, AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION),
+        ),
+        **common,  # type: ignore[arg-type]
+    )
+    assert MulticamAlignmentArtifact.from_dict(v5_artifact.to_dict()) == v5_artifact
+
+    # v6 artifact MUST reject v1 mapped evidence (every v6 mapped interval requires v6 normalized verification)
+    with pytest.raises(AlignmentError, match="mismatched verification profile"):
+        MulticamAlignmentArtifact(
+            alignment_id="aln_v6_forged_v1",
+            algorithm=AlignmentAlgorithm(
+                AUDALIGN_CORRELATION_ALGORITHM_NAME,
+                AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
+                AUDALIGN_CORRELATION_UPSTREAM_COMMIT,
+                None, None, "fixed_offset_equal_speed", ALIGNMENT_TICKS_PER_SECOND,
+                AlignmentVerificationProfile(AUDALIGN_CORRELATION_PROFILE_NAME, AUDALIGN_TWO_STAGE_PROFILE_VERSION),
+            ),
+            **common,  # type: ignore[arg-type]
+        )
+
+
+def test_v6_tonal_floor_accepts_true_match_and_rejects_shared_hum_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Verify tonal-floor regime accepts high-score/high-ratio match over hum but rejects shared hum on unrelated audio."""
+    import json
+    import subprocess
+    from roughcut.adapters import audalign
+    from roughcut.domain.alignment import evaluate_v6_probe_consensus
+
+    executable = os.environ.get("ROUGHCUT_TEST_AUDALIGN_PYTHON")
+    if not executable:
+        pytest.skip("set ROUGHCUT_TEST_AUDALIGN_PYTHON to the hash-locked Audalign interpreter")
+    worker = Path(audalign.__file__).with_name("overlap_worker.py")
+    sr = 4_000
+    n = 15 * sr
+    m = 19 * sr
+    true_lag = 8_000
+
+    # Run inside managed alignment python where numpy is installed.
+    script = f"""
+import json, numpy as np
+from importlib.machinery import SourceFileLoader
+mod = SourceFileLoader("overlap_worker", {str(worker)!r}).load_module()
+rng = np.random.default_rng(7)
+def bp(x):
+    return np.convolve(x, [0.25, 0.5, 0.25], mode="same")
+t_m = np.arange({m}) / {sr}
+t_n = np.arange({n}) / {sr}
+# True match riding on 30% steady 440Hz tone
+sig = bp(rng.standard_normal({m})) * 0.03 + 0.025 * np.sin(2 * np.pi * 440 * t_m)
+true_res = mod.verify_window(sig.astype(np.float32), sig[{true_lag}:{true_lag + n}].astype(np.float32), 160, 200)
+# Unrelated noise sharing the exact same 440Hz hum MUST be rejected (ratio ~ 1.0)
+a_hum = bp(rng.standard_normal({m})) * 0.05 + 0.05 * np.sin(2 * np.pi * 440 * t_m)
+b_hum = bp(rng.standard_normal({n})) * 0.05 + 0.05 * np.sin(2 * np.pi * 440 * t_n)
+hum_res = mod.verify_window(a_hum.astype(np.float32), b_hum.astype(np.float32), 160, 200)
+# Competing strong peaks in tonal-floor regime (score>=0.35, 2.5<=z<7.0, ratio<1.80) MUST be "ambiguous"
+phrase = bp(rng.standard_normal({n})) * 0.05 + 0.02 * np.sin(2 * np.pi * 440 * t_n)
+main_dup = np.zeros({m}, dtype=np.float64)
+main_dup[4000:4000+{n}] += phrase
+main_dup[8000:8000+{n}] += phrase * 0.98
+dup_res = mod.verify_window(main_dup.astype(np.float32), phrase.astype(np.float32), 160, 200)
+print(json.dumps({{"true": true_res, "hum": hum_res, "dup": dup_res}}))
+"""
+    proc = subprocess.run(
+        [str(executable), "-I", "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["true"]["status"] == "verified"
+    assert payload["true"]["lag_samples"] == true_lag
+    assert payload["hum"]["status"] == "unmatched"
+    assert payload["hum"]["lag_samples"] is None
+    assert payload["dup"]["status"] == "ambiguous"
+    assert payload["dup"]["lag_samples"] is None
+
+    # Domain consensus + artifact readback must accept the tonal-floor metrics on 3/3
+    # AND reject 2/3 when the 3rd window is tonal-floor "ambiguous"!
+    tonal_probes = [
+        {
+            "percentage": pct,
+            "auxiliary_start_ticks": idx * 1_200_000,
+            "auxiliary_end_ticks": idx * 1_200_000 + 1_200_000,
+            "main_start_ticks": idx * 1_200_000,
+            "native_offset_seconds": "0.000000",
+            "derived_b_ticks": 0,
+            "status": "verified",
+            "peak_score": payload["true"]["peak_score"],
+            "peak_z": payload["true"]["peak_z"],
+            "peak_ratio": payload["true"]["peak_ratio"],
+        }
+        for idx, pct in enumerate((20, 50, 80))
+    ]
+    ok, rep, spread, residual, change, drift = evaluate_v6_probe_consensus(tonal_probes)
+    assert ok is True and rep == 0 and spread == 0 and residual == 0 and change == 0 and drift is False
+
+    ambig_probes = [
+        tonal_probes[0],
+        {
+            "percentage": 50,
+            "auxiliary_start_ticks": 1_200_000,
+            "auxiliary_end_ticks": 2_400_000,
+            "main_start_ticks": 1_200_000,
+            "native_offset_seconds": None,
+            "derived_b_ticks": None,
+            "status": payload["dup"]["status"],
+            "peak_score": payload["dup"]["peak_score"],
+            "peak_z": payload["dup"]["peak_z"],
+            "peak_ratio": payload["dup"]["peak_ratio"],
+        },
+        tonal_probes[2],
+    ]
+    ok_amb, rep_amb, *_ = evaluate_v6_probe_consensus(ambig_probes)
+    assert ok_amb is False and rep_amb is None
+
+
+def test_v6_drift_short_circuits_even_when_sibling_window_fails_decode_or_worker(
+    tmp_path, monkeypatch
+) -> None:
+    """Advisor VERIFY R2 P1: sibling decode_failed/worker_failed must never swallow observed drift conflict."""
+    from types import SimpleNamespace
+
+    from roughcut.application import alignments
+    from roughcut.application.alignment_overlap import PlannedV6Window
+    from roughcut.domain.alignment import (
+        AUDALIGN_FALLBACK_V6_PADDING_TICKS,
+        AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+        AlignmentCameraGroup,
+        AlignmentError,
+        AlignmentInterval,
+    )
+
+    workspace = alignments._WorkspaceBudget(tmp_path, max_disk_bytes=64 * 1024**2)
+
+    def ok(delta_ticks: int):
+        return {
+            "status": "verified",
+            "lag_samples": (AUDALIGN_FALLBACK_V6_PADDING_TICKS + delta_ticks)
+            // AUDALIGN_FALLBACK_V6_TICKS_PER_SAMPLE,
+            "peak_score": "0.350000",
+            "peak_z": "25.0000",
+            "peak_ratio": "6.0000",
+        }
+
+    p3 = (
+        PlannedV6Window(20, 10 * TICKS_PER_SECOND, True),
+        PlannedV6Window(50, 160 * TICKS_PER_SECOND, True),
+        PlannedV6Window(80, 310 * TICKS_PER_SECOND, True),
+    )
+
+    for fail_code in ("auxiliary_decode_failed", "worker_failed"):
+        outcomes = iter([ok(0), AlignmentError(fail_code, "simulated window error"), ok(3_600)])
+
+        def _fake_verify(*_a, **_k):
+            item = next(outcomes)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        monkeypatch.setattr(alignments, "verify_overlap_window", _fake_verify)
+        rep, ev, drift = alignments._verify_overlap_v6(
+            main_path=tmp_path / "m.wav",
+            auxiliary_path=tmp_path / "a.wav",
+            planned_windows=p3,
+            window_ticks=1_200_000,
+            coarse_b=0,
+            alignment_python=tmp_path / "py",
+            ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+            workspace=tmp_path,
+            child_budget=None,  # type: ignore[arg-type]
+            workspace_budget=workspace,
+            check_sources=lambda: None,
+        )
+        assert rep is None and drift is True and ev["code"] == "probe_inconsistent"
+        side = {"source_id": "src_main", "start_ticks": 0, "end_ticks": 120_000}
+        iv = AlignmentInterval(f"ali_drift_{fail_code}", "cam", "uncertain", side, None, ev)
+        assert AlignmentInterval.from_dict(iv.to_dict()) == iv
+        with pytest.raises(AlignmentError, match="conflict"):
+            AlignmentInterval(
+                f"ali_forged_{fail_code}",
+                "cam",
+                "uncertain",
+                side,
+                None,
+                {**ev, "code": fail_code},
+            )
+
+    # End-to-end: once Stage 2 observes 2 drifting windows + 1 decode_failed window,
+    # Stage 3 waveform localization MUST NOT run to overwrite observed drift.
+    main_path = tmp_path / "m_fail.wav"
+    aux_path = tmp_path / "a_fail.wav"
+    main_path.write_bytes(b"m")
+    aux_path.write_bytes(b"a")
+    dur = 400 * TICKS_PER_SECOND
+    main_src = SimpleNamespace(probe=SimpleNamespace(duration_ticks=dur))
+    aux_src = SimpleNamespace(probe=SimpleNamespace(duration_ticks=dur))
+    pair = SimpleNamespace(main_source_id="src_main", auxiliary_source_id="src_aux")
+    cam = SimpleNamespace(camera_id="aux_cam", ordered_source_ids=("src_aux",), source_pairs=(pair,))
+    monkeypatch.setattr(alignments, "_resolve_source_path", lambda _r, s: main_path if s is main_src else aux_path)
+    monkeypatch.setattr(alignments, "_assert_source_matches_frozen", lambda *a, **k: None)
+    monkeypatch.setattr(alignments, "localize_overlap", lambda *a, **k: (0, "localized"))
+    monkeypatch.setattr(alignments, "active_overlap_windows_v6", lambda *a, **k: (p3, 1_200_000))
+    e2e_outcomes = iter([ok(0), AlignmentError("auxiliary_decode_failed", "drop"), ok(3_600)])
+
+    def _fake_e2e_verify(*_a, **_k):
+        item = next(e2e_outcomes)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(alignments, "verify_overlap_window", _fake_e2e_verify)
+    monkeypatch.setattr(
+        alignments,
+        "localize_waveform_overlap",
+        lambda *a, **k: pytest.fail("Stage 3 must not run after drift+decode_failed short-circuit"),
+    )
+    env = WaveformEnvelope((0.5,) * 100, (), (), decoded_duration_ticks=dur)
+    _cam_res, intervals = alignments._process_correlation_camera(
+        root=tmp_path,
+        sources={"src_main": main_src, "src_aux": aux_src},  # type: ignore[dict-item]
+        main_group=AlignmentCameraGroup("main", ("src_main",)),
+        pair_group=SimpleNamespace(camera=cam, pairs=(pair,)),  # type: ignore[arg-type]
+        main_wavs={},
+        alignment_python=tmp_path / "py",
+        ffmpeg=SimpleNamespace(command="ffmpeg"),  # type: ignore[arg-type]
+        workspace=tmp_path,
+        deadline=_Deadline(30),
+        child_budget=ChildBudget(_Deadline(30), 536_870_912),
+        workspace_budget=workspace,
+        frozen_identity={},
+        get_envelope=lambda _sid: env,
+    )
+    assert [iv.classification for iv in intervals] == ["uncertain"]
+    assert intervals[0].evidence["code"] == "probe_inconsistent"

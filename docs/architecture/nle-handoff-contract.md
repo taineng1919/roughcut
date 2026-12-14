@@ -249,6 +249,43 @@ supersedes the first corrective assumption that a connected offset should be
 validated on the parent/source-format grid. This second corrective changes
 only that representation projection; it does not alter the canonical truth.
 
+#### DaVinci Resolve Mixed-Rate FCPXML 1.10 (`target_nle="davinci_resolve"`, `frame_projection_and_audio_v5`)
+
+When `route="fcpxml"` and `target_nle="davinci_resolve"`, Core emits FCPXML `1.10`
+under `export_timing_policy="frame_projection_and_audio_v5"` (while keeping
+`exporter_profile="roughcut_fcpxml_1_14"` for receipt schema-1 route identity,
+and preserving `target_nle="final_cut"` FCPXML `1.14` and `fcp7_xml` on
+`frame_projection_and_audio_v4` with zero regression):
+
+- Each unique video `(width, height, nominal_frame_rate)` receives its own
+  `<format>` resource (e.g., `1001/30000s` for NTSC 29.97 fps, `1/50s` for
+  50 fps) alongside the Project sequence `<format>` (`1/25s`, etc.).
+- Standard QuickTime `tmcd` drop-frame flags (`flags & 1` on NTSC DF rates
+  `30000/1001` and `60000/1001`) propagate onto `<asset-clip tcFormat="DF">`,
+  while non-drop-frame sources emit `tcFormat="NDF"`.
+- Main timeline boundaries remain quantized once on the Project frame grid
+  (`duration_ticks % project_tpf == 0`). Main and connected auxiliary clips
+  jointly solve non-negative source-frame starts (`start_ticks % source_tpf == 0`),
+  `playable_source_duration_ticks`, and the sync/quantization error budget
+  (including source-frame-0 clamping for slightly negative desired child starts
+  within half a child frame, and fail-closed EOF step-back verification) across
+  both projection and `coalesce_nle_clips`. Mixed-rate clip durations are NOT
+  forced to be integer multiples of `source_tpf`.
+- Connected children use exact parent-local anchor coordinates
+  `offset = parent_origin + parent_start + (child_tl_in - parent_tl_in)`.
+  *(External NLE note: live DaVinci Resolve import of mixed-rate internal child
+  anchor offsets should continue to be validated on target Resolve builds beyond
+  Core synthetic XML tests.)*
+- Legacy `target_nle="davinci_resolve"` FCPXML receipts written under
+  `frame_projection_and_audio_v4` (without `fcpxml_version`) remain idempotently
+  readable when `path_rewrite` is omitted.
+- Optional `path_rewrite` (`{"from_prefix", "to_prefix"}`) rewrites original
+  `SourceAsset` media URIs on exact OS-style path component boundaries
+  (`PurePosixPath` / `PureWindowsPath` including Windows drive and UNC targets)
+  to RFC 8089 `file://` URIs. Narration placeholder companion clips
+  (`is_placeholder=True`) are never rewritten so XML references stay consistent
+  with local companion publication and `receipt.placeholder_media[].locator_hash`.
+
 ### 3.2 FCP7 XML / xmeml v5
 
 - 根元素为 `xmeml version="5"`。
@@ -337,10 +374,13 @@ roughcut approve-nle-export \
   --project <path> --run-id <id> --action-id <id> \
   --edit-version-id <id> --expected-revision <revision> \
   --route <fcpxml|fcp7_xml> --destination <path> \
-  [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] --json
+  [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] \
+  [--path-rewrite-from <abs-prefix> --path-rewrite-to <abs-prefix>] --json
 ```
 
-MCP 等价工具为 `approve_nle_export`，显式传 `alignment_artifact_id`。单机位传 JSON
+MCP 等价工具为 `approve_nle_export`，显式传 `alignment_artifact_id`，可选传
+`path_rewrite: {"from_prefix": ..., "to_prefix": ...}`（默认不重写，仅作用于原始
+`SourceAsset` URI，不改写解说占位片 companion 路径）。单机位传 JSON
 `null`，多机位传非空 exact ID。CLI 可省略单机位的 `--alignment-artifact-id`。入口
 不接受版本选择、绝对 source locator、rendered MP4、ParallelRender ref、native
 multicam 或 vendor 私有字段。

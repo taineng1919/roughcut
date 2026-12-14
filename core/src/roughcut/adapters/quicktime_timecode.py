@@ -84,10 +84,13 @@ class SourceTimecodeResolution:
     status: Literal["known_origin", "confirmed_absent", "unknown", "unsupported"]
     origin_ticks: int | None
     reason: str
+    is_drop_frame: bool = False
 
     def __post_init__(self) -> None:
         if self.status not in {"known_origin", "confirmed_absent", "unknown", "unsupported"}:
             raise ValueError("Invalid source timecode resolution status")
+        if not isinstance(self.is_drop_frame, bool):
+            raise TypeError("Source timecode drop-frame flag must be a boolean")
         known = self.status in {"known_origin", "confirmed_absent"}
         if known != (self.origin_ticks is not None):
             raise ValueError("Only resolved timecode evidence may contain origin ticks")
@@ -97,6 +100,8 @@ class SourceTimecodeResolution:
             raise ValueError("Source timecode origin must be nonnegative")
         if self.status == "confirmed_absent" and self.origin_ticks != 0:
             raise ValueError("Absent timecode must have origin zero")
+        if self.is_drop_frame and self.status != "known_origin":
+            raise ValueError("Only known timecode origins may be drop-frame")
 
     def require_origin(self) -> int:
         if self.origin_ticks is None:
@@ -189,7 +194,7 @@ def _inspect_quicktime(
         table = _local_sample_table(reader, media)
         if source_rate is None:
             raise _invalid("standard timecode requires a verified nominal source frame rate")
-        tmcd_origin = _sample_origin(reader, table, top, source_rate)
+        tmcd_origin, tmcd_is_drop_frame = _sample_origin(reader, table, top, source_rate)
         if rtmd_tracks:
             if len(rtmd_tracks) != 1 or "video" not in media_types:
                 raise _invalid("ambiguous Sony RTMD track or missing video")
@@ -198,12 +203,13 @@ def _inspect_quicktime(
             rtmd_origin = _rtmd_origin(
                 reader, _local_sample_table(reader, rtmd_media), top, source_rate
             )
-            if rtmd_origin != tmcd_origin:
+            if rtmd_origin != tmcd_origin or tmcd_is_drop_frame:
                 raise _invalid("conflicting tmcd and Sony RTMD origins")
         return SourceTimecodeResolution(
             "known_origin",
             tmcd_origin,
             "standard QuickTime tmcd sample",
+            is_drop_frame=tmcd_is_drop_frame,
         )
     if rtmd_tracks:
         if len(rtmd_tracks) != 1 or "video" not in media_types:
@@ -338,7 +344,7 @@ def _validate_edits(reader: _Reader, track: list[_Atom]) -> None:
 
 def _sample_origin(
     reader: _Reader, table: list[_Atom], top: list[_Atom], source_rate: RationalRate
-) -> int:
+) -> tuple[int, bool]:
     stsd = reader.body(_one(table, b"stsd"))
     if len(stsd) < 42 or stsd[:8] != struct.pack(">II", 0, 1):
         raise _invalid("unsupported timecode sample description")
@@ -353,8 +359,9 @@ def _sample_origin(
         raise _invalid("unsupported timecode format flags or rate")
     rate = Fraction(scale, duration)
     video_rate = Fraction(source_rate.numerator, source_rate.denominator)
-    if flags & 1 and video_rate == 50:
-        raise _invalid("drop-frame timecode is unsupported on 50p video")
+    is_drop_frame = bool(flags & 1)
+    if is_drop_frame and video_rate not in {Fraction(30000, 1001), Fraction(60000, 1001)}:
+        raise _invalid("drop-frame timecode is unsupported on non-NTSC-DF video")
     half_rate_50p = video_rate == 50 and rate == 25
     if rate != video_rate and not half_rate_50p:
         raise _invalid("timecode rate differs from source rate")
@@ -390,7 +397,7 @@ def _sample_origin(
     ticks = Fraction(counter * duration * TICKS_PER_SECOND, scale)
     if ticks.denominator != 1:
         raise _invalid("timecode origin is not representable in ticks")
-    return ticks.numerator
+    return ticks.numerator, is_drop_frame
 
 def _rtmd_origin(
     reader: _Reader, table: list[_Atom], top: list[_Atom], rate: RationalRate | None,

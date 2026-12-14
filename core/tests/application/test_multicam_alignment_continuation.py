@@ -44,6 +44,9 @@ from roughcut.domain.alignment import (
     AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION,
     AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION,
     AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE,
+    AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
+    AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION,
+    AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE,
     AUDALIGN_TWO_STAGE_WRITER_PROFILE,
     AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
     AUDALIGN_VERSION,
@@ -93,6 +96,7 @@ def _fixture_alignment_artifact(
         AUDALIGN_OVERLAP_V2_PROFILE_VERSION: AUDALIGN_OVERLAP_V2_ALGORITHM_VERSION,
         AUDALIGN_OVERLAP_PROFILE_VERSION: AUDALIGN_OVERLAP_ALGORITHM_VERSION,
         AUDALIGN_TWO_STAGE_V4_PROFILE_VERSION: AUDALIGN_TWO_STAGE_V4_ALGORITHM_VERSION,
+        AUDALIGN_TWO_STAGE_V5_PROFILE_VERSION: AUDALIGN_TWO_STAGE_V5_ALGORITHM_VERSION,
         AUDALIGN_TWO_STAGE_PROFILE_VERSION: AUDALIGN_TWO_STAGE_ALGORITHM_VERSION,
     }[profile_version]
     duration = 14_400_000
@@ -126,6 +130,27 @@ def _fixture_alignment_artifact(
         ),
     )
     def evidence(code: str) -> dict[str, object]:
+        if profile_version == AUDALIGN_TWO_STAGE_PROFILE_VERSION:
+            from roughcut.application.alignments import _overlap_evidence_v6
+
+            return _overlap_evidence_v6(
+                code,
+                records=[
+                    {
+                        "percentage": pct,
+                        "main_start_ticks": start - 60_000,
+                        "auxiliary_start_ticks": start,
+                        "auxiliary_end_ticks": start + AUDALIGN_OVERLAP_PROBE_TICKS,
+                        "native_offset_seconds": "0.5",
+                        "derived_b_ticks": 0,
+                        "status": "verified",
+                        "peak_score": "0.650000",
+                        "peak_z": "30.0000",
+                        "peak_ratio": "8.0000",
+                    }
+                    for pct, start in ((20, 2_880_000), (50, 7_200_000), (80, 11_520_000))
+                ] if code == "fixed_offset_verified" else None,
+            )
         if profile_version != AUDALIGN_CORRELATION_PROFILE_VERSION:
             from roughcut.application.alignments import _overlap_evidence
 
@@ -141,6 +166,7 @@ def _fixture_alignment_artifact(
                     for pct, start in ((20, 2_880_000), (50, 7_200_000), (80, 11_520_000))
                 ] if code == "fixed_offset_verified" else None,
                 offsets=[0, 0, 0] if code == "fixed_offset_verified" else None,
+                profile_version=profile_version,
             )
             return {**evidence, "verification_profile": profile.to_dict()}
         if code == "no_candidate":
@@ -1168,6 +1194,7 @@ def test_adopt_reads_exact_published_alignment_and_reuses_terminal_operation(
         AUDALIGN_OVERLAP_V2_WRITER_PROFILE,
         AUDALIGN_OVERLAP_WRITER_PROFILE,
         AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE,
+        AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE,
     ],
 )
 @pytest.mark.parametrize("has_result", [False, True])
