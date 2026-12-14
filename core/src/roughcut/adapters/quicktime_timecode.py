@@ -90,7 +90,7 @@ class SourceTimecodeResolution:
         if self.status not in {"known_origin", "confirmed_absent", "unknown", "unsupported"}:
             raise ValueError("Invalid source timecode resolution status")
         if not isinstance(self.is_drop_frame, bool):
-            raise ValueError("Source timecode drop-frame flag must be a boolean")
+            raise TypeError("Source timecode drop-frame flag must be a boolean")
         known = self.status in {"known_origin", "confirmed_absent"}
         if known != (self.origin_ticks is not None):
             raise ValueError("Only resolved timecode evidence may contain origin ticks")
