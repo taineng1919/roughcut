@@ -973,28 +973,44 @@ def test_fcpxml_mixed_rate_eof_stepback_and_negative_child_sync_limits(tmp_path:
 
 
 def test_nle_path_rewrite_cross_os_component_matching_and_validation() -> None:
+    from pathlib import PurePosixPath, PureWindowsPath
+
     from roughcut.domain.nle_handoff import NlePathRewrite, rewrite_locator_to_uri
 
-    # POSIX -> POSIX (CJK, spaces, #)
+    # POSIX -> POSIX (CJK, spaces, #) using host-independent PurePosixPath and str
     rw_posix = NlePathRewrite("/Users/wfstation/NetworkShares/", "/Volumes/wWDSSD1T/")
-    assert (
-        rewrite_locator_to_uri(Path("/Users/wfstation/NetworkShares/朱子涵/a b#1.MP4"), rw_posix)
-        == "file:///Volumes/wWDSSD1T/%E6%9C%B1%E5%AD%90%E6%B6%B5/a%20b%231.MP4"
-    )
+    posix_src = PurePosixPath("/Users/wfstation/NetworkShares/朱子涵/a b#1.MP4")
+    expected_posix_uri = "file:///Volumes/wWDSSD1T/%E6%9C%B1%E5%AD%90%E6%B6%B5/a%20b%231.MP4"
+    assert rewrite_locator_to_uri(posix_src, rw_posix) == expected_posix_uri
+    assert rewrite_locator_to_uri(str(posix_src), rw_posix) == expected_posix_uri
     # Component boundary: /Users/wfstation/NetworkShares2 must NOT match /Users/wfstation/NetworkShares
-    unmatched = Path("/Users/wfstation/NetworkShares2/clip.mp4")
+    unmatched = PurePosixPath("/Users/wfstation/NetworkShares2/clip.mp4")
     assert rewrite_locator_to_uri(unmatched, rw_posix) == unmatched.as_uri()
 
     # POSIX -> Windows drive & Windows UNC
     rw_win = NlePathRewrite("/mnt/media", r"D:\Projects")
     assert (
-        rewrite_locator_to_uri(Path("/mnt/media/sub/clip 1.mp4"), rw_win)
+        rewrite_locator_to_uri(PurePosixPath("/mnt/media/sub/clip 1.mp4"), rw_win)
         == "file:///D:/Projects/sub/clip%201.mp4"
     )
     rw_unc = NlePathRewrite("/mnt/media", r"\\NAS\Share")
     assert (
-        rewrite_locator_to_uri(Path("/mnt/media/朱子涵/c.mp4"), rw_unc)
+        rewrite_locator_to_uri(PurePosixPath("/mnt/media/朱子涵/c.mp4"), rw_unc)
         == "file://NAS/Share/%E6%9C%B1%E5%AD%90%E6%B6%B5/c.mp4"
+    )
+
+    # Windows drive & UNC -> POSIX (portable on both macOS and Windows hosts)
+    rw_win_to_posix = NlePathRewrite(r"D:\Projects", "/Volumes/wWDSSD1T")
+    assert (
+        rewrite_locator_to_uri(PureWindowsPath(r"D:\Projects\朱子涵\clip 1.mp4"), rw_win_to_posix)
+        == "file:///Volumes/wWDSSD1T/%E6%9C%B1%E5%AD%90%E6%B6%B5/clip%201.mp4"
+    )
+    win_unmatched = PureWindowsPath(r"D:\Projects2\clip.mp4")
+    assert rewrite_locator_to_uri(win_unmatched, rw_win_to_posix) == win_unmatched.as_uri()
+    rw_unc_to_posix = NlePathRewrite(r"\\NAS\Share", "/Volumes/wWDSSD1T")
+    assert (
+        rewrite_locator_to_uri(PureWindowsPath(r"\\NAS\Share\sub\a b.mp4"), rw_unc_to_posix)
+        == "file:///Volumes/wWDSSD1T/sub/a%20b.mp4"
     )
 
     # Invalid prefixes fail closed

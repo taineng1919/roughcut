@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, TypeAlias
 
 from roughcut.domain.project import SourceAsset, SourceFingerprint
@@ -104,24 +104,29 @@ class NlePathRewrite:
         )
 
 
-def rewrite_locator_to_uri(locator: Path, path_rewrite: NlePathRewrite) -> str:
+def rewrite_locator_to_uri(locator: PurePath | str, path_rewrite: NlePathRewrite) -> str:
     """Rewrite a local SourceAsset locator on exact component boundaries to an RFC 8089 file URI."""
     from_pure = _parse_absolute_rewrite_path(path_rewrite.from_prefix, field="from_prefix")
     to_pure = _parse_absolute_rewrite_path(path_rewrite.to_prefix, field="to_prefix")
-    raw = str(locator)
+    fallback: PurePath = (
+        locator
+        if isinstance(locator, PurePath)
+        else _parse_absolute_rewrite_path(locator, field="locator")
+    )
+    raw = str(fallback)
     source_pure: PurePosixPath | PureWindowsPath
     if isinstance(from_pure, PureWindowsPath):
         if not (raw.startswith("\\\\") or _WIN_DRIVE_PREFIX.match(raw)):
-            return locator.as_uri()
+            return fallback.as_uri()
         source_pure = PureWindowsPath(raw)
     else:
         if not raw.startswith("/") or raw.startswith("//"):
-            return locator.as_uri()
+            return fallback.as_uri()
         source_pure = PurePosixPath(raw)
     try:
         relative = source_pure.relative_to(from_pure)
     except ValueError:
-        return locator.as_uri()
+        return fallback.as_uri()
     target = to_pure.joinpath(*relative.parts)
     return target.as_uri()
 
