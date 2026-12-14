@@ -646,28 +646,25 @@ def test_w8_windows_multicam_continuation_fcp7_and_parallel_delivery(
             name=AUDALIGN_CORRELATION_PROFILE_NAME,
             version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
         )
-        mapped_evidence = {
-            **alignments_module._overlap_evidence(
-                "fixed_offset_verified",
-                records=[
-                    {
-                        "percentage": pct,
-                        "main_start_ticks": st,
-                        "auxiliary_start_ticks": st + offset_ticks,
-                        "auxiliary_end_ticks": st + offset_ticks + AUDALIGN_OVERLAP_PROBE_TICKS,
-                        "native_offset_seconds": "0",
-                        "derived_b_ticks": -offset_ticks,
-                    }
-                    for pct, st in ((20, 12_000), (50, 132_000), (80, 252_000))
-                ],
-                offsets=[-offset_ticks, -offset_ticks, -offset_ticks],
-            ),
-            "verification_profile": profile.to_dict(),
-        }
-        unmapped_evidence = {
-            **alignments_module._overlap_evidence("no_candidate"),
-            "verification_profile": profile.to_dict(),
-        }
+        mapped_evidence = alignments_module._overlap_evidence_v6(
+            "fixed_offset_verified",
+            records=[
+                {
+                    "percentage": pct,
+                    "main_start_ticks": st,
+                    "auxiliary_start_ticks": st + offset_ticks,
+                    "auxiliary_end_ticks": st + offset_ticks + AUDALIGN_OVERLAP_PROBE_TICKS,
+                    "native_offset_seconds": "0",
+                    "derived_b_ticks": -offset_ticks,
+                    "status": "verified",
+                    "peak_score": "0.420000",
+                    "peak_z": "24.0000",
+                    "peak_ratio": "6.0000",
+                }
+                for pct, st in ((20, 12_000), (50, 132_000), (80, 252_000))
+            ],
+        )
+        unmapped_evidence = alignments_module._overlap_evidence_v6("no_candidate")
         main_fp = AlignmentSourceFingerprint(
             m_src.fingerprint.size,
             m_src.fingerprint.mtime_ns,
