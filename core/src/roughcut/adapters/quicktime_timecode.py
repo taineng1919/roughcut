@@ -362,8 +362,12 @@ def _sample_origin(
     is_drop_frame = bool(flags & 1)
     if is_drop_frame and video_rate not in {Fraction(30000, 1001), Fraction(60000, 1001)}:
         raise _invalid("drop-frame timecode is unsupported on non-NTSC-DF video")
-    half_rate_50p = video_rate == 50 and rate == 25
-    if rate != video_rate and not half_rate_50p:
+    half_rate_tmcd = (
+        (video_rate == 50 and rate == 25)
+        or (video_rate == 60 and rate == 30)
+        or (video_rate == Fraction(60000, 1001) and rate == Fraction(30000, 1001))
+    )
+    if rate != video_rate and not half_rate_tmcd:
         raise _invalid("timecode rate differs from source rate")
     if frames != (rate.numerator + rate.denominator - 1) // rate.denominator:
         raise _invalid("inconsistent timecode frame count")

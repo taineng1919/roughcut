@@ -216,3 +216,53 @@ def test_ntsc_2997_drop_frame_tmcd_propagates_flag_and_rejects_non_df_rates(tmp_
     assert res_bad.status == "unsupported"
     assert res_bad.origin_ticks is None
     assert res_bad.is_drop_frame is False
+
+    # Half-rate tmcd: 59.94p video with 29.97 DF and 29.97 NDF timecode tracks (4004 ticks/count)
+    half_5994_df = tmp_path / "half_5994_df.mp4"
+    half_5994_df.write_bytes(
+        ntsc_tmcd_movie(counter=12_345, flags=1, scale=30_000, duration=1_001, frames=30)
+    )
+    res_5994_df = inspect_quicktime_source_origin(half_5994_df, RationalRate(60_000, 1_001))
+    assert res_5994_df.status == "known_origin"
+    assert res_5994_df.origin_ticks == 12_345 * 4_004
+    assert res_5994_df.is_drop_frame is True
+
+    half_5994_ndf = tmp_path / "half_5994_ndf.mp4"
+    half_5994_ndf.write_bytes(
+        ntsc_tmcd_movie(counter=54_321, flags=0, scale=30_000, duration=1_001, frames=30)
+    )
+    res_5994_ndf = inspect_quicktime_source_origin(half_5994_ndf, RationalRate(60_000, 1_001))
+    assert res_5994_ndf.status == "known_origin"
+    assert res_5994_ndf.origin_ticks == 54_321 * 4_004
+    assert res_5994_ndf.is_drop_frame is False
+
+    # Half-rate tmcd: 60p video with 30 NDF timecode track (4000 ticks/count)
+    half_60_ndf = tmp_path / "half_60_ndf.mp4"
+    half_60_ndf.write_bytes(
+        ntsc_tmcd_movie(counter=9_000, flags=0, scale=30_000, duration=1_000, frames=30)
+    )
+    res_60_ndf = inspect_quicktime_source_origin(half_60_ndf, RationalRate(60, 1))
+    assert res_60_ndf.status == "known_origin"
+    assert res_60_ndf.origin_ticks == 9_000 * 4_000
+    assert res_60_ndf.is_drop_frame is False
+
+    # Non-half-rate mismatches MUST remain fail-closed
+    for source_rate, tmcd_args in (
+        (
+            RationalRate(60, 1),
+            {"counter": 25, "flags": 0, "scale": 25_000, "duration": 1_000, "frames": 25},
+        ),
+        (
+            RationalRate(60_000, 1_001),
+            {"counter": 30, "flags": 0, "scale": 30_000, "duration": 1_000, "frames": 30},
+        ),
+        (
+            RationalRate(60, 1),
+            {"counter": 30, "flags": 1, "scale": 30_000, "duration": 1_000, "frames": 30},
+        ),
+    ):
+        mismatch_path = tmp_path / f"mismatch_{source_rate.numerator}_{tmcd_args['scale']}_{tmcd_args['flags']}.mp4"
+        mismatch_path.write_bytes(ntsc_tmcd_movie(**tmcd_args))
+        res_mismatch = inspect_quicktime_source_origin(mismatch_path, source_rate)
+        assert res_mismatch.status == "unsupported"
+        assert res_mismatch.origin_ticks is None

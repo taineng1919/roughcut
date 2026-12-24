@@ -249,19 +249,38 @@ supersedes the first corrective assumption that a connected offset should be
 validated on the parent/source-format grid. This second corrective changes
 only that representation projection; it does not alter the canonical truth.
 
-#### DaVinci Resolve Mixed-Rate FCPXML 1.10 (`target_nle="davinci_resolve"`, `frame_projection_and_audio_v5`)
+#### DaVinci Resolve Native Mixed-Rate FCPXML 1.10 (`target_nle="davinci_resolve"`, `frame_projection_and_audio_v6`)
 
-When `route="fcpxml"` and `target_nle="davinci_resolve"`, Core emits FCPXML `1.10`
-under `export_timing_policy="frame_projection_and_audio_v5"` (while keeping
-`exporter_profile="roughcut_fcpxml_1_14"` for receipt schema-1 route identity,
-and preserving `target_nle="final_cut"` FCPXML `1.14` and `fcp7_xml` on
+When `route="fcpxml"` and `target_nle="davinci_resolve"`, Core emits Resolve 21
+native-importable FCPXML `1.10` under `export_timing_policy="frame_projection_and_audio_v6"`
+(while keeping `exporter_profile="roughcut_fcpxml_1_14"` for receipt schema-1 route
+identity, and preserving `target_nle="final_cut"` FCPXML `1.14` and `fcp7_xml` on
 `frame_projection_and_audio_v4` with zero regression):
 
-- Each unique video `(width, height, nominal_frame_rate)` receives its own
-  `<format>` resource (e.g., `1001/30000s` for NTSC 29.97 fps, `1/50s` for
-  50 fps) alongside the Project sequence `<format>` (`1/25s`, etc.).
+- `<resources>` lists all `<format>` elements before `<asset>` elements. Each
+  standard landscape broadcast/UHD/DCI `(width, height, nominal_frame_rate)` uses
+  its Apple predefined `FFVideoFormat*` name (e.g., `FFVideoFormat1080p25`,
+  `FFVideoFormat3840x2160p2997`, `FFVideoFormat1080p50`), while portrait
+  (`1080x1920`) and other custom dimensions/rates emit
+  `name="FFVideoFormatRateUndefined"` with explicit `width`, `height`, and
+  `frameDuration`; `colorSpace` is omitted on DaVinci `<format>` elements.
+- `<asset>` omits `uid` and omits zero-valued `hasVideo="0"` / `hasAudio="0"` flags
+  (emitting only `hasVideo="1"` / `hasAudio="1"` when the corresponding track exists).
+- `<sequence>` sets `audioLayout="stereo"` and `audioRate="48k"` (derived from
+  `Project.audio_sample_rate`), keeping `tcStart="0s"` (`00:00:00:00`).
+- `<asset-clip>` omits `audioRole` (preserving Resolve track layout) and mutes
+  connected auxiliary clips with `<adjust-volume amount="-96dB"/>` instead of
+  `<audio-channel-source enabled="0"/>` (retaining `<note>` first per Apple
+  FCPXML 1.10 DTD).
+- Unrecorded narration placeholders (`is_placeholder=True`) are emitted natively
+  on the primary `<spine>` as `<gap name="【占位】..." offset="..." start="0s" duration="..."><marker start="0s" duration="<frameDuration>" value="【占位】..."/></gap>`,
+  omitting connected auxiliary placeholders (never `<gap lane=...>`), pruning all
+  `asset-phm_*` resources, and skipping `<destination stem>_placeholder_media/`
+  companion file publication (recording `placeholder_gap_count` on the receipt
+  so pure-placeholder Decisions remain valid).
 - Standard QuickTime `tmcd` drop-frame flags (`flags & 1` on NTSC DF rates
-  `30000/1001` and `60000/1001`) propagate onto `<asset-clip tcFormat="DF">`,
+  `30000/1001` and `60000/1001`, including half-rate `59.94p → 29.97` and
+  `60p → 30` alongside `50p → 25`) propagate onto `<asset-clip tcFormat="DF">`,
   while non-drop-frame sources emit `tcFormat="NDF"`.
 - Main timeline boundaries remain quantized once on the Project frame grid
   (`duration_ticks % project_tpf == 0`). Main and connected auxiliary clips
@@ -273,18 +292,18 @@ and preserving `target_nle="final_cut"` FCPXML `1.14` and `fcp7_xml` on
   forced to be integer multiples of `source_tpf`.
 - Connected children use exact parent-local anchor coordinates
   `offset = parent_origin + parent_start + (child_tl_in - parent_tl_in)`.
-  *(External NLE note: live DaVinci Resolve import of mixed-rate internal child
-  anchor offsets should continue to be validated on target Resolve builds beyond
-  Core synthetic XML tests.)*
 - Legacy `target_nle="davinci_resolve"` FCPXML receipts written under
-  `frame_projection_and_audio_v4` (without `fcpxml_version`) remain idempotently
-  readable when `path_rewrite` is omitted.
+  `frame_projection_and_audio_v5` (with or without `path_rewrite` / `placeholder_media`)
+  and `frame_projection_and_audio_v4` (without `fcpxml_version` / `path_rewrite`,
+  with or without `placeholder_media`) remain idempotently readable and retain
+  companion file validation on legacy `receipt.placeholder_media`.
 - Optional `path_rewrite` (`{"from_prefix", "to_prefix"}`) rewrites original
   `SourceAsset` media URIs on exact OS-style path component boundaries
   (`PurePosixPath` / `PureWindowsPath` including Windows drive and UNC targets)
-  to RFC 8089 `file://` URIs. Narration placeholder companion clips
-  (`is_placeholder=True`) are never rewritten so XML references stay consistent
-  with local companion publication and `receipt.placeholder_media[].locator_hash`.
+  to RFC 8089 `file://` URIs. For Final Cut 1.14 and FCP7 XML, narration
+  placeholder companion clips (`is_placeholder=True`) are never rewritten so XML
+  references stay consistent with local companion publication and
+  `receipt.placeholder_media[].locator_hash`.
 
 ### 3.2 FCP7 XML / xmeml v5
 

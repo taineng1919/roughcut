@@ -2397,6 +2397,7 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, object] | None:
                         _string_argument(arguments, "action_id"),
                         action,
                         _object_argument(arguments, "input"),
+                        background_alignment=(action == "adopt_roughcut"),
                     )
                     payload = _workflow_result_payload(workflow_result)
             else:

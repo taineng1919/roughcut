@@ -268,6 +268,7 @@ class NleHandoffClip:
     source_timecode_origin_ticks: int = 0
     source_timecode_is_drop_frame: bool = False
     is_placeholder: bool = False
+    placeholder_display_text: str | None = None
     source_video_duration_ticks: int | None = None
     source_audio_channels: int | None = None
     alignment_residual_ticks: int = 0
@@ -294,6 +295,8 @@ class NleHandoffClip:
             raise _error("nle_export_integrity_error", "rejected an invalid clip source_timecode_is_drop_frame")
         if not isinstance(self.is_placeholder, bool):
             raise _error("nle_export_integrity_error", "rejected an invalid clip is_placeholder")
+        if self.placeholder_display_text is not None:
+            _string(self.placeholder_display_text, field="clip placeholder_display_text")
         _integer(self.alignment_residual_ticks, field="clip alignment_residual_ticks")
         _string(self.source_display_name, field="clip source_display_name")
         for name, value in (
@@ -732,6 +735,7 @@ class NleExportReceipt:
     output_bytes: int
     created_at: str
     placeholder_media: tuple[NlePlaceholderMediaBinding, ...] = ()
+    placeholder_gap_count: int = 0
 
     def __post_init__(self) -> None:
         if self.schema_version != NLE_EXPORT_SCHEMA_VERSION:
@@ -755,7 +759,8 @@ class NleExportReceipt:
             raise _error("nle_export_integrity_error", "rejected a route/profile mismatch")
         if not Path(self.destination).is_absolute():
             raise _error("nle_export_integrity_error", "rejected a non-absolute destination")
-        if not self.source_snapshots and not self.placeholder_media:
+        _integer(self.placeholder_gap_count, field="receipt placeholder_gap_count", minimum=0)
+        if not self.source_snapshots and not self.placeholder_media and self.placeholder_gap_count == 0:
             raise _error(
                 "nle_export_integrity_error", "rejected a receipt without source snapshots"
             )
@@ -808,6 +813,8 @@ class NleExportReceipt:
             payload["placeholder_media"] = [
                 binding.to_dict() for binding in self.placeholder_media
             ]
+        if self.placeholder_gap_count > 0:
+            payload["placeholder_gap_count"] = self.placeholder_gap_count
         return payload
 
     @classmethod
@@ -835,7 +842,10 @@ class NleExportReceipt:
             "created_at",
         }
         legacy_fields = fields
-        if set(data) not in (legacy_fields, legacy_fields | {"placeholder_media"}):
+        optional_fields = {"placeholder_media", "placeholder_gap_count"}
+        if not legacy_fields.issubset(data) or not set(data).issubset(
+            legacy_fields | optional_fields
+        ):
             raise _error("nle_export_integrity_error", "rejected receipt fields")
         snapshots = data["source_snapshots"]
         if not isinstance(snapshots, list):
@@ -845,6 +855,13 @@ class NleExportReceipt:
             raise _error(
                 "nle_export_integrity_error",
                 "rejected receipt placeholder media bindings",
+            )
+        placeholder_gap_count = data.get("placeholder_gap_count", 0)
+        if "placeholder_gap_count" in data:
+            _integer(
+                placeholder_gap_count,
+                field="receipt placeholder_gap_count",
+                minimum=1,
             )
         return cls(
             schema_version=_integer(data["schema_version"], field="receipt schema_version"),
@@ -883,6 +900,7 @@ class NleExportReceipt:
             placeholder_media=tuple(
                 NlePlaceholderMediaBinding.from_dict(item) for item in placeholder_media
             ),
+            placeholder_gap_count=placeholder_gap_count,
         )
 
 

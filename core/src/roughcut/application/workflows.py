@@ -3578,6 +3578,8 @@ def workflow_action(
     action_id: str,
     action: str,
     input: object,
+    *,
+    background_alignment: bool = False,
 ) -> WorkflowFacadeResult:
     parsed = parse_workflow_action_input(action, input)
     try:
@@ -3656,10 +3658,14 @@ def workflow_action(
             receipt = _publish_prepared(project_path, store, action, prepared)
     if action == "adopt_roughcut":
         from roughcut.application.multicam_continuation import (
+            launch_multicam_alignment_continuation,
             run_multicam_alignment_continuation,
         )
 
-        run_multicam_alignment_continuation(project_path, run_id)
+        if background_alignment:
+            launch_multicam_alignment_continuation(project_path, run_id)
+        else:
+            run_multicam_alignment_continuation(project_path, run_id)
     status_internal = _status_internal(project_path, run_id)
     return WorkflowFacadeResult(
         status_internal["workflow_run_model"],

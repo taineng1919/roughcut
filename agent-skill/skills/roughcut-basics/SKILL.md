@@ -44,8 +44,8 @@ refs, schemas, action names and artifact names out of normal user guidance.
    时，才说明可以复用哪些结果。代理不是默认动作；先尝试原素材播放，只有
    格式不支持、seek 失败或实际卡顿时才单独建议代理，不因 4K 或 1080p 自动生成代理。
    已有代理、转录或人物对应时才直接复用，并只说明本次不会重跑的已验证结果。
-6. 路径收集与 Agent 估算可以是两轮自然对话，但把精确候选、用户确认的元数据、画面预设、ASR
-   范围、耗时范围和磁盘估算合并为一次 `📌 需要你确认：确认这些素材并开始准备`。如果当前 scope 含有
+6. 路径收集与 Agent 估算可以是两轮自然对话，但把精确候选、用户确认的元数据、自动推导的默认粗剪画布预设、ASR
+   范围、耗时范围和磁盘估算合并为一次 `📌 需要你确认：确认这些素材并开始准备`。其中粗剪画布预设（`landscape_1080p` / `portrait_1080p`）按主素材横竖屏方向自动选定并在摘要中顺带一行注明即可，**不再单独反复打断用户确认分辨率**（仅横竖屏混放或用户主动提出竖屏输出时确认）；并明确说明：**该预设仅用于粗剪工程默认画布，后续走可编辑 NLE 交接工程（FCPXML / FCP7 XML）时会完整保留 4K 及各源素材原生分辨率，精剪阶段可无损自由切换任意常规或非常规画幅。**如果当前 scope 含有
    `asr:cloud` Source，这同一个确认摘要必须同时明确披露：**标记为方言/在线转录的素材会将处理后的音频发送到阿里云 Qwen
    进行在线转录，会产生网络传输、第三方云处理和相应费用。** 该披露必须在任何上传之前出现；不新增逐文件
    二次 Cloud 确认，也不新增第二套 Cloud 授权状态。若旧 scope 的批准是在 Source 还没有 `asr:cloud` 标记时
@@ -223,8 +223,8 @@ scope reapproval 语义；scope 修正仍须先说明错误范围及影响、取
    `health` 只做快速 core 检查，不能替代组件诊断。已有项目调用 `project_open`，读取 Project revision、当前输出设置、
    现有 Source 和活动 Edit 状态；保留本次读取的 revision。只有 `project_open` 实际发现
    并校验既有 artifact 时，才可复用既有代理或 ASR。新项目不要先调用 `project_create`。
-2. 用宿主的已有本地文件能力建立候选清单（含各源素材标称帧率预检）。用户确认精确素材清单和 `output_preset` 后，
-   结合源素材标称帧率一并确认 `frame_rate`（仅可为 `25` 或 `50`，全 50fps 素材应在现有同一确认摘要中披露并显式传 `frame_rate: 50`，避免静默落默认 25fps；不新增确认门），新项目才调用 `project_create` 并 readback；`output_preset` 只可为
+2. 用宿主的已有本地文件能力建立候选清单（含各源素材标称帧率与横竖屏方向预检）。用户确认精确素材清单后，
+   按主素材横竖屏方向自动选用对应的 `output_preset`（`landscape_1080p` 或 `portrait_1080p`，在现有同一确认摘要中顺带说明其仅作粗剪画布默认、NLE 交接完整保留 4K/原生分辨率；仅横竖屏混放或用户指定竖屏时确认），并结合源素材标称帧率一并确认 `frame_rate`（仅可为 `25` 或 `50`，全 50fps 素材应在现有同一确认摘要中披露并显式传 `frame_rate: 50`，避免静默落默认 25fps；不新增确认门），新项目才调用 `project_create` 并 readback；`output_preset` 只可为
    `landscape_1080p` 或 `portrait_1080p`。已有项目只回读当前 Project settings，不询问
    或尝试更改画面预设或帧率。若用户交来 `prepare-roughcut` 产出的 `material_index.json`，必须完整消费其 `derived_roughcut_handoff`（同时导入 `main_asr_assets` 与 `aux_sync_assets`，保留 `legacy_notes_unverified` / `confirmation != "user_explicit"` / `many_to_many_sync_groups` 的同门复核规则，绝不只消费主轨而丢弃副轨配对）。新 Project 必须对本次确认进入 Project 的全部媒体逐一完成导入，一条不能漏；已有 Project
    只逐一核对本轮确认媒体是否已有且 exact match，缺失才调用 `source_add`，不匹配则停止并报告，不改绑到别的 Source。

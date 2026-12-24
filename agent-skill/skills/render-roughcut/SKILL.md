@@ -144,13 +144,13 @@ Adopted Decision、原始素材摘要和（多机位时）由 Core 投影出的 
 固定调用字段为：`project_path`、`run_id`、新的 `action_id`、`edit_version_id`、
 `expected_revision`、`route`（`fcpxml` 或 `fcp7_xml`）、`destination` 和
 `alignment_artifact_id`（单机位必须是 `null`；多机位必须是当前 Core 绑定的 `workflow_status.multicam_alignment.alignment_ref.alignment_id`，要求 `status` 为可交付的 `succeeded` 或 `partial`）。
-`fcpxml` 固定生成 `roughcut_fcpxml_1_14`，`fcp7_xml` 固定生成
-`roughcut_fcp7_xml_xmeml_v5`。确认目标剪辑软件并把它与路线一同列入批准摘要：
-- **Final Cut Pro**：走 `fcpxml`，传 `target_nle: "final_cut"` 或省略（沿用 Final Cut 零源起点策略）；
-- **DaVinci Resolve（达芬奇）**：走 `fcp7_xml`（或 `fcpxml`），传 `target_nle: "davinci_resolve"`（CLI `--target-nle davinci_resolve`），由 Core 读取 Sony RTMD 内嵌时码；
+`fcpxml` 固定生成 `roughcut_fcpxml_1_14`（Final Cut Pro 输出 FCPXML 1.14；DaVinci Resolve 原生输出 Resolve 21 兼容 FCPXML 1.10），`fcp7_xml` 固定生成
+`roughcut_fcp7_xml_xmeml_v5`。确认目标剪辑软件并把它与路线一同列入批准摘要（若已加载可选个人偏好配置中的默认 NLE 或 `path_rewrite` 预设，可在摘要中直接作为默认建议列出）：
+- **DaVinci Resolve（达芬奇）**：**优先走 `fcpxml` 并传 `target_nle: "davinci_resolve"`**（CLI `--target-nle davinci_resolve`），原生直出 Resolve 21 可直接导入的 FCPXML 1.10（标准 `FFVideoFormat*` / 竖屏自定义格式、`audioLayout="stereo"`/`audioRate`、`-96dB` 副轨静音、未录解说直出原生 `<gap>+<marker>` 占位无伴生 MP4、Sony RTMD 与 Drop-Frame 源时码，**单帧率与 25/29.97/50/59.94 混帧率通用**）；同帧率传统场景也保留 `fcp7_xml` + `target_nle: "davinci_resolve"` 作为备选；跨机器打开工程时可附加可选 `path_rewrite`（`{"from_prefix": "...", "to_prefix": "..."}`）无损改写原素材前缀路径；
+- **Final Cut Pro**：走 `fcpxml`，传 `target_nle: "final_cut"` 或省略（输出 FCPXML 1.14，沿用 Final Cut 零源起点策略）；
 - **Adobe Premiere Pro（PR）**：原生支持标准 FCP7 XML（`xmeml v5`），走 `fcp7_xml` 并**省略 `target_nle`** 以沿用默认源时码策略（不需要私有 `.prproj`）；
 - **剪映（CapCut）**：无公开可编辑工程格式，仅支持交付成片 MP4 或经 PR / 达芬奇中转。
-切换目标软件或 `target_nle` 时必须使用新的 action ID 和新的输出路径。
+切换目标软件、`target_nle` 或 `path_rewrite` 时必须使用新的 action ID 和新的输出路径。
 
 调用前先用 `workflow_status`/`decision_read` 取得当前 exact subject；多机位时必须调用只读
 `alignment_read(project_path, alignment_ref.alignment_id, edit_version_id=<当前 adopted Decision ID>)`，

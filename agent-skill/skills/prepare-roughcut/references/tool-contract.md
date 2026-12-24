@@ -55,11 +55,19 @@ that cannot be verified for projected 25p/50p FCP7 or same-rate 50p uses
 `nle_export_source_audio_channels_unknown`. The file formats and required
 request arguments remain the same, while `approve_nle_export` adds optional
 `target_nle` (`final_cut` default or `davinci_resolve`; Premiere Pro uses
-`fcp7_xml` and omits `target_nle` to keep the default source timecode policy).
-The request hash binds the new timing (`frame_projection_and_audio_v4`) and
-organization policies, and exact historic approvals (`v3`/`v2`/`v1`/legacy)
-remain readable against their original output without re-serialization. New
-serialization uses a new action and destination.
+`fcp7_xml` and omits `target_nle` to keep the default source timecode policy)
+and optional `path_rewrite` (`{"from_prefix": "...", "to_prefix": "..."}`) for
+cross-machine original-source URI prefix remapping.
+For `route="fcpxml"` and `target_nle="davinci_resolve"`, Core emits Resolve 21
+native FCPXML `1.10` under `frame_projection_and_audio_v6` (standard Apple
+`FFVideoFormat*` names with `FFVideoFormatRateUndefined` for portrait/custom
+frames, `audioLayout="stereo"` / `audioRate`, `-96dB` auxiliary muting, native
+`<gap>+<marker>` narration placeholders without companion MP4 publication, and
+mixed-rate 25/29.97/50/59.94 fps support). Final Cut Pro (`target_nle="final_cut"`,
+FCPXML `1.14`) and Premiere Pro (`fcp7_xml`, xmeml v5) retain
+`frame_projection_and_audio_v4` with zero regression. Exact historic approvals
+(`v5`/`v4`/`v3`/`v2`/`v1`/legacy) remain readable against their original output
+without re-serialization. New serialization uses a new action and destination.
 
 Tool schema 32 historically retained every schema-31
 entry byte-for-byte and adds exactly three closed Qwen credential tool entries:
@@ -344,7 +352,7 @@ roughcut qwen-credential-clear --json
 roughcut workflow-start --project <path> --run-id <id> --ordered-source-ids-json <ordered-string-array> --json
 roughcut workflow-status --project <path> [--run-id <id>] --json
 roughcut media-operation-status --project <path> --operation-id <id> --json
-roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --edit-version-id <id> --expected-revision <revision> --route <fcpxml|fcp7_xml> --destination <path> [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] --json
+roughcut approve-nle-export --project <path> --run-id <id> --action-id <id> --edit-version-id <id> --expected-revision <revision> --route <fcpxml|fcp7_xml> --destination <path> [--alignment-artifact-id <id>] [--target-nle <final_cut|davinci_resolve>] [--path-rewrite-json <object>] --json
 roughcut workflow-action --project <path> --run-id <id> --action-id <id> --action <approve_scope|confirm_brief|submit_outline|approve_outline|submit_draft|approve_draft|return_to_draft|adopt_roughcut|approve_export> --input-json <closed-action-object> --json
 roughcut workflow-cancel --project <path> --run-id <id> --action-id <id> --json
 roughcut fake-project-roundtrip --project-name <name> --json
@@ -415,13 +423,19 @@ does not calculate hashes or supply a runtime/exporter override.
 
 The input is closed and contains `project_path`, `run_id`, `action_id`,
 `edit_version_id`, `expected_revision`, `route`, `destination` and
-`alignment_artifact_id` (string or null), plus optional `target_nle`. The default
+`alignment_artifact_id` (string or null), plus optional `target_nle` and
+optional `path_rewrite` (`{"from_prefix": "...", "to_prefix": "..."}`). The default
 `final_cut` keeps zero origin for supported Sony RTMD sources without standard tmcd.
 `davinci_resolve` uses the verified embedded Sony RTMD source timecode in either
-format. Changing the target requires a fresh action ID and output path. The
-DaVinci source-origin policy is included in request identity.
-`fcpxml` always means FCPXML 1.14 and
-`fcp7_xml` always means FCP7 XML/xmeml v5. A single-camera call must pass null;
+format, and on `route="fcpxml"` emits Resolve 21 native FCPXML `1.10`
+(`frame_projection_and_audio_v6`, supporting single-rate and mixed-rate timelines
+and native `<gap>+<marker>` narration placeholders with no companion MP4 directory).
+Changing the target or `path_rewrite` requires a fresh action ID and output path.
+The DaVinci source-origin policy is included in request identity.
+The stable exporter profile stays `roughcut_fcpxml_1_14` for `fcpxml` (emitting
+FCPXML `1.14` for `final_cut` and FCPXML `1.10` for `davinci_resolve`) and
+`roughcut_fcp7_xml_xmeml_v5` for `fcp7_xml` (Premiere Pro uses `fcp7_xml` and
+omits `target_nle`). A single-camera call must pass null;
 a multicam call must pass the exact current Alignment ID. Current source
 snapshots and the exact Decision/Alignment identity are bound into the Core
 request hash and immutable handoff receipt, so changing a Decision, source,
@@ -517,8 +531,8 @@ The exposed tools are:
 - `workflow_status` with `{ "project_path": "path", "run_id": "optional id" }`.
 - `media_operation_status` with `{ "project_path": "path", "operation_id": "id" }`.
 - `alignment_read` with `{ "project_path": "path", "alignment_id": "id", "edit_version_id": "optional id" }` (CLI `alignment-read --project <path> --alignment-id <id> [--edit-version-id <id>] --json`). Pure read-only readback of one exact persisted Multicam Alignment artifact (`project_revision`, closed `alignment_ref`, `alignment`, and optional Decision-projected `decision_coverage` including empty tracks and gaps); returns `alignment_not_found`, `alignment_decision_not_found`, or `alignment_integrity_error` on missing/corrupt inputs.
-- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam. Set optional `target_nle: "davinci_resolve"` for DaVinci Resolve or `"final_cut"` for Final Cut Pro; Premiere Pro uses `fcp7_xml` and omits `target_nle` to keep the default source timecode policy.
-- `workflow_action` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "action": "one frozen business action", "input": { "...": "the action-specific closed input" } }`.
+- `approve_nle_export` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "edit_version_id": "id", "expected_revision": 1, "route": "fcpxml|fcp7_xml", "destination": "path", "alignment_artifact_id": "id or null" }`. The route fixes the profile to `roughcut_fcpxml_1_14` or `roughcut_fcp7_xml_xmeml_v5`; the nullable Alignment field must be null for single-camera and an exact current deliverable ID for multicam. Set optional `target_nle: "davinci_resolve"` for DaVinci Resolve (prefer `route: "fcpxml"` for Resolve 21 native FCPXML 1.10, single-rate & mixed-rate) or `"final_cut"` for Final Cut Pro (`route: "fcpxml"`, FCPXML 1.14); Premiere Pro uses `fcp7_xml` and omits `target_nle` to keep the default source timecode policy. Optional `path_rewrite: { "from_prefix": "abs_src_prefix", "to_prefix": "abs_dst_prefix" }` remaps original source URIs across machines.
+- `workflow_action` with `{ "project_path": "path", "run_id": "id", "action_id": "id", "action": "one frozen business action", "input": { "...": "the action-specific closed input" } }`. For multicam projects, `action: "adopt_roughcut"` launches the post-adopt audio alignment continuation asynchronously in a detached background worker and returns promptly with `status.multicam_alignment` (typically `running` or already terminal for tiny projects) so MCP/CLI callers do not hit client timeouts or `Server busy`; track progress via `workflow_status` or `media_operation_status`.
 - `workflow_cancel` with `{ "project_path": "path", "run_id": "id", "action_id": "id" }`.
 - `fake_project_roundtrip` with `{ "project_name": "non-empty string" }`.
 - `project_create` with `{ "project_path": "path", "name": "non-empty string", "output_preset": "optional landscape_1080p|portrait_1080p", "frame_rate": "optional 25|50" }`. Omitting `output_preset` keeps the 1920×1080 landscape default, and omitting `frame_rate` keeps 25 fps (48 kHz audio); `portrait_1080p` creates 1080×1920 with the selected frame rate and audio rate.

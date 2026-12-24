@@ -195,8 +195,19 @@ def test_script_roughcut_open_source_sanitization_and_contracts() -> None:
         assert phrase in create_skill_md
 
     perception = (SKILL_DIR / "references" / "scene-perception.md").read_text(encoding="utf-8")
-    for phrase in ("多机位联合可用性", "--aux", "--aux-start", "manifest_path", "L1", "L2", "L3"):
+    for phrase in (
+        "多机位联合可用性",
+        "--aux",
+        "--aux-start",
+        "manifest_path",
+        "L1",
+        "L2",
+        "L3",
+        "依赖画面成立的无声反应与关键道具动作核验（不受采访跳过豁免）",
+    ):
         assert phrase in perception
+    assert "作为同期声成立前提或关键情绪/动作推进节点的无声反应" in checklist
+    assert "无声反应与关键动作防脑补红线" in editorial
 
     bridge = (SKILL_DIR / "references" / "roughcut-bridge.md").read_text(encoding="utf-8")
     for phrase in (

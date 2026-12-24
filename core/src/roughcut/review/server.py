@@ -2835,6 +2835,7 @@ def _handler_factory(
                     action_id,
                     action,
                     action_input,
+                    background_alignment=(action == "adopt_roughcut"),
                 )
 
         def _repeat_workflow_action(
@@ -2860,6 +2861,7 @@ def _handler_factory(
                     action_id,
                     action,
                     action_input,
+                    background_alignment=(action == "adopt_roughcut"),
                 )
 
         def _closed_workflow_block(
