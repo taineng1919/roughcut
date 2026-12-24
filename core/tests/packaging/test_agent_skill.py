@@ -70,8 +70,10 @@ def test_validator_delivers_handoff_script_without_cache_files(tmp_path: Path) -
     assert generated.returncode == 0, generated.stderr
     for rel_parts in (
         ("handoff-roughcut", "scripts", "roughcut_handoff.py"),
+        ("roughcut", "references", "profile.example.json"),
         ("prepare-roughcut", "scripts", "material_notes_bridge.py"),
         ("prepare-roughcut", "assets", "material-notes.html"),
+        ("prepare-roughcut", "references", "video-perception-guide.md"),
         ("script-roughcut", "scripts", "prep_scene_media.py"),
         ("script-roughcut", "scripts", "render_review_page.py"),
         ("script-roughcut", "scripts", "serve_review.py"),

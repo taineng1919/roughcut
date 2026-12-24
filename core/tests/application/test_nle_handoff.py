@@ -2471,6 +2471,7 @@ def test_davinci_legacy_v4_fcpxml_receipt_reads_back_and_rejects_added_path_rewr
     from roughcut.application.nle_handoff import (
         NLE_EXPORT_TIMING_POLICY,
         NLE_EXPORT_TIMING_POLICY_V5,
+        NLE_EXPORT_TIMING_POLICY_V6,
         prepare_nle_export,
     )
     from roughcut.domain.nle_handoff import nle_export_request_hash
@@ -2520,17 +2521,37 @@ def test_davinci_legacy_v4_fcpxml_receipt_reads_back_and_rejects_added_path_rewr
         alignment_artifact_id=None,
         target_nle="davinci_resolve",
     )
-    assert prepared.request["export_timing_policy"] == NLE_EXPORT_TIMING_POLICY_V5
+    assert prepared.request["export_timing_policy"] == NLE_EXPORT_TIMING_POLICY_V6
     assert prepared.request["fcpxml_version"] == "1.10"
     legacy_v4_req = dict(prepared.request)
     legacy_v4_req.pop("fcpxml_version")
     legacy_v4_req["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY
     legacy_v4_hash = nle_export_request_hash(legacy_v4_req)
 
+    legacy_v5_req = dict(prepared.request)
+    legacy_v5_req["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY_V5
+    legacy_v5_hash = nle_export_request_hash(legacy_v5_req)
+
     from roughcut.domain.workflow import canonical_json_v1
 
     receipt_path = root / "exports" / "handoffs" / "receipts" / "nle_davinci_v4_legacy.json"
     receipt_payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt_payload["request_hash"] = legacy_v5_hash
+    receipt_path.write_bytes(canonical_json_v1(receipt_payload) + b"\n")
+    replay_v5 = approve_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_davinci_v4_legacy",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    assert replay_v5.readback is True
+    assert replay_v5.receipt.request_hash == legacy_v5_hash
+
     receipt_payload["request_hash"] = legacy_v4_hash
     receipt_path.write_bytes(canonical_json_v1(receipt_payload) + b"\n")
 
@@ -2679,7 +2700,17 @@ def test_approve_nle_export_path_rewrite_preserves_placeholder_companion_uri(
 
     # Broad prefix covering BOTH source media and companion directory
     rewrite = NlePathRewrite(str(tmp_path), "/Volumes/EditSSD")
-    fcpxml_root = ET.fromstring(
+    # 1) Final Cut FCPXML 1.14 keeps companion placeholder URI unrewritten
+    fcp_root = ET.fromstring(write_fcpxml(timeline, path_rewrite=rewrite))
+    fcp_assets = {
+        el.attrib["uid"]: el.find("media-rep").attrib["src"]  # type: ignore[union-attr]
+        for el in fcp_root.findall("./resources/asset")
+    }
+    assert fcp_assets[source.source_id].startswith("file:///Volumes/EditSSD/")
+    assert fcp_assets[ph_media.media_id] == delivered_ph.as_uri()
+
+    # 2) DaVinci Resolve FCPXML 1.10 rewrites real source & emits native <gap>+<marker> (zero phm_* asset)
+    davinci_root = ET.fromstring(
         write_fcpxml(
             timeline,
             fcpxml_version=FCPXML_DAVINCI_VERSION,
@@ -2687,14 +2718,18 @@ def test_approve_nle_export_path_rewrite_preserves_placeholder_companion_uri(
             path_rewrite=rewrite,
         )
     )
-    assets = {
-        el.attrib["uid"]: el.find("media-rep").attrib["src"]  # type: ignore[union-attr]
-        for el in fcpxml_root.findall("./resources/asset")
+    davinci_assets = {
+        el.attrib["id"]: el.find("media-rep").attrib["src"]  # type: ignore[union-attr]
+        for el in davinci_root.findall("./resources/asset")
     }
-    assert assets[source.source_id].startswith("file:///Volumes/EditSSD/")
-    assert assets[ph_media.media_id] == delivered_ph.as_uri()
+    assert list(davinci_assets) == [f"asset-{source.source_id}"]
+    assert davinci_assets[f"asset-{source.source_id}"].startswith("file:///Volumes/EditSSD/")
+    davinci_gaps = davinci_root.findall("./library/event/project/sequence/spine/gap")
+    assert len(davinci_gaps) == 1
+    assert davinci_gaps[0].attrib["name"] == "【占位】解说占位"
+    assert davinci_gaps[0].find("./marker") is not None
 
-    # Same SourceAsset-only companion isolation in FCP7 XML
+    # 3) Same SourceAsset-only companion isolation in FCP7 XML
     fcp7_root = ET.fromstring(write_fcp7_xml(timeline, path_rewrite=rewrite))
     pathurls = {
         file_el.attrib["id"]: file_el.findtext("pathurl")
@@ -2703,6 +2738,218 @@ def test_approve_nle_export_path_rewrite_preserves_placeholder_companion_uri(
     }
     assert (pathurls[f"file-{source.source_id}"] or "").startswith("file:///Volumes/EditSSD/")
     assert pathurls[f"file-{ph_media.media_id}"] == delivered_ph.as_uri()
+
+
+def test_davinci_fcpxml_native_placeholder_gaps_skip_companion_and_replay_v4_v5_placeholders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import xml.etree.ElementTree as ET
+
+    from roughcut.application.nle_handoff import (
+        NLE_EXPORT_TIMING_POLICY,
+        NLE_EXPORT_TIMING_POLICY_V5,
+        prepare_nle_export,
+    )
+    from roughcut.domain.edit import NarrationPlaceholderClip
+    from roughcut.domain.narration_placeholder import (
+        NARRATION_PLACEHOLDER_GENERATOR,
+        NARRATION_PLACEHOLDER_LABEL,
+        NarrationPlaceholderMedia,
+    )
+    from roughcut.domain.nle_handoff import (
+        NlePlaceholderMediaBinding,
+        nle_export_request_hash,
+        placeholder_companion_directory,
+    )
+    from roughcut.domain.workflow import canonical_json_v1, canonical_sha256_v1
+
+    verified_probe = MediaProbe(
+        duration_ticks=600_000,
+        container_start_ticks=0,
+        first_content_ticks=0,
+        video_codec="h264",
+        width=1920,
+        height=1080,
+        nominal_frame_rate={"numerator": 25, "denominator": 1},
+        is_vfr=False,
+        audio_codec="aac",
+        audio_sample_rate=48_000,
+        rotation_degrees=0,
+        video_duration_ticks=600_000,
+        audio_channels=2,
+    )
+    root, edit_version_id, revision = _prepare_single_export(tmp_path, source_probe=verified_probe)
+    ph_bytes = b"synthetic-placeholder-mp4-bytes"
+    ph_sha = hashlib.sha256(ph_bytes).hexdigest()
+    ph_dir = root / "generated" / "narration-placeholder"
+    ph_dir.mkdir(parents=True)
+    ph_file = ph_dir / "phm_gaptest_01.mp4"
+    ph_file.write_bytes(ph_bytes)
+    ph_media = NarrationPlaceholderMedia(
+        media_id="phm_gaptest_01",
+        media_version=1,
+        label=NARRATION_PLACEHOLDER_LABEL,
+        generator=NARRATION_PLACEHOLDER_GENERATOR,
+        video_frames=25,
+        font_path="/System/Library/Fonts/PingFang.ttc",
+        content_sha256=ph_sha,
+        fingerprint=SourceFingerprint(len(ph_bytes), 1, ph_sha),
+        probe=MediaProbe(
+            duration_ticks=120_000,
+            container_start_ticks=0,
+            first_content_ticks=0,
+            video_codec="h264",
+            width=1920,
+            height=1080,
+            nominal_frame_rate={"numerator": 25, "denominator": 1},
+            is_vfr=False,
+            audio_codec="aac",
+            audio_sample_rate=48_000,
+            rotation_degrees=0,
+            video_duration_ticks=120_000,
+            audio_channels=2,
+        ),
+        created_at="2026-10-16T00:00:00.000000Z",
+    )
+    monkeypatch.setattr(nle_handoff, "ensure_narration_placeholder_media", lambda *a, **k: ph_media)
+
+    # Convert the active Decision to 100% pure narration placeholder (zero real source clips!)
+    edit_path = root / "edits" / f"{edit_version_id}.json"
+    edit_data = json.loads(edit_path.read_text(encoding="utf-8"))
+    ph_clip = NarrationPlaceholderClip(
+        clip_id="clip_ph_only",
+        narration_block_id="blk_narr_only",
+        media_version=ph_media.media_version,
+        media_id=ph_media.media_id,
+        media_frames=ph_media.video_frames,
+        source_in_ticks=0,
+        source_out_ticks=120_000,
+        reason="解说待配音",
+        display_text="纯解说占位段落",
+    )
+    edit_data["proposal_snapshot"]["clips"] = [ph_clip.to_dict()]
+    edit_data["proposal_snapshot"]["total_duration_ticks"] = 120_000
+    edit_bytes = canonical_json_v1(edit_data) + b"\n"
+    edit_path.write_bytes(edit_bytes)
+    edit_file_sha = hashlib.sha256(edit_bytes).hexdigest()
+
+    # Re-sign Decision content hash in workflow run & approval chain
+    from roughcut.application.workflows import _artifact_hash
+    from roughcut.domain.edit import EditDecision
+
+    decision_obj = EditDecision.from_dict(edit_data)
+    new_hash = _artifact_hash("decision", decision_obj)
+    run_path = root / "workflow" / "runs" / "wfr_test.json"
+    run_data = json.loads(run_path.read_text(encoding="utf-8"))
+    old_hash = run_data["artifact_refs"]["decision"]["content_hash"]
+    for json_file in (root / "workflow").rglob("*.json"):
+        raw = json_file.read_text(encoding="utf-8")
+        if old_hash in raw:
+            json_file.write_text(raw.replace(old_hash, new_hash), encoding="utf-8")
+    # Re-hash approval & receipt refs inside run_data
+    for appr_file in (root / "workflow" / "approvals").glob("*.json"):
+        appr_obj = json.loads(appr_file.read_text(encoding="utf-8"))
+        appr_file.write_bytes(canonical_json_v1(appr_obj) + b"\n")
+        appr_hash = canonical_sha256_v1(appr_obj)
+        run_data = json.loads(run_path.read_text(encoding="utf-8"))
+        for ref in run_data["approval_refs"].values():
+            if ref and ref["approval_id"] == appr_obj["approval_id"]:
+                ref["record_hash"] = appr_hash
+        run_path.write_bytes(canonical_json_v1(run_data) + b"\n")
+    for rec_file in (root / "workflow" / "receipts").glob("*.json"):
+        rec_obj = json.loads(rec_file.read_text(encoding="utf-8"))
+        if rec_obj["action"] == "adopt_roughcut":
+            rec_obj["mutation"]["content_hash"] = new_hash
+            for output_ref in rec_obj.get("output_refs", []):
+                if output_ref.get("relative_path") == f"edits/{edit_version_id}.json":
+                    output_ref["content_hash"] = edit_file_sha
+            rec_file.write_bytes(canonical_json_v1(rec_obj) + b"\n")
+            run_data = json.loads(run_path.read_text(encoding="utf-8"))
+            if run_data.get("last_receipt_ref", {}).get("action_id") == rec_obj["action_id"]:
+                run_data["last_receipt_ref"]["receipt_hash"] = canonical_sha256_v1(rec_obj)
+            run_path.write_bytes(canonical_json_v1(run_data) + b"\n")
+
+    # 1) Pure-placeholder DaVinci FCPXML 1.10 export succeeds with ZERO companion dir & gap_count=1
+    dest = tmp_path / "pure_placeholder_resolve.fcpxml"
+    outcome = approve_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_pure_ph_resolve",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    assert outcome.readback is False
+    assert outcome.receipt.source_snapshots == ()
+    assert outcome.receipt.placeholder_media == ()
+    assert outcome.receipt.placeholder_gap_count == 1
+    assert not placeholder_companion_directory(dest).exists()
+    xml_doc = ET.fromstring(dest.read_bytes())
+    assert xml_doc.findall("./resources/asset") == []
+    gaps = xml_doc.findall("./library/event/project/sequence/spine/gap")
+    assert len(gaps) == 1 and gaps[0].attrib["name"] == "【占位】纯解说占位段落"
+
+    # 2) Simulate legacy v5 and legacy v4 DaVinci receipts that DID carry placeholder_media + companion file
+    companion = placeholder_companion_directory(dest)
+    companion.mkdir()
+    delivered_companion = companion / f"{ph_media.media_id}.mp4"
+    delivered_companion.write_bytes(ph_bytes)
+    legacy_binding = NlePlaceholderMediaBinding(
+        media_id=ph_media.media_id,
+        media_version=ph_media.media_version,
+        content_sha256=ph_sha,
+        locator_hash=canonical_sha256_v1({"locator": str(delivered_companion)}),
+        duration_ticks=ph_media.probe.duration_ticks,
+    )
+    prepared = prepare_nle_export(
+        root,
+        run_id="wfr_test",
+        action_id="nle_pure_ph_resolve",
+        edit_version_id=edit_version_id,
+        expected_revision=revision,
+        route="fcpxml",
+        destination=dest,
+        alignment_artifact_id=None,
+        target_nle="davinci_resolve",
+    )
+    legacy_v5_req = dict(prepared.request)
+    legacy_v5_req.pop("placeholder_gaps")
+    legacy_v5_req["placeholder_media"] = [legacy_binding.to_dict()]
+    legacy_v5_req["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY_V5
+    legacy_v5_hash = nle_export_request_hash(legacy_v5_req)
+
+    legacy_v4_req = dict(legacy_v5_req)
+    legacy_v4_req.pop("fcpxml_version")
+    legacy_v4_req["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY
+    legacy_v4_hash = nle_export_request_hash(legacy_v4_req)
+
+    receipt_path = root / "exports" / "handoffs" / "receipts" / "nle_pure_ph_resolve.json"
+    for expected_hash in (legacy_v5_hash, legacy_v4_hash):
+        rec_payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+        rec_payload.pop("placeholder_gap_count", None)
+        rec_payload["placeholder_media"] = [legacy_binding.to_dict()]
+        rec_payload["request_hash"] = expected_hash
+        receipt_path.write_bytes(canonical_json_v1(rec_payload) + b"\n")
+        replayed = approve_nle_export(
+            root,
+            run_id="wfr_test",
+            action_id="nle_pure_ph_resolve",
+            edit_version_id=edit_version_id,
+            expected_revision=revision,
+            route="fcpxml",
+            destination=dest,
+            alignment_artifact_id=None,
+            target_nle="davinci_resolve",
+        )
+        assert replayed.readback is True
+        assert replayed.receipt.request_hash == expected_hash
+        assert replayed.receipt.placeholder_media == (legacy_binding,)
 
 
 def test_davinci_fcpxml_110_backfills_and_enforces_video_eof_on_legacy_same_rate_source(

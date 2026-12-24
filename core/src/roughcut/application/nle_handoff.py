@@ -79,6 +79,7 @@ from roughcut.domain.workflow import (
 )
 
 DecisionLike: TypeAlias = EditDecision | MultiSourceEditDecision
+NLE_EXPORT_TIMING_POLICY_V6 = "frame_projection_and_audio_v6"
 NLE_EXPORT_TIMING_POLICY_V5 = "frame_projection_and_audio_v5"
 NLE_EXPORT_TIMING_POLICY = "frame_projection_and_audio_v4"
 LEGACY_NLE_EXPORT_TIMING_POLICY_V3 = "frame_projection_and_audio_v3"
@@ -116,6 +117,7 @@ class NlePreparedExport:
     path_rewrite: NlePathRewrite | None = None
     placeholder_deliveries: tuple[NlePlaceholderDelivery, ...] = ()
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...] = ()
+    placeholder_gap_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -218,6 +220,7 @@ def project_handoff_timeline(
                     track_id="main",
                     av_link_id=_stable_id("link", clip.clip_id),
                     is_placeholder=True,
+                    placeholder_display_text=clip.display_text,
                 )
             )
             timeline_cursor = timeline_end
@@ -387,6 +390,12 @@ def prepare_nle_export(
         project, decision, source_paths, alignment, deliveries
     )
     snapshots = _source_snapshots(project, decision, run, alignment)
+    is_davinci_fcpxml = route == "fcpxml" and target_nle == "davinci_resolve"
+    placeholder_gaps = (
+        _placeholder_gap_projection(decision) if is_davinci_fcpxml else ()
+    )
+    effective_deliveries = () if is_davinci_fcpxml else deliveries
+    effective_bindings = () if is_davinci_fcpxml else bindings
     request = _request_projection(
         project=project,
         run=run,
@@ -397,7 +406,8 @@ def prepare_nle_export(
         destination=destination_path,
         snapshots=snapshots,
         alignment=alignment,
-        placeholder_bindings=bindings,
+        placeholder_bindings=effective_bindings,
+        placeholder_gaps=placeholder_gaps,
         frame_rate=timeline.frame_rate,
         target_nle=target_nle,
         path_rewrite=normalized_rewrite,
@@ -417,8 +427,9 @@ def prepare_nle_export(
         request_hash=nle_export_request_hash(request),
         target_nle=target_nle,
         path_rewrite=normalized_rewrite,
-        placeholder_deliveries=deliveries,
-        placeholder_bindings=bindings,
+        placeholder_deliveries=effective_deliveries,
+        placeholder_bindings=effective_bindings,
+        placeholder_gap_count=len(placeholder_gaps),
     )
 
 
@@ -626,9 +637,25 @@ def _approve_nle_export_locked(
             path_rewrite=path_rewrite,
         )
         acceptable_hashes = {prepared.request_hash}
+        is_davinci_fcpxml = route == "fcpxml" and target_nle == "davinci_resolve"
+        legacy_base = dict(prepared.request)
+        if is_davinci_fcpxml:
+            legacy_base.pop("placeholder_gaps", None)
+            if existing.placeholder_media:
+                _legacy_deliveries, legacy_bindings = _prepare_placeholder_deliveries(
+                    root, prepared.project, prepared.decision, canonical_destination
+                )
+                if legacy_bindings:
+                    legacy_base["placeholder_media"] = [
+                        binding.to_dict() for binding in legacy_bindings
+                    ]
+            # Legacy v5 DaVinci FCPXML (1.10 with companion placeholders, with or without path_rewrite)
+            legacy_v5 = dict(legacy_base)
+            legacy_v5["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY_V5
+            acceptable_hashes.add(nle_export_request_hash(legacy_v5))
         if prepared.path_rewrite is None:
-            legacy_request = dict(prepared.request)
-            if route == "fcpxml" and target_nle == "davinci_resolve":
+            legacy_request = dict(legacy_base)
+            if is_davinci_fcpxml:
                 legacy_request.pop("fcpxml_version", None)
                 legacy_request["export_timing_policy"] = NLE_EXPORT_TIMING_POLICY
                 acceptable_hashes.add(nle_export_request_hash(legacy_request))
@@ -731,6 +758,7 @@ def _approve_nle_export_locked(
             output_bytes=len(payload),
             created_at=_timestamp(),
             placeholder_media=prepared.placeholder_bindings,
+            placeholder_gap_count=prepared.placeholder_gap_count,
         )
         published_receipt = receipt
         stored = receipt_store.write(receipt)
@@ -1108,6 +1136,21 @@ def _prepare_placeholder_deliveries(
     return tuple(deliveries), tuple(bindings)
 
 
+def _placeholder_gap_projection(
+    decision: DecisionLike,
+) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "clip_id": clip.clip_id,
+            "narration_block_id": clip.narration_block_id,
+            "duration_ticks": clip.duration_ticks,
+            "display_text": clip.display_text,
+        }
+        for clip in decision.proposal_snapshot.clips
+        if isinstance(clip, NarrationPlaceholderClip)
+    )
+
+
 def _request_projection(
     *,
     project: Project,
@@ -1120,6 +1163,7 @@ def _request_projection(
     snapshots: tuple[NleSourceSnapshot, ...],
     alignment: MulticamAlignmentArtifact | None,
     placeholder_bindings: tuple[NlePlaceholderMediaBinding, ...],
+    placeholder_gaps: tuple[dict[str, object], ...] = (),
     frame_rate: RationalRate,
     target_nle: str = "final_cut",
     path_rewrite: NlePathRewrite | None = None,
@@ -1141,7 +1185,7 @@ def _request_projection(
         "exporter_profile": NLE_EXPORT_PROFILES[route],
         "clip_organization_policy": NLE_CLIP_ORGANIZATION_POLICY,
         "export_timing_policy": (
-            NLE_EXPORT_TIMING_POLICY_V5 if is_davinci_fcpxml else NLE_EXPORT_TIMING_POLICY
+            NLE_EXPORT_TIMING_POLICY_V6 if is_davinci_fcpxml else NLE_EXPORT_TIMING_POLICY
         ),
         "project_frame_rate": {"numerator": frame_rate.numerator, "denominator": frame_rate.denominator},
         "destination": str(destination),
@@ -1169,6 +1213,8 @@ def _request_projection(
         request["placeholder_media"] = [
             binding.to_dict() for binding in placeholder_bindings
         ]
+    if placeholder_gaps:
+        request["placeholder_gaps"] = list(placeholder_gaps)
     return request
 
 
@@ -1231,6 +1277,7 @@ def _make_handoff_clip(
     av_link_id: str,
     alignment_residual_ticks: int = 0,
     is_placeholder: bool = False,
+    placeholder_display_text: str | None = None,
 ) -> NleHandoffClip:
     return NleHandoffClip(
         logical_clip_id=clip_id,
@@ -1252,6 +1299,7 @@ def _make_handoff_clip(
         media_types=_source_media_types(source),
         av_link_id=av_link_id,
         is_placeholder=is_placeholder,
+        placeholder_display_text=placeholder_display_text,
         source_video_duration_ticks=source.probe.video_duration_ticks,
         source_audio_channels=source.probe.audio_channels,
         alignment_residual_ticks=alignment_residual_ticks,
@@ -1304,6 +1352,7 @@ def _project_auxiliary_track(
                     track_id=track_id,
                     av_link_id=_stable_id("link", clip.clip_id),
                     is_placeholder=True,
+                    placeholder_display_text=clip.display_text,
                 )
             )
             timeline_cursor += clip.duration_ticks

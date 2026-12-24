@@ -48,5 +48,15 @@ Whenever routing through `create-roughcut`, the outline gate after confirmed edi
 requirements and before the initial draft is mandatory. Even for a 单素材 project or when
 the Agent thinks the 顺序明确, it 不得跳过大纲.
 
+## 可选个人偏好配置（静默加载，零门槛开源默认）
+
+启动或恢复任意粗剪流程前，按以下顺序只读检查是否存在个人偏好配置文件：
+1. 环境变量 `ROUGHCUT_PROFILE_PATH` 指定的 JSON 文件路径；
+2. 用户主目录下的 `~/.config/roughcut/profile.json`。
+
+- **未配置时**：完全静默跳过，不报错、不提示、不要求创建，直接按公共开源默认规程执行；
+- **已配置时**：读取其中的非破坏性个人工作流默认值（例如默认目标 NLE 与导出路线、跨机路径映射预设 `path_rewrite_presets`、视频粗索引与审片模型偏好、常用编导习惯及按主机区分的 `machine_overrides`；脱敏字段示例见 `references/profile.example.json`）；
+- **不可逾越边界**：个人偏好配置仅作为默认建议与工作习惯记忆，**绝不覆盖** Core 硬门禁、素材/大纲/初稿/导出确认门或用户当轮明确给出的口头指令。
+
 Read `references/tool-contract.md` before making local machine calls. If the request could
 mean more than one route, use `📌 需要你确认` and ask which user-facing task they want to do.

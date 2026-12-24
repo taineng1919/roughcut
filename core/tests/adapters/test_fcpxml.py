@@ -686,6 +686,7 @@ def test_fcpxml_1_10_mixed_rate_25p_with_ntsc_2997_df_sony_50p_and_qwen_10ms_tic
     tmp_path: Path,
 ) -> None:
     import xml.etree.ElementTree as ET
+
     from roughcut.adapters.fcpxml import FCPXML_DAVINCI_VERSION
     from roughcut.adapters.nle_clip_organization import coalesce_nle_clips
     from roughcut.domain.nle_handoff import (
@@ -702,8 +703,8 @@ def test_fcpxml_1_10_mixed_rate_25p_with_ntsc_2997_df_sony_50p_and_qwen_10ms_tic
     dji_origin = 2_502_325 * dji_rate.ticks_per_frame
     sony_origin = 500_000 * sony_rate.ticks_per_frame
 
-    dji_path = tmp_path / "mount" / "朱子涵素材" / "DJI_0001.MP4"
-    sony_path = tmp_path / "mount" / "朱子涵素材" / "C5887.MP4"
+    dji_path = tmp_path / "mount" / "shoot_media" / "DJI_0001.MP4"
+    sony_path = tmp_path / "mount" / "shoot_media" / "C5887.MP4"
     placeholder_path = tmp_path / "mount" / "exports" / "out_placeholder_media" / "phm_1.mp4"
 
     # Two contiguous 10ms Qwen-aligned DJI 29.97p DF clips + synced Sony 50p aux clips + placeholder
@@ -780,6 +781,7 @@ def test_fcpxml_1_10_mixed_rate_25p_with_ntsc_2997_df_sony_50p_and_qwen_10ms_tic
         media_types=("video", "audio"),
         av_link_id="link_ph",
         is_placeholder=True,
+        placeholder_display_text="这一年他决定辞去工作，回到家乡",
         source_video_duration_ticks=placeholder_dur,
         source_audio_channels=2,
     )
@@ -842,7 +844,7 @@ def test_fcpxml_1_10_mixed_rate_25p_with_ntsc_2997_df_sony_50p_and_qwen_10ms_tic
         write_fcpxml(timeline)
 
     # DaVinci Resolve FCPXML 1.10 mixed-rate mode + broad path_rewrite covering tmp_path/mount
-    rewrite = NlePathRewrite(str(tmp_path / "mount"), "/Volumes/wWDSSD1T")
+    rewrite = NlePathRewrite(str(tmp_path / "mount"), "/Volumes/EditSSD")
     xml_bytes = write_fcpxml(
         timeline,
         fcpxml_version=FCPXML_DAVINCI_VERSION,
@@ -851,26 +853,203 @@ def test_fcpxml_1_10_mixed_rate_25p_with_ntsc_2997_df_sony_50p_and_qwen_10ms_tic
     )
     root = ET.fromstring(xml_bytes)
     assert root.attrib["version"] == "1.10"
+    resources = root.find("./resources")
+    assert resources is not None
+    resource_tags = [child.tag for child in resources]
+    assert resource_tags.index("asset") > max(
+        idx for idx, tag in enumerate(resource_tags) if tag == "format"
+    )
     formats = {el.attrib["id"]: el.attrib for el in root.findall("./resources/format")}
-    assert any(fmt.get("frameDuration") == "1001/30000s" for fmt in formats.values())
-    assert any(fmt.get("frameDuration") == "1/50s" for fmt in formats.values())
-    assert any(fmt.get("frameDuration") == "1/25s" for fmt in formats.values())
+    assert any(
+        fmt.get("frameDuration") == "1001/30000s" and fmt.get("name") == "FFVideoFormat3840x2160p2997"
+        for fmt in formats.values()
+    )
+    assert any(
+        fmt.get("frameDuration") == "1/50s" and fmt.get("name") == "FFVideoFormat1080p50"
+        for fmt in formats.values()
+    )
+    assert any(
+        fmt.get("frameDuration") == "1/25s" and fmt.get("name") == "FFVideoFormat1080p25"
+        for fmt in formats.values()
+    )
+    assert all("colorSpace" not in fmt for fmt in formats.values())
 
-    # Original SourceAssets are rewritten; placeholder companion is NOT rewritten (R1 P1 #7!)
-    assets = {el.attrib["uid"]: el.find("media-rep").attrib["src"] for el in root.findall("./resources/asset")}  # type: ignore[union-attr]
-    assert assets["src_dji"].startswith("file:///Volumes/wWDSSD1T/")
-    assert assets["src_sony"].startswith("file:///Volumes/wWDSSD1T/")
-    assert assets["phm_1"] == placeholder_path.as_uri()
+    # Original SourceAssets are rewritten; Resolve 21 native mode prunes placeholder assets & omits uid/0-flags
+    asset_elements = root.findall("./resources/asset")
+    assert all("uid" not in el.attrib for el in asset_elements)
+    assert all(el.attrib.get("hasVideo") != "0" and el.attrib.get("hasAudio") != "0" for el in asset_elements)
+    assets = {
+        el.attrib["id"]: el.find("media-rep").attrib["src"]  # type: ignore[union-attr]
+        for el in asset_elements
+    }
+    assert set(assets) == {"asset-src_dji", "asset-src_sony"}
+    assert assets["asset-src_dji"].startswith("file:///Volumes/EditSSD/")
+    assert assets["asset-src_sony"].startswith("file:///Volumes/EditSSD/")
 
-    # tcFormat DF on DJI 29.97 DF clips and NDF on Sony 50p clips
-    spine_clips = root.findall("./library/event/project/sequence/spine/asset-clip")
+    seq = root.find("./library/event/project/sequence")
+    assert seq is not None
+    assert seq.attrib["audioLayout"] == "stereo"
+    assert seq.attrib["audioRate"] == "48k"
+    assert seq.attrib["tcStart"] == "0s"
+
+    # tcFormat DF on DJI 29.97 DF clips and NDF on Sony 50p clips; no audioRole; -96dB aux mute
+    spine = seq.find("./spine")
+    assert spine is not None
+    spine_clips = spine.findall("./asset-clip")
     assert spine_clips[0].attrib["tcFormat"] == "DF"
+    assert "audioRole" not in spine_clips[0].attrib
     connected_children = spine_clips[0].findall("./asset-clip")
     assert connected_children and connected_children[0].attrib["tcFormat"] == "NDF"
+    assert "audioRole" not in connected_children[0].attrib
+    assert connected_children[0].find("./audio-channel-source") is None
+    adjust_vol = connected_children[0].find("./adjust-volume")
+    assert adjust_vol is not None and adjust_vol.attrib["amount"] == "-96dB"
+    assert [child.tag for child in connected_children[0]][:2] == ["note", "adjust-volume"]
+
+    # Narration placeholder is emitted natively as <gap> + <marker>, never <gap lane=...> or asset-phm_*
+    spine_gaps = spine.findall("./gap")
+    assert len(spine_gaps) == 1
+    assert spine_gaps[0].attrib["name"] == "【占位】这一年他决定辞去工作，回到家乡"
+    assert spine_gaps[0].attrib["offset"] == "5s"
+    assert spine_gaps[0].attrib["start"] == "0s"
+    assert spine_gaps[0].attrib["duration"] == "2s"
+    marker = spine_gaps[0].find("./marker")
+    assert marker is not None
+    assert marker.attrib["start"] == "0s"
+    assert marker.attrib["duration"] == "1/25s"
+    assert "这一年他决定辞去工作，回到家乡" in marker.attrib["value"]
+    assert "clip_ph" in marker.attrib["value"]
+    assert not any("lane" in el.attrib for el in root.iter("gap"))
 
     # Coalesce in mixed_rate_mode preserves playback invariants cleanly
     coalesced, _members = coalesce_nle_clips(timeline, route="fcpxml", mixed_rate_mode=True)
     assert len(coalesced.main_track.clips) >= 2
+
+
+def test_fcpxml_davinci_portrait_and_audio_only_and_video_only_native_compat(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from roughcut.adapters.fcpxml import (
+        FCPXML_CUSTOM_FORMAT_NAME,
+        FCPXML_DAVINCI_VERSION,
+        write_fcpxml,
+    )
+    from roughcut.domain.nle_handoff import (
+        NleHandoffClip,
+        NleHandoffGap,
+        NleHandoffTimeline,
+        NleHandoffTrack,
+    )
+    from roughcut.domain.time import TICKS_PER_SECOND, RationalRate
+
+    proj_rate = RationalRate(25, 1)
+    # Portrait 1080x1920 video-only main clip + audio-only main clip + silent video-only aux clip
+    vid_only = NleHandoffClip(
+        logical_clip_id="clip_v",
+        source_id="src_portrait",
+        source_locator=tmp_path / "vertical.mp4",
+        source_duration_ticks=5 * TICKS_PER_SECOND,
+        source_display_name="竖屏视频",
+        source_width=1080,
+        source_height=1920,
+        source_nominal_frame_rate=proj_rate,
+        source_is_vfr=False,
+        source_audio_sample_rate=None,
+        source_in_ticks=0,
+        source_out_ticks=2 * TICKS_PER_SECOND,
+        timeline_in_ticks=0,
+        timeline_out_ticks=2 * TICKS_PER_SECOND,
+        camera_id="main",
+        track_id="main",
+        media_types=("video",),
+        av_link_id="link_v",
+        source_video_duration_ticks=5 * TICKS_PER_SECOND,
+    )
+    aud_only = NleHandoffClip(
+        logical_clip_id="clip_a",
+        source_id="src_recorder",
+        source_locator=tmp_path / "rec.wav",
+        source_duration_ticks=5 * TICKS_PER_SECOND,
+        source_display_name="录音笔",
+        source_width=None,
+        source_height=None,
+        source_nominal_frame_rate=None,
+        source_is_vfr=False,
+        source_audio_sample_rate=44_100,
+        source_in_ticks=0,
+        source_out_ticks=2 * TICKS_PER_SECOND,
+        timeline_in_ticks=2 * TICKS_PER_SECOND,
+        timeline_out_ticks=4 * TICKS_PER_SECOND,
+        camera_id="main",
+        track_id="main",
+        media_types=("audio",),
+        av_link_id="link_a",
+        source_audio_channels=1,
+    )
+    aux_silent = replace(
+        vid_only,
+        logical_clip_id="aux_v",
+        source_id="src_aux_720p",
+        source_locator=tmp_path / "aux720.mp4",
+        source_width=1280,
+        source_height=720,
+        camera_id="aux_b",
+        track_id="aux_b",
+        av_link_id="link_aux_v",
+    )
+    aux_gap = NleHandoffGap(
+        gap_id="gap_aux_b",
+        timeline_in_ticks=2 * TICKS_PER_SECOND,
+        timeline_out_ticks=4 * TICKS_PER_SECOND,
+        camera_id="aux_b",
+        track_id="aux_b",
+    )
+    timeline = NleHandoffTimeline(
+        project_id="proj_portrait",
+        timebase=TICKS_PER_SECOND,
+        frame_rate=proj_rate,
+        video_width=1080,
+        video_height=1920,
+        audio_sample_rate=44_100,
+        duration_ticks=4 * TICKS_PER_SECOND,
+        tracks=(
+            NleHandoffTrack("main", "main", "main", ("video", "audio"), (vid_only, aud_only)),
+            NleHandoffTrack("aux_b", "aux_b", "auxiliary", ("video",), (aux_silent, aux_gap)),
+        ),
+    )
+
+    xml_110 = ET.fromstring(
+        write_fcpxml(timeline, fcpxml_version=FCPXML_DAVINCI_VERSION, mixed_rate_mode=True)
+    )
+    formats = {el.attrib["id"]: el.attrib for el in xml_110.findall("./resources/format")}
+    assert formats["format-1080x1920-25-1"]["name"] == FCPXML_CUSTOM_FORMAT_NAME
+    assert formats["format-1080x1920-25-1"]["width"] == "1080"
+    assert formats["format-1080x1920-25-1"]["height"] == "1920"
+    assert formats["format-1080x1920-25-1"]["frameDuration"] == "1/25s"
+    assert formats["format-source-1280x720-25-1"]["name"] == "FFVideoFormat720p25"
+    assert formats["format-audio-only"]["name"] == "FFFrameRateUndefined"
+
+    assets = {el.attrib["id"]: el.attrib for el in xml_110.findall("./resources/asset")}
+    assert assets["asset-src_portrait"]["hasVideo"] == "1"
+    assert "hasAudio" not in assets["asset-src_portrait"]
+    assert assets["asset-src_recorder"]["hasAudio"] == "1"
+    assert "hasVideo" not in assets["asset-src_recorder"]
+
+    seq = xml_110.find("./library/event/project/sequence")
+    assert seq is not None and seq.attrib["audioRate"] == "44.1k"
+    # Silent video-only connected aux clip must not emit adjust-volume
+    aux_el = seq.find("./spine/asset-clip/asset-clip")
+    assert aux_el is not None and aux_el.find("./adjust-volume") is None
+
+    # Final Cut 1.14 keeps its legacy format name, colorSpace, uid, and explicit 0/1 flags
+    xml_114 = ET.fromstring(write_fcpxml(timeline))
+    fcp_formats = {el.attrib["id"]: el.attrib for el in xml_114.findall("./resources/format")}
+    assert fcp_formats["format-1080x1920-25-1"]["name"] == "RoughcutFormat1080x1920-25_1"
+    assert fcp_formats["format-1080x1920-25-1"]["colorSpace"] == "1-1-1 (Rec. 709)"
+    fcp_assets = {el.attrib["id"]: el.attrib for el in xml_114.findall("./resources/asset")}
+    assert fcp_assets["asset-src_portrait"]["uid"] == "src_portrait"
+    assert fcp_assets["asset-src_portrait"]["hasAudio"] == "0"
+    assert fcp_assets["asset-src_recorder"]["hasVideo"] == "0"
 
 
 def test_fcpxml_mixed_rate_eof_stepback_and_negative_child_sync_limits(tmp_path: Path) -> None:

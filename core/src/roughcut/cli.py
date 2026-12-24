@@ -819,6 +819,7 @@ def main(argv: list[str] | None = None) -> None:
                     args.action_id,
                     args.action,
                     action_input,
+                    background_alignment=(args.action == "adopt_roughcut"),
                 )
             else:
                 workflow_result = workflow_cancel(

@@ -371,6 +371,35 @@ class MediaOperationStore:
         validate_media_operation_id(operation_id)
         return self.records_root / f".{operation_id}.writer.lock"
 
+    def _launch_lock_path(self, operation_id: str) -> Path:
+        validate_media_operation_id(operation_id)
+        return self.records_root / f".{operation_id}.launch.lock"
+
+    @contextmanager
+    def launch_lock(self, operation_id: str) -> Iterator[bool]:
+        """Serialize detached background worker launch for one operation ID without inheriting the FD."""
+
+        validate_media_operation_id(operation_id)
+        lock_path = self._launch_lock_path(operation_id)
+        key = os.path.normcase(str(lock_path))
+        with _LOCKS_GUARD:
+            process_lock = _WRITER_LOCKS.setdefault(key, threading.Lock())
+        if not process_lock.acquire(blocking=False):
+            yield False
+            return
+        try:
+            self._ensure_tree()
+            with self._open_lock_file(lock_path) as lock_file:
+                if lock_file is None or not self._try_acquire_file_lock(lock_file):
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    self._release_file_lock(lock_file)
+        finally:
+            process_lock.release()
+
     def _ensure_tree(self) -> None:
         self._validate_directory(self.project_root)
         for path in (

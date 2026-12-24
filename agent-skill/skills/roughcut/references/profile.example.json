@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "description": "Optional personal Roughcut workflow profile (place at ~/.config/roughcut/profile.json or point ROUGHCUT_PROFILE_PATH here). Never commit personal paths or secrets to Git.",
+  "nle_handoff": {
+    "default_target_nle": "davinci_resolve",
+    "default_route": "fcpxml",
+    "path_rewrite_presets": [
+      {
+        "label": "nas-to-local-ssd",
+        "from_prefix": "/path/to/network-mount",
+        "to_prefix": "/path/to/local-ssd"
+      }
+    ]
+  },
+  "perception_preferences": {
+    "stage1_batch_size": 12,
+    "stage1_max_parallel_workers": 4,
+    "stage1_preferred_model": "your-preferred-fast-multimodal-model",
+    "stage2_verify_preferred_model": "your-preferred-high-accuracy-multimodal-model"
+  },
+  "editorial_preferences": {
+    "default_narration_mode": "sync_dialogue_first",
+    "preferred_reviewer_model": "your-preferred-independent-reviewer-model"
+  },
+  "machine_overrides": {
+    "studio-workstation": {
+      "projects_root": "/path/to/roughcut-projects"
+    },
+    "mobile-laptop": {
+      "projects_root": "/path/to/laptop-roughcut-projects"
+    }
+  }
+}

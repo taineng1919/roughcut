@@ -108,4 +108,31 @@ def test_pre_feature_receipt_bytes_stay_canonical_and_readable(tmp_path: Path) -
     assert readback is not None
     assert readback.to_dict() == legacy
     assert readback.placeholder_media == ()
+    assert readback.placeholder_gap_count == 0
     assert canonical_json_v1(readback.to_dict()) + b"\n" == path.read_bytes()
+
+
+def test_placeholder_gap_only_receipt_roundtrips_and_empty_receipt_fails_closed(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    destination = tmp_path / "handoff_gap.fcpxml"
+    payload = b'<fcpxml version="1.10" />\n'
+    destination.write_bytes(payload)
+    gap_receipt = replace(
+        _receipt(destination),
+        source_snapshots=(),
+        placeholder_media=(),
+        placeholder_gap_count=2,
+        output_sha256=hashlib.sha256(payload).hexdigest(),
+        output_bytes=len(payload),
+    )
+    store = NleExportStore(root)
+    stored = store.write(gap_receipt)
+    assert stored == gap_receipt
+    assert store.read("act_nle") == gap_receipt
+    store.validate_output(stored)
+
+    with pytest.raises(NleHandoffError, match="without source snapshots"):
+        replace(gap_receipt, placeholder_gap_count=0)

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from roughcut.adapters.workflow_store import WorkflowStore
 from roughcut.application import multicam_continuation as continuation_module
 from roughcut.application.agent_context import calculate_agent_context_hash
 from roughcut.application.alignments import AlignmentOutcome
+from roughcut.application.media_operations import media_operation_status
 from roughcut.application.workflows import workflow_action, workflow_status
 from roughcut.domain.alignment import (
     AUDALIGN_CORRELATION_ALGORITHM_NAME,
@@ -1525,6 +1527,38 @@ def test_gate6_public_end_to_end_declaration_to_alignment_readback(
         return fake(*args, **kwargs)
 
     monkeypatch.setattr(continuation_module, "run_align_multicam", counting_runner)
+    spawn_calls: list[tuple[Path, str]] = []
+
+    class _InlineThreadProcess:
+        def __init__(self, target_project: Path, target_run_id: str) -> None:
+            self._done = False
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(target_project, target_run_id),
+                daemon=True,
+            )
+            self._thread.start()
+
+        def _run(self, target_project: Path, target_run_id: str) -> None:
+            try:
+                continuation_module.run_multicam_alignment_continuation(
+                    target_project, target_run_id
+                )
+            finally:
+                self._done = True
+
+        def poll(self) -> int | None:
+            return 0 if self._done else None
+
+    def fake_spawn(target_project: Path, target_run_id: str) -> object:
+        spawn_calls.append((target_project, target_run_id))
+        return _InlineThreadProcess(target_project, target_run_id)
+
+    monkeypatch.setattr(
+        continuation_module,
+        "_spawn_alignment_continuation_process",
+        fake_spawn,
+    )
     started = _public_call(
         "workflow_start",
         {
@@ -1722,3 +1756,540 @@ def test_gate6_public_end_to_end_declaration_to_alignment_readback(
     )
     assert repeated["receipt"] == adopted["receipt"]
     assert len(calls) == 1
+    assert len(spawn_calls) == 1
+
+
+def _prepare_multicam_adopt_ready_project(root: Path) -> dict[str, object]:
+    submitted = _submit_two_binding_draft(
+        root,
+        multicam_setup=_two_camera_setup(),
+    )
+    mutation = submitted.receipt.mutation
+    assert mutation is not None
+    approved = workflow_action(
+        root,
+        "wfr_test",
+        "bg_approve_draft",
+        "approve_draft",
+        {
+            "schema_version": 1,
+            "content_draft_ref": {
+                "artifact_id": mutation.artifact_id,
+                "schema_version": mutation.schema_version,
+                "content_hash": mutation.content_hash,
+            },
+        },
+    )
+    proposal = approved.workflow_run.artifact_refs["proposal"]
+    assert proposal is not None
+    return proposal.to_dict()
+
+
+def _detached_fake_worker_script(
+    *,
+    entered_file: Path,
+    release_file: Path,
+    done_file: Path,
+) -> str:
+    tests_app_dir = str(Path(__file__).resolve().parent)
+    return f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {tests_app_dir!r})
+from test_multicam_alignment_continuation import _fixture_alignment_artifact
+from roughcut.adapters.alignment_store import AlignmentStore
+from roughcut.adapters.media_operation_store import MediaOperationStore
+from roughcut.adapters.project_store import ProjectStore
+from roughcut.adapters.workflow_store import WorkflowStore
+from roughcut.application.alignments import AlignmentOutcome
+import roughcut.application.multicam_continuation as mc
+from roughcut.domain.alignment import AUDALIGN_TWO_STAGE_PROFILE_VERSION
+from roughcut.domain.media_operation import (
+    AlignmentOperationResult,
+    MediaOperationRecord,
+)
+
+entered = Path({str(entered_file)!r})
+release = Path({str(release_file)!r})
+done = Path({str(done_file)!r})
+
+def slow_align(project_path, **kwargs):
+    project = ProjectStore(project_path).load()
+    store = MediaOperationStore(project_path, project.project_id)
+    run = WorkflowStore(project_path).read_run("wfr_test")
+    cont = run.multicam_alignment_continuation
+    assert cont is not None and cont.operation_id and cont.alignment_id and cont.request_hash
+    input_hash = "e" * 64
+    with store.writer(cont.operation_id, create=True) as acquired:
+        assert acquired
+        pending = MediaOperationRecord(
+            operation_id=cont.operation_id,
+            scope=store.scope,
+            operation_type="align_multicam",
+            request_hash=cont.request_hash,
+            input_hash=input_hash,
+            status="pending",
+            phase_message_code="alignment_preparing",
+            created_at="2026-08-24T00:00:00.000000Z",
+            started_at=None,
+            updated_at="2026-08-24T00:00:00.000000Z",
+            finished_at=None,
+            result_ref=None,
+            error=None,
+            schema_version=2,
+        )
+        store.write_locked(pending)
+        running = MediaOperationRecord(
+            operation_id=cont.operation_id,
+            scope=store.scope,
+            operation_type="align_multicam",
+            request_hash=cont.request_hash,
+            input_hash=input_hash,
+            status="running",
+            phase_message_code="alignment_preparing",
+            created_at="2026-08-24T00:00:00.000000Z",
+            started_at="2026-08-24T00:00:01.000000Z",
+            updated_at="2026-08-24T00:00:01.000000Z",
+            finished_at=None,
+            result_ref=None,
+            error=None,
+            schema_version=2,
+        )
+        store.write_locked(running)
+        entered.write_text("running", encoding="utf-8")
+        deadline = time.monotonic() + 20.0
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        artifact = _fixture_alignment_artifact(
+            project_path,
+            operation_id=cont.operation_id,
+            alignment_id=cont.alignment_id,
+            request_hash=cont.request_hash,
+            input_hash=input_hash,
+            partial=False,
+            profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        )
+        AlignmentStore(project_path).publish(cont.alignment_id, artifact)
+        succeeded = MediaOperationRecord(
+            operation_id=cont.operation_id,
+            scope=store.scope,
+            operation_type="align_multicam",
+            request_hash=cont.request_hash,
+            input_hash=input_hash,
+            status="succeeded",
+            phase_message_code="alignment_succeeded",
+            created_at="2026-08-24T00:00:00.000000Z",
+            started_at="2026-08-24T00:00:01.000000Z",
+            updated_at="2026-08-24T00:00:02.000000Z",
+            finished_at="2026-08-24T00:00:02.000000Z",
+            result_ref=AlignmentOperationResult(
+                alignment_id=artifact.alignment_id,
+                schema_version=1,
+                content_hash=artifact.content_hash,
+            ),
+            error=None,
+            schema_version=2,
+        )
+        store.write_locked(succeeded)
+        done.write_text("done", encoding="utf-8")
+        return AlignmentOutcome(succeeded, artifact, False)
+
+mc.run_align_multicam = slow_align
+raise SystemExit(mc._worker_main(sys.argv[1:]))
+"""
+
+
+def test_background_adopt_returns_running_quickly_is_idempotent_and_completes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    root = _workflow_project(tmp_path)
+    proposal_ref = _prepare_multicam_adopt_ready_project(root)
+    entered = tmp_path / "worker_entered"
+    release = tmp_path / "worker_release"
+    done = tmp_path / "worker_done"
+    worker_py = tmp_path / "fake_bg_worker.py"
+    worker_py.write_text(
+        _detached_fake_worker_script(
+            entered_file=entered, release_file=release, done_file=done
+        ),
+        encoding="utf-8",
+    )
+
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def spawn_real_detached(project_path: Path, run_id: str) -> subprocess.Popen[bytes]:
+        env = dict(os.environ)
+        package_root = str(Path(continuation_module.__file__).resolve().parents[2])
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{package_root}{os.pathsep}{existing_pp}" if existing_pp else package_root
+        proc = subprocess.Popen(
+            [sys.executable, str(worker_py), "--project", str(project_path), "--run-id", run_id],
+            env=env,
+            **continuation_module._detached_worker_popen_kwargs(),
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(
+        continuation_module, "_spawn_alignment_continuation_process", spawn_real_detached
+    )
+    try:
+        t0 = time.monotonic()
+        adopted = workflow_action(
+            root,
+            "wfr_test",
+            "bg_adopt_1",
+            "adopt_roughcut",
+            {"schema_version": 1, "proposal_ref": proposal_ref},
+            background_alignment=True,
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 10.0
+        assert len(spawned) == 1
+        mc_status = adopted.status["multicam_alignment"]
+        assert mc_status["status"] == "running"
+        op_id = mc_status["operation_id"]
+        assert isinstance(op_id, str)
+        assert media_operation_status(root, op_id).status == "running"
+
+        # Replaying adopt_roughcut while worker is live must be idempotent and NOT double-spawn
+        replay = workflow_action(
+            root,
+            "wfr_test",
+            "bg_adopt_1",
+            "adopt_roughcut",
+            {"schema_version": 1, "proposal_ref": proposal_ref},
+            background_alignment=True,
+        )
+        assert replay.receipt == adopted.receipt
+        assert replay.status["multicam_alignment"]["status"] == "running"
+        assert len(spawned) == 1
+
+        release.write_text("go", encoding="utf-8")
+        assert spawned[0].wait(timeout=10) == 0
+        final_status = workflow_status(root, "wfr_test")["multicam_alignment"]
+        assert final_status["status"] == "succeeded"
+        assert final_status["alignment_ref"] is not None
+    finally:
+        release.write_text("go", encoding="utf-8")
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_background_adopt_crash_before_record_fails_closed_as_interrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _workflow_project(tmp_path)
+    proposal_ref = _prepare_multicam_adopt_ready_project(root)
+
+    def spawn_crashing_worker(_project_path: Path, _run_id: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            [sys.executable, "-c", "raise SystemExit(2)"],
+            **continuation_module._detached_worker_popen_kwargs(),
+        )
+
+    monkeypatch.setattr(
+        continuation_module, "_spawn_alignment_continuation_process", spawn_crashing_worker
+    )
+    adopted = workflow_action(
+        root,
+        "wfr_test",
+        "bg_adopt_crash",
+        "adopt_roughcut",
+        {"schema_version": 1, "proposal_ref": proposal_ref},
+        background_alignment=True,
+    )
+    assert adopted.receipt is not None and adopted.receipt.action == "adopt_roughcut"
+    mc_status = adopted.status["multicam_alignment"]
+    assert mc_status["status"] == "interrupted"
+    assert mc_status["failure"]["code"] == "alignment_interrupted"
+    assert media_operation_status(root, mc_status["operation_id"]).status == "interrupted"
+
+
+def test_background_adopt_concurrent_launch_lock_prevents_double_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _workflow_project(tmp_path)
+    proposal_ref = _prepare_multicam_adopt_ready_project(root)
+    entered = tmp_path / "conc_entered"
+    release = tmp_path / "conc_release"
+    done = tmp_path / "conc_done"
+    worker_py = tmp_path / "fake_conc_worker.py"
+    worker_py.write_text(
+        _detached_fake_worker_script(
+            entered_file=entered, release_file=release, done_file=done
+        ),
+        encoding="utf-8",
+    )
+
+    # First adopt without running alignment so durable continuation exists with no operation record yet
+    monkeypatch.setattr(continuation_module, "run_align_multicam", lambda *a, **k: None)
+    workflow_action(
+        root,
+        "wfr_test",
+        "bg_conc_adopt",
+        "adopt_roughcut",
+        {"schema_version": 1, "proposal_ref": proposal_ref},
+        background_alignment=False,
+    )
+
+    spawn_count = 0
+    spawn_guard = threading.Lock()
+    barrier = threading.Barrier(2)
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def spawn_slow_start(project_path: Path, run_id: str) -> subprocess.Popen[bytes]:
+        nonlocal spawn_count
+        with spawn_guard:
+            spawn_count += 1
+        env = dict(os.environ)
+        package_root = str(Path(continuation_module.__file__).resolve().parents[2])
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{package_root}{os.pathsep}{existing_pp}" if existing_pp else package_root
+        proc = subprocess.Popen(
+            [sys.executable, str(worker_py), "--project", str(project_path), "--run-id", run_id],
+            env=env,
+            **continuation_module._detached_worker_popen_kwargs(),
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(
+        continuation_module, "_spawn_alignment_continuation_process", spawn_slow_start
+    )
+
+    errors: list[BaseException] = []
+
+    def caller() -> None:
+        try:
+            barrier.wait(timeout=5)
+            continuation_module.launch_multicam_alignment_continuation(
+                root, "wfr_test", startup_wait_seconds=10.0
+            )
+        except BaseException as err:  # noqa: BLE001
+            errors.append(err)
+
+    threads = [threading.Thread(target=caller) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        assert not errors, errors
+        assert spawn_count == 1
+        assert workflow_status(root, "wfr_test")["multicam_alignment"]["status"] == "running"
+    finally:
+        release.write_text("go", encoding="utf-8")
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.wait(timeout=10)
+
+
+def test_mcp_stdio_adopt_roughcut_avoids_server_busy_and_worker_survives_eof(
+    tmp_path: Path,
+) -> None:
+    import queue
+    import time
+
+    root = _workflow_project(tmp_path)
+    proposal_ref = _prepare_multicam_adopt_ready_project(root)
+    entered = tmp_path / "mcp_worker_entered"
+    release = tmp_path / "mcp_worker_release"
+    done = tmp_path / "mcp_worker_done"
+    worker_py = tmp_path / "fake_mcp_worker.py"
+    worker_py.write_text(
+        _detached_fake_worker_script(
+            entered_file=entered, release_file=release, done_file=done
+        ),
+        encoding="utf-8",
+    )
+    mcp_driver = f"""
+import subprocess, sys
+import roughcut.application.multicam_continuation as mc
+import roughcut.mcp as mcp
+
+def spawn_fake(project_path, run_id):
+    return subprocess.Popen(
+        [sys.executable, {str(worker_py)!r}, "--project", str(project_path), "--run-id", run_id],
+        **mc._detached_worker_popen_kwargs(),
+    )
+
+mc._spawn_alignment_continuation_process = spawn_fake
+mcp.main()
+"""
+    mcp_env = dict(os.environ)
+    package_root = str(Path(continuation_module.__file__).resolve().parents[2])
+    existing_pp = mcp_env.get("PYTHONPATH", "")
+    mcp_env["PYTHONPATH"] = f"{package_root}{os.pathsep}{existing_pp}" if existing_pp else package_root
+    process = subprocess.Popen(
+        [sys.executable, "-c", mcp_driver],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        env=mcp_env,
+    )
+    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+    lines: queue.Queue[str] = queue.Queue()
+    reader = threading.Thread(
+        target=lambda: [lines.put(line) for line in process.stdout],
+        daemon=True,
+    )
+    reader.start()
+
+    def send(msg: dict[str, object]) -> None:
+        process.stdin.write(f"{json.dumps(msg)}\n")
+        process.stdin.flush()
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": "adopt-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "workflow_action",
+                    "arguments": {
+                        "project_path": str(root),
+                        "run_id": "wfr_test",
+                        "action_id": "mcp_bg_adopt",
+                        "action": "adopt_roughcut",
+                        "input": {"schema_version": 1, "proposal_ref": proposal_ref},
+                    },
+                },
+            }
+        )
+        adopt_resp = json.loads(lines.get(timeout=10))
+        assert adopt_resp["id"] == "adopt-1"
+        adopt_payload = adopt_resp["result"]["structuredContent"]
+        mc_status = adopt_payload["status"]["multicam_alignment"]
+        assert mc_status["status"] == "running"
+        op_id = mc_status["operation_id"]
+
+        # Immediate status calls MUST succeed without -32000 Server busy!
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": "status-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "workflow_status",
+                    "arguments": {"project_path": str(root), "run_id": "wfr_test"},
+                },
+            }
+        )
+        status_resp = json.loads(lines.get(timeout=5))
+        assert "error" not in status_resp
+        assert status_resp["result"]["structuredContent"]["status"]["multicam_alignment"]["status"] == "running"
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": "op-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "media_operation_status",
+                    "arguments": {"project_path": str(root), "operation_id": op_id},
+                },
+            }
+        )
+        op_resp = json.loads(lines.get(timeout=5))
+        assert "error" not in op_resp
+        assert op_resp["result"]["structuredContent"]["media_operation"]["status"] == "running"
+
+        # Closing MCP stdin MUST exit MCP promptly without hanging or killing the detached worker
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+        reader.join(timeout=5)
+        assert process.stderr.read() == ""
+        assert media_operation_status(root, op_id).status == "running"
+
+        # Releasing detached worker converges operation & workflow status to succeeded
+        release.write_text("go", encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert done.exists()
+        assert workflow_status(root, "wfr_test")["multicam_alignment"]["status"] == "succeeded"
+    finally:
+        release.write_text("go", encoding="utf-8")
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX parent-directory symlink alias test")
+def test_background_adopt_preserves_abspath_scope_across_parent_symlink_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spawning through a parent symlink (e.g. macOS /var -> /private/var) must keep exact abspath scope."""
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    alias_parent = tmp_path / "alias_parent"
+    alias_parent.symlink_to(real_parent, target_is_directory=True)
+    alias_root = _workflow_project(alias_parent)
+    assert os.path.abspath(alias_root) != str(alias_root.resolve())
+
+    proposal_ref = _prepare_multicam_adopt_ready_project(alias_root)
+    entered = tmp_path / "alias_entered"
+    release = tmp_path / "alias_release"
+    done = tmp_path / "alias_done"
+    worker_py = tmp_path / "fake_alias_worker.py"
+    worker_py.write_text(
+        _detached_fake_worker_script(
+            entered_file=entered, release_file=release, done_file=done
+        ),
+        encoding="utf-8",
+    )
+
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+    captured_commands: list[list[str]] = []
+
+    def intercept_popen(cmd, *args, **kwargs):
+        captured_commands.append(list(cmd))
+        # Swap only the python -m target for our fake worker script while keeping exact --project argument!
+        rewritten = [cmd[0], str(worker_py), *cmd[3:]]
+        proc = real_popen(rewritten, *args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(continuation_module.subprocess, "Popen", intercept_popen)
+    try:
+        adopted = workflow_action(
+            alias_root,
+            "wfr_test",
+            "bg_alias_adopt",
+            "adopt_roughcut",
+            {"schema_version": 1, "proposal_ref": proposal_ref},
+            background_alignment=True,
+        )
+        assert len(captured_commands) == 1
+        proj_arg_index = captured_commands[0].index("--project") + 1
+        assert captured_commands[0][proj_arg_index] == os.path.abspath(alias_root)
+        mc_status = adopted.status["multicam_alignment"]
+        assert mc_status["status"] == "running"
+        op_id = mc_status["operation_id"]
+        assert media_operation_status(alias_root, op_id).status == "running"
+
+        release.write_text("go", encoding="utf-8")
+        assert spawned[0].wait(timeout=10) == 0
+        final_status = workflow_status(alias_root, "wfr_test")["multicam_alignment"]
+        assert final_status["status"] == "succeeded"
+        assert final_status["alignment_ref"] is not None
+    finally:
+        release.write_text("go", encoding="utf-8")
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from roughcut.adapters.alignment_store import AlignmentStore
 from roughcut.adapters.media_operation_store import MediaOperationStore
@@ -496,6 +501,185 @@ def run_multicam_alignment_continuation(project_path: Path, run_id: str) -> None
         )
 
 
+DEFAULT_BACKGROUND_ALIGNMENT_STARTUP_WAIT_SECONDS = 15.0
+_BACKGROUND_ALIGNMENT_POLL_INTERVAL_SECONDS = 0.05
+
+
+def _detached_worker_popen_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        )
+        if creationflags:
+            kwargs["creationflags"] = creationflags
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def _spawn_alignment_continuation_process(
+    project_path: Path,
+    run_id: str,
+) -> subprocess.Popen[bytes]:
+    command = [
+        sys.executable,
+        "-m",
+        "roughcut.application.multicam_continuation",
+        "--project",
+        os.path.abspath(project_path),
+        "--run-id",
+        run_id,
+    ]
+    env = dict(os.environ)
+    package_root = str(Path(__file__).resolve().parents[2])
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pythonpath.split(os.pathsep) if p]
+    if package_root not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([package_root, *parts]) if parts else package_root
+    return subprocess.Popen(command, env=env, **_detached_worker_popen_kwargs())
+
+
+def _wait_for_operation_record(
+    project_path: Path,
+    continuation: MulticamAlignmentContinuation,
+    *,
+    process: subprocess.Popen[bytes] | None,
+    timeout_seconds: float,
+) -> tuple[MediaOperationRecord | None, int | None]:
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        record = _existing_record(project_path, continuation)
+        if record is not None:
+            return record, None if process is None else process.poll()
+        if process is not None:
+            exit_code = process.poll()
+            if exit_code is not None:
+                return _existing_record(project_path, continuation), exit_code
+        if time.monotonic() >= deadline:
+            return _existing_record(project_path, continuation), (
+                None if process is None else process.poll()
+            )
+        time.sleep(_BACKGROUND_ALIGNMENT_POLL_INTERVAL_SECONDS)
+
+
+def launch_multicam_alignment_continuation(
+    project_path: Path,
+    run_id: str,
+    *,
+    startup_wait_seconds: float = DEFAULT_BACKGROUND_ALIGNMENT_STARTUP_WAIT_SECONDS,
+) -> None:
+    """Launch post-adopt multicam alignment in a detached worker with a bounded startup handshake.
+
+    All failure paths remain adopt-successful and fail closed on the durable operation record.
+    """
+    validate_safe_id(run_id, field="run_id")
+    run = WorkflowStore(project_path).read_run(run_id)
+    continuation = run.multicam_alignment_continuation
+    if continuation is None or continuation.requirement == "not_required":
+        return
+    setup = run.multicam_setup
+    if setup is None:
+        return
+    if not _alignment_runtime_is_released():
+        return
+    if continuation.writer_profile_hash in {
+        BBC_WRITER_PROFILE_SHA256,
+        AUDALIGN_CORRELATION_WRITER_PROFILE_SHA256,
+        AUDALIGN_OVERLAP_V2_WRITER_PROFILE_SHA256,
+        AUDALIGN_OVERLAP_WRITER_PROFILE_SHA256,
+        AUDALIGN_TWO_STAGE_V4_WRITER_PROFILE_SHA256,
+        AUDALIGN_TWO_STAGE_V5_WRITER_PROFILE_SHA256,
+    }:
+        return
+    _require_continuation_profile(
+        continuation,
+        writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        writer_profile_hash=AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
+        description="continuation writer profile is not the current Correlation profile",
+    )
+    _validate_continuation_identity(
+        project_path,
+        run,
+        continuation,
+        setup,
+        writer_profile_name=AUDALIGN_CORRELATION_PROFILE_NAME,
+        writer_profile_version=AUDALIGN_TWO_STAGE_PROFILE_VERSION,
+        writer_profile_hash=AUDALIGN_TWO_STAGE_WRITER_PROFILE_SHA256,
+        revision_check="at_most_current",
+    )
+    assert continuation.operation_id is not None
+    assert continuation.request_hash is not None
+    _request, _request_hash = _request_facts(
+        project_path,
+        run,
+        continuation,
+        setup,
+        AUDALIGN_TWO_STAGE_WRITER_PROFILE,
+        expected_request_hash=continuation.request_hash,
+        revision_check="at_most_current",
+    )
+    existing = _existing_record(project_path, continuation)
+    if existing is not None:
+        if existing.status in {"pending", "running"}:
+            media_operation_status(project_path, continuation.operation_id)
+        return
+
+    store = MediaOperationStore(project_path, run.project_id)
+    with store.launch_lock(continuation.operation_id) as acquired:
+        if not acquired:
+            _wait_for_operation_record(
+                project_path,
+                continuation,
+                process=None,
+                timeout_seconds=startup_wait_seconds,
+            )
+            return
+        existing = _existing_record(project_path, continuation)
+        if existing is not None:
+            if existing.status in {"pending", "running"}:
+                media_operation_status(project_path, continuation.operation_id)
+            return
+        try:
+            process = _spawn_alignment_continuation_process(project_path, run_id)
+        except OSError:
+            if _existing_record(project_path, continuation) is None:
+                persist_alignment_preflight_failure(
+                    project_path,
+                    operation_id=continuation.operation_id,
+                    request_hash=continuation.request_hash,
+                    input_hash=_failure_input_hash(
+                        continuation.request_hash, "alignment_interrupted"
+                    ),
+                    code="alignment_interrupted",
+                    status="interrupted",
+                )
+            return
+        record, exit_code = _wait_for_operation_record(
+            project_path,
+            continuation,
+            process=process,
+            timeout_seconds=startup_wait_seconds,
+        )
+        if record is None and exit_code is not None:
+            persist_alignment_preflight_failure(
+                project_path,
+                operation_id=continuation.operation_id,
+                request_hash=continuation.request_hash,
+                input_hash=_failure_input_hash(
+                    continuation.request_hash, "alignment_interrupted"
+                ),
+                code="alignment_interrupted",
+                status="interrupted",
+            )
+
+
 def _alignment_ref(result: AlignmentOperationResult) -> dict[str, object]:
     return result.to_dict()
 
@@ -890,3 +1074,18 @@ def validate_multicam_alignment_status(value: object) -> None:
             )
         except Exception as error:
             raise _workflow_error("failed alignment status has an invalid failure") from error
+
+
+def _worker_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run detached Roughcut post-adopt multicam alignment continuation."
+    )
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--run-id", required=True)
+    args = parser.parse_args(argv)
+    run_multicam_alignment_continuation(Path(args.project), args.run_id)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_worker_main())

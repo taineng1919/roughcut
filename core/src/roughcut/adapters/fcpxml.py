@@ -26,6 +26,25 @@ from roughcut.domain.time import RationalRate
 FCPXML_VERSION = "1.14"
 FCPXML_DAVINCI_VERSION = "1.10"
 FCPXML_AUDIO_ONLY_FORMAT_ID = "format-audio-only"
+FCPXML_CUSTOM_FORMAT_NAME = "FFVideoFormatRateUndefined"
+
+_DAVINCI_STANDARD_FPS_TAGS: dict[tuple[int, int], str] = {
+    (24_000, 1_001): "2398",
+    (24, 1): "24",
+    (25, 1): "25",
+    (30_000, 1_001): "2997",
+    (30, 1): "30",
+    (50, 1): "50",
+    (60_000, 1_001): "5994",
+    (60, 1): "60",
+}
+_DAVINCI_PREDEFINED_PREFIXES: dict[tuple[int, int], str] = {
+    (1280, 720): "FFVideoFormat720p",
+    (1920, 1080): "FFVideoFormat1080p",
+    (2048, 1080): "FFVideoFormat2048x1080p",
+    (3840, 2160): "FFVideoFormat3840x2160p",
+    (4096, 2160): "FFVideoFormat4096x2160p",
+}
 
 
 def write_fcpxml(
@@ -44,24 +63,27 @@ def write_fcpxml(
     timeline, clip_members = coalesce_nle_clips(
         timeline, route="fcpxml", mixed_rate_mode=mixed_rate_mode,
     )
-    sources = _source_catalog(timeline)
+    is_davinci = fcpxml_version == FCPXML_DAVINCI_VERSION
+    sources = _source_catalog(timeline, exclude_placeholders=is_davinci)
     timing = project_fcpxml_timing(timeline, mixed_rate_mode=mixed_rate_mode)
     project_format_id = _project_format_id(timeline)
     source_formats = _source_format_catalog(sources)
     root = ET.Element("fcpxml", {"version": fcpxml_version})
     resources = ET.SubElement(root, "resources")
-    ET.SubElement(
-        resources,
-        "format",
-        {
-            "id": project_format_id,
-            "name": _format_name(timeline),
-            "frameDuration": frame_duration(timeline.frame_rate),
-            "width": str(timeline.video_width),
-            "height": str(timeline.video_height),
-            "colorSpace": "1-1-1 (Rec. 709)",
-        },
-    )
+    project_format_attrs = {
+        "id": project_format_id,
+        "name": (
+            _davinci_format_name(timeline.video_width, timeline.video_height, timeline.frame_rate)
+            if is_davinci
+            else _format_name(timeline)
+        ),
+        "frameDuration": frame_duration(timeline.frame_rate),
+        "width": str(timeline.video_width),
+        "height": str(timeline.video_height),
+    }
+    if not is_davinci:
+        project_format_attrs["colorSpace"] = "1-1-1 (Rec. 709)"
+    ET.SubElement(resources, "format", project_format_attrs)
     for format_key in sorted(source_formats):
         source_width, source_height, numerator, denominator = format_key
         source_rate = RationalRate(numerator, denominator)
@@ -70,7 +92,11 @@ def write_fcpxml(
             "format",
             {
                 "id": source_formats[format_key],
-                "name": _source_format_name(source_width, source_height, source_rate),
+                "name": (
+                    _davinci_format_name(source_width, source_height, source_rate)
+                    if is_davinci
+                    else _source_format_name(source_width, source_height, source_rate)
+                ),
                 "frameDuration": frame_duration(source_rate),
                 "width": str(source_width),
                 "height": str(source_height),
@@ -90,12 +116,19 @@ def write_fcpxml(
         attributes = {
             "id": f"asset-{source_id}",
             "name": clip.source_display_name,
-            "uid": source_id,
-            "start": fcpxml_time(clip.source_timecode_origin_ticks),
-            "duration": fcpxml_time(clip.playable_source_duration_ticks),
-            "hasVideo": "1" if "video" in media_types else "0",
-            "hasAudio": "1" if "audio" in media_types else "0",
         }
+        if not is_davinci:
+            attributes["uid"] = source_id
+        attributes["start"] = fcpxml_time(clip.source_timecode_origin_ticks)
+        attributes["duration"] = fcpxml_time(clip.playable_source_duration_ticks)
+        if is_davinci:
+            if "video" in media_types:
+                attributes["hasVideo"] = "1"
+            if "audio" in media_types:
+                attributes["hasAudio"] = "1"
+        else:
+            attributes["hasVideo"] = "1" if "video" in media_types else "0"
+            attributes["hasAudio"] = "1" if "audio" in media_types else "0"
         if "video" in media_types:
             attributes["format"] = source_formats[_source_format_key(clip)]
         elif "audio" in media_types:
@@ -118,31 +151,65 @@ def write_fcpxml(
     library = ET.SubElement(root, "library")
     event = ET.SubElement(library, "event", {"name": "Roughcut NLE handoff"})
     project = ET.SubElement(event, "project", {"name": "Roughcut editable handoff"})
-    sequence = ET.SubElement(
-        project,
-        "sequence",
-        {
-            "format": project_format_id,
-            "duration": fcpxml_time(timing.sequence_duration_ticks),
-            "tcStart": "0s",
-            "tcFormat": "NDF",
-        },
-    )
+    sequence_attrs = {
+        "format": project_format_id,
+        "duration": fcpxml_time(timing.sequence_duration_ticks),
+        "tcStart": "0s",
+        "tcFormat": "NDF",
+    }
+    if is_davinci:
+        sequence_attrs["audioLayout"] = "stereo"
+        sequence_attrs["audioRate"] = _davinci_audio_rate(timeline.audio_sample_rate)
+    sequence = ET.SubElement(project, "sequence", sequence_attrs)
     spine = ET.SubElement(sequence, "spine")
     main_clips = timeline.main_track.clips
-    include_tc_format = fcpxml_version == FCPXML_DAVINCI_VERSION
     for main_clip in main_clips:
+        main_timing = timing.for_clip(main_clip)
+        if is_davinci and main_clip.is_placeholder:
+            gap_element = _placeholder_gap(
+                main_clip,
+                timing=main_timing,
+                timeline_frame_rate=timeline.frame_rate,
+                logical_clip_ids=clip_members[main_clip.logical_clip_id],
+            )
+            marker_element = gap_element.find("marker")
+            insert_index = len(gap_element) if marker_element is None else list(gap_element).index(marker_element)
+            for lane, track in enumerate(timeline.auxiliary_tracks, start=1):
+                for auxiliary_clip in track.clips:
+                    if auxiliary_clip.is_placeholder or not _contained_by(auxiliary_clip, main_clip):
+                        continue
+                    aux_timing = timing.for_clip(auxiliary_clip)
+                    gap_element.insert(
+                        insert_index,
+                        _asset_clip(
+                            auxiliary_clip,
+                            timing=aux_timing,
+                            format_id=_clip_format_id(auxiliary_clip, source_formats),
+                            include_lane=True,
+                            lane=lane,
+                            parent_origin_ticks=0,
+                            offset_override_ticks=aux_timing.timeline_in_ticks - main_timing.timeline_in_ticks,
+                            logical_clip_ids=clip_members[auxiliary_clip.logical_clip_id],
+                            is_davinci=True,
+                        ),
+                    )
+                    insert_index += 1
+            spine.append(gap_element)
+            continue
+
         main_element = _asset_clip(
             main_clip,
-            timing=timing.for_clip(main_clip),
+            timing=main_timing,
             format_id=_clip_format_id(main_clip, source_formats),
             include_lane=False,
             logical_clip_ids=clip_members[main_clip.logical_clip_id],
-            include_tc_format=include_tc_format,
+            is_davinci=is_davinci,
         )
         spine.append(main_element)
         for lane, track in enumerate(timeline.auxiliary_tracks, start=1):
             for auxiliary_clip in track.clips:
+                if is_davinci and auxiliary_clip.is_placeholder:
+                    continue
                 if _contained_by(auxiliary_clip, main_clip):
                     main_element.append(
                         _asset_clip(
@@ -153,7 +220,7 @@ def write_fcpxml(
                             lane=lane,
                             parent_origin_ticks=main_clip.source_timecode_origin_ticks,
                             logical_clip_ids=clip_members[auxiliary_clip.logical_clip_id],
-                            include_tc_format=include_tc_format,
+                            is_davinci=is_davinci,
                         )
                     )
         _add_audio_channels(main_element, main_clip, mute=False)
@@ -174,30 +241,92 @@ def _asset_clip(
     logical_clip_ids: tuple[str, ...],
     lane: int | None = None,
     parent_origin_ticks: int = 0,
-    include_tc_format: bool = False,
+    offset_override_ticks: int | None = None,
+    is_davinci: bool = False,
 ) -> ET.Element:
+    offset_ticks = (
+        timing.offset_ticks + parent_origin_ticks
+        if offset_override_ticks is None
+        else offset_override_ticks
+    )
     attributes = {
         "name": clip.source_display_name,
         "ref": f"asset-{clip.source_id}",
         "format": format_id,
-        "offset": fcpxml_time(timing.offset_ticks + parent_origin_ticks),
+        "offset": fcpxml_time(offset_ticks),
         "start": fcpxml_time(timing.start_ticks + clip.source_timecode_origin_ticks),
         "duration": fcpxml_time(timing.duration_ticks),
     }
-    if include_tc_format:
+    if is_davinci:
         attributes["tcFormat"] = "DF" if clip.source_timecode_is_drop_frame else "NDF"
     if include_lane:
         if lane is None or lane < 1:
             raise ValueError("connected FCPXML clip requires a positive lane")
         attributes["lane"] = str(lane)
-    if "audio" in clip.media_types:
+    if "audio" in clip.media_types and not is_davinci:
         attributes["audioRole"] = "dialogue"
     element = ET.Element("asset-clip", attributes)
     note = ET.SubElement(element, "note")
     note.text = f"{','.join(logical_clip_ids)} | {clip.camera_id} | {clip.source_id}"
     if include_lane:
-        _add_audio_channels(element, clip, mute=True)
+        if is_davinci:
+            if "audio" in clip.media_types:
+                ET.SubElement(element, "adjust-volume", {"amount": "-96dB"})
+        else:
+            _add_audio_channels(element, clip, mute=True)
     return element
+
+
+def _placeholder_gap(
+    clip: NleHandoffClip,
+    *,
+    timing: FcpxmlClipTiming,
+    timeline_frame_rate: RationalRate,
+    logical_clip_ids: tuple[str, ...],
+) -> ET.Element:
+    raw_label = clip.placeholder_display_text or clip.source_display_name
+    full_label = _single_line_label(raw_label) or clip.source_display_name
+    short_label = _single_line_label(raw_label, max_len=60) or clip.source_display_name
+    gap = ET.Element(
+        "gap",
+        {
+            "name": f"【占位】{short_label}",
+            "offset": fcpxml_time(timing.timeline_in_ticks),
+            "start": "0s",
+            "duration": fcpxml_time(timing.duration_ticks),
+        },
+    )
+    ET.SubElement(
+        gap,
+        "marker",
+        {
+            "start": "0s",
+            "duration": frame_duration(timeline_frame_rate),
+            "value": f"【占位】{full_label} | {','.join(logical_clip_ids)}",
+        },
+    )
+    return gap
+
+
+def _single_line_label(text: str, *, max_len: int | None = None) -> str:
+    collapsed = " ".join(text.split())
+    if max_len is not None and len(collapsed) > max_len:
+        return collapsed[: max_len - 1].rstrip() + "…"
+    return collapsed
+
+
+def _davinci_format_name(width: int, height: int, rate: RationalRate) -> str:
+    fps_tag = _DAVINCI_STANDARD_FPS_TAGS.get((rate.numerator, rate.denominator))
+    prefix = _DAVINCI_PREDEFINED_PREFIXES.get((width, height))
+    if fps_tag is not None and prefix is not None:
+        return f"{prefix}{fps_tag}"
+    return FCPXML_CUSTOM_FORMAT_NAME
+
+
+def _davinci_audio_rate(sample_rate: int) -> str:
+    if sample_rate % 1000 == 0:
+        return f"{sample_rate // 1000}k"
+    return f"{sample_rate / 1000:g}k"
 
 
 def _add_audio_channels(element: ET.Element, clip: NleHandoffClip, *, mute: bool) -> None:
@@ -212,9 +341,13 @@ def _add_audio_channels(element: ET.Element, clip: NleHandoffClip, *, mute: bool
     ET.SubElement(element, "audio-channel-source", attributes)
 
 
-def _source_catalog(timeline: NleHandoffTimeline) -> dict[str, NleHandoffClip]:
+def _source_catalog(
+    timeline: NleHandoffTimeline, *, exclude_placeholders: bool = False
+) -> dict[str, NleHandoffClip]:
     catalog: dict[str, NleHandoffClip] = {}
     for clip in _all_clips(timeline):
+        if exclude_placeholders and clip.is_placeholder:
+            continue
         catalog.setdefault(clip.source_id, clip)
     return catalog
 
