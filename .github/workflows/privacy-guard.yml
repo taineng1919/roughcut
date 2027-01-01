@@ -1,0 +1,62 @@
+name: Privacy Guard
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request' && format('privacy-guard-pr-{0}', github.ref) || format('privacy-guard-push-{0}-{1}', github.ref, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  privacy-guard:
+    name: Repo-wide privacy and secret hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout full history for commit-range scanning
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Scan all tracked files and filenames
+        run: python scripts/check_privacy.py --mode tracked --no-denylist
+
+      - name: Scan pull request commits (including add-then-delete history)
+        if: github.event_name == 'pull_request'
+        run: >-
+          python scripts/check_privacy.py
+          --mode commits
+          --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          --no-denylist
+
+      - name: Scan pushed commits (including new branches, force-pushes, and add-then-delete history)
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+        run: |
+          if [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${BEFORE_SHA}..${AFTER_SHA}"
+          elif [ "$GITHUB_REF_NAME_VAL" != "$DEFAULT_BRANCH" ] && git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+            RANGE="origin/${DEFAULT_BRANCH}..${AFTER_SHA}"
+          else
+            RANGE="${AFTER_SHA}"
+          fi
+          python scripts/check_privacy.py --mode commits --range "$RANGE" --no-denylist
+
+      - name: Run privacy guard unit tests
+        run: python -m unittest -v core/tests/packaging/test_privacy_guard.py
